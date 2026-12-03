@@ -4,7 +4,8 @@
 # release VERSION (without the "v"): ghcr.io/lldeters/quackmux:VERSION and
 # ghcr.io/lldeters/duckdb-engine:<duckdb>-VERSION, with <duckdb> the
 # DUCKDB_VERSION of the Makefile, and sets version and appVersion of the Helm
-# chart to VERSION. See docs/releasing.md.
+# chart to VERSION. The release notes in docs/releases keep the images of
+# their release. See docs/releasing.md.
 #
 # IMAGE_REGISTRY overrides the registry prefix (default ghcr.io/lldeters).
 set -euo pipefail
@@ -19,7 +20,7 @@ registry=${IMAGE_REGISTRY:-ghcr.io/lldeters}
 duckdb=$(sed -n 's/^DUCKDB_VERSION *?= *//p' Makefile)
 re="${registry//./\\.}"
 
-git grep -lE "$re/(quackmux|duckdb-engine):" -- ':!.github' ':!scripts' | while read -r f; do
+git grep -lE "$re/(quackmux|duckdb-engine):" -- ':!.github' ':!scripts' ':!docs/releases' | while read -r f; do
 	# perl, not sed -i: the same command works with GNU and BSD tools.
 	VERSION=$version DUCKDB=$duckdb RE=$re perl -pi -e '
 		s{($ENV{RE}/quackmux):[0-9][0-9A-Za-z._-]*[0-9A-Za-z_]}{$1:$ENV{VERSION}}g;

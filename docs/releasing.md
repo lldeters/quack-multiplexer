@@ -55,7 +55,8 @@ scripts/set-version.sh 0.2.0     # alle Image-Referenzen und die Chart-Version a
 git commit -am "release: 0.2.0"  # über einen Pull Request nach main, CI muss grün sein
 ```
 
-Dazu die Release-Notes als `docs/releases/0.2.0.md` anlegen (Vorbild: [docs/releases](releases)). Nach dem
+Dazu die Release-Notes als `docs/releases/0.2.0.md` anlegen (Vorbild: [docs/releases](releases)). Die Notes nennen
+die Images ihres eigenen Releases: `set-version.sh` und `check-image-refs.sh` lassen `docs/releases` aus. Nach dem
 Merge auf `main` das Release veröffentlichen:
 
 * **In der Weboberfläche:** „Releases“ → „Draft a new release“ → unter „Choose a tag“ `v0.2.0` eintippen und
