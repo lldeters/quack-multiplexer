@@ -25,10 +25,10 @@ Alle Konfigurationsoptionen mit ihren Defaults stehen in
 * Ein CNI, das NetworkPolicies durchsetzt (Calico, Cilium …). Sonst wirken die Policies nicht, und Pods im
   Cluster könnten Engines unter Umgehung des Gateways erreichen.
 * Images:
-  * Gateway `ghcr.io/lldeters/quackmux:0.1.0`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
+  * Gateway `ghcr.io/lldeters/quackmux:0.1.1`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
     Deployment übergibt nur die Argumente `serve -config /etc/quackmux/config.yaml`.
-  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.0` (DuckDB 2.0.0 für quackmux 0.1.0) aus [images/engine](../../images/engine),
-    je Profil in `config.yaml` eingetragen (`profiles.<name>.image`).
+  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
+    aus [images/engine](../../images/engine), je Profil in `config.yaml` eingetragen (`profiles.<name>.image`).
   * Beide Images veröffentlicht der Release-Workflow für amd64 und arm64 auf der GitHub Container Registry
     ([docs/releasing.md](../../docs/releasing.md)). Die Tags sind unveränderlich; ein neues Release ändert die
     Referenzen im Repository.
