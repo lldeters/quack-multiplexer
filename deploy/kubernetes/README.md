@@ -157,8 +157,9 @@ kubectl apply -k meine-umgebung
   Kubelet und Gateway (`auth.static.reloadInterval`) übernehmen die Änderung nach etwa einer Minute, ohne
   Neustart. Eine ungültige Datei wird abgelehnt und die bisherigen Benutzer bleiben aktiv; der Grund steht im
   Gateway-Log. Die Änderung gilt auch für offene Sessions: Wer entfernt oder gesperrt wird, ein entferntes oder
-  abgelaufenes Token benutzt oder die Gruppe einer `GROUP`-Session verlässt, verliert seine Sessions innerhalb
-  von `session.checkInterval` (5 s); eine laufende Query wird abgebrochen. Eine leere Liste (`users: []`)
+  abgelaufenes Token benutzt oder die Gruppe einer `GROUP`-Session verlässt, verliert seine Sessions, sobald das
+  Gateway die Datei geladen hat, bei der nächsten Session-Prüfung (`session.checkInterval`, 5 s); eine laufende
+  Query wird abgebrochen. Eine leere Liste (`users: []`)
   beendet alle Sessions. Wer einen Benutzer sicher aussperren will (etwa nach einem geleakten Token), setzt
   `disabled: true`: Das prüft das Gateway auch nach einem Neustart oder Failover, ein entferntes Token nicht. Mit
   `auth.mode: jwt` laufen offene Sessions dagegen weiter, mit `auth.jwt.closeSessionsAtExpiry: true` bis zum
