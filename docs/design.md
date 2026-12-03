@@ -485,7 +485,7 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
 ## 7. Engines in Kubernetes
 
 * Pod `quack-<level>-<owner>-<rand>` mit Container `engine` (Image und Pull-Policy aus dem Profil, sonst aus dem
-  `podTemplate`, sonst `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.0` mit `IfNotPresent`, siehe `images/engine`). Der Entrypoint führt Settings und Init-SQL aus,
+  `podTemplate`, sonst `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1` mit `IfNotPresent`, siehe `images/engine`). Der Entrypoint führt Settings und Init-SQL aus,
   startet `quack_serve` auf `0.0.0.0:9494` über Plain HTTP und führt dann das Post-Start-SQL aus. Das Token kommt
   aus der Umgebungsvariable `QUACK_TOKEN`.
 * Token: 32 Zufallsbytes pro Engine, in einem Secret `<pod>-token`, zusammen mit Init- und Post-Start-SQL

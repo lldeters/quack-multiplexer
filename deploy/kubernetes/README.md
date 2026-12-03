@@ -25,10 +25,10 @@ Alle Konfigurationsoptionen mit ihren Defaults stehen in
 * Ein CNI, das NetworkPolicies durchsetzt (Calico, Cilium …). Sonst wirken die Policies nicht, und Pods im
   Cluster könnten Engines unter Umgehung des Gateways erreichen.
 * Images:
-  * Gateway `ghcr.io/lldeters/quackmux:0.1.0`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
+  * Gateway `ghcr.io/lldeters/quackmux:0.1.1`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
     Deployment übergibt nur die Argumente `serve -config /etc/quackmux/config.yaml`.
-  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.0` (DuckDB 2.0.0 für quackmux 0.1.0) aus [images/engine](../../images/engine),
-    je Profil in `config.yaml` eingetragen (`profiles.<name>.image`).
+  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
+    aus [images/engine](../../images/engine), je Profil in `config.yaml` eingetragen (`profiles.<name>.image`).
   * Beide Images veröffentlicht der Release-Workflow für amd64 und arm64 auf der GitHub Container Registry
     ([docs/releasing.md](../../docs/releasing.md)). Die Tags sind unveränderlich; ein neues Release ändert die
     Referenzen im Repository.
@@ -157,8 +157,9 @@ kubectl apply -k meine-umgebung
   Kubelet und Gateway (`auth.static.reloadInterval`) übernehmen die Änderung nach etwa einer Minute, ohne
   Neustart. Eine ungültige Datei wird abgelehnt und die bisherigen Benutzer bleiben aktiv; der Grund steht im
   Gateway-Log. Die Änderung gilt auch für offene Sessions: Wer entfernt oder gesperrt wird, ein entferntes oder
-  abgelaufenes Token benutzt oder die Gruppe einer `GROUP`-Session verlässt, verliert seine Sessions innerhalb
-  von `session.checkInterval` (5 s); eine laufende Query wird abgebrochen. Eine leere Liste (`users: []`)
+  abgelaufenes Token benutzt oder die Gruppe einer `GROUP`-Session verlässt, verliert seine Sessions, sobald das
+  Gateway die Datei geladen hat, bei der nächsten Session-Prüfung (`session.checkInterval`, 5 s); eine laufende
+  Query wird abgebrochen. Eine leere Liste (`users: []`)
   beendet alle Sessions. Wer einen Benutzer sicher aussperren will (etwa nach einem geleakten Token), setzt
   `disabled: true`: Das prüft das Gateway auch nach einem Neustart oder Failover, ein entferntes Token nicht. Mit
   `auth.mode: jwt` laufen offene Sessions dagegen weiter, mit `auth.jwt.closeSessionsAtExpiry: true` bis zum

@@ -852,13 +852,16 @@ func TestNewIDAndSpecHash(t *testing.T) {
 			t.Errorf("NewID(%+v) = %q, want %s", tc.key, id, tc.want)
 		}
 	}
+	// The suffix is random: 200 draws from 36^5 collide with a probability
+	// of about 1/3000, so a few duplicates are allowed (NewID skips only the
+	// ids in use, Launch refuses a second one). A constant or narrow suffix
+	// still fails.
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
-		id := p.NewID(engine.Key{ShareLevel: engine.ShareServer}, false)
-		if seen[id] {
-			t.Fatalf("duplicate id %q", id)
-		}
-		seen[id] = true
+		seen[p.NewID(engine.Key{ShareLevel: engine.ShareServer}, false)] = true
+	}
+	if len(seen) < 195 {
+		t.Fatalf("200 ids, only %d distinct: the suffix is not random enough", len(seen))
 	}
 
 	prof := config.Profile{InitSQL: "SELECT 1"}

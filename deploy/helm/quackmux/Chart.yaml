@@ -8,8 +8,8 @@ apiVersion: v2
 name: quackmux
 description: Gateway for DuckDB Quack that multiplexes sessions onto engine pods it starts and stops itself (like Apache Kyuubi)
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 kubeVersion: ">=1.30.0-0"
 annotations:
   artifacthub.io/license: Apache-2.0

@@ -10,8 +10,10 @@
 # appVersion of the Helm chart (deploy/helm/quackmux/Chart.yaml) are that
 # release, too: the chart's gateway image tag defaults to appVersion. With
 # VERSION (the release workflow passes the tag without its "v"), <version>
-# must be that one. scripts/set-version.sh changes all references at once
-# (docs/releasing.md).
+# must be that one. The release notes in docs/releases name the images of
+# their own release: only those of <version>, docs/releases/<version>.md, are
+# checked, and they must name its images. scripts/set-version.sh changes all
+# other references at once (docs/releasing.md).
 #
 # IMAGE_REGISTRY overrides the registry prefix (default ghcr.io/lldeters).
 set -euo pipefail
@@ -30,7 +32,7 @@ fi
 # sentence.
 re="${registry//./\\.}/(quackmux|duckdb-engine):[0-9][0-9A-Za-z._-]*[0-9A-Za-z_]"
 
-refs=$(git grep -hoE "$re" -- ':!.github' ':!scripts' | sort -u)
+refs=$(git grep -hoE "$re" -- ':!.github' ':!scripts' ':!docs/releases' | sort -u)
 if [ -z "$refs" ]; then
 	echo "check-image-refs: no references to images in $registry" >&2
 	exit 1
@@ -58,11 +60,11 @@ done <<<"$refs"
 versions=$(printf '%s' "$versions" | sort -u)
 if [ "$(printf '%s\n' "$versions" | grep -c .)" -ne 1 ]; then
 	echo "check-image-refs: the references name more than one release ($(echo "$versions" | tr '\n' ' ')):" >&2
-	git grep -nE "$re" -- ':!.github' ':!scripts' >&2
+	git grep -nE "$re" -- ':!.github' ':!scripts' ':!docs/releases' >&2
 	bad=1
 elif [ -n "$want" ] && [ "$versions" != "$want" ]; then
 	echo "check-image-refs: the references name release $versions, not $want (run scripts/set-version.sh $want):" >&2
-	git grep -nE "$re" -- ':!.github' ':!scripts' >&2
+	git grep -nE "$re" -- ':!.github' ':!scripts' ':!docs/releases' >&2
 	bad=1
 else
 	for field in version appVersion; do
@@ -72,6 +74,21 @@ else
 			bad=1
 		fi
 	done
+	# The notes of this release become the body of its GitHub release: they
+	# must name its images, not those of the notes they were copied from.
+	notes=docs/releases/$versions.md
+	if [ -f "$notes" ]; then
+		while IFS= read -r hit; do
+			ref=${hit#*:}
+			case $ref in
+			*/quackmux:"$versions" | */duckdb-engine:"$duckdb-$versions") ;;
+			*)
+				echo "check-image-refs: $notes:${hit%%:*}: $ref is not an image of release $versions" >&2
+				bad=1
+				;;
+			esac
+		done < <(grep -noE "$re" "$notes" || true)
+	fi
 fi
 if [ "$bad" -ne 0 ]; then
 	exit 1
