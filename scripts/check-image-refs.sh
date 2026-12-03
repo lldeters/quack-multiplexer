@@ -11,8 +11,9 @@
 # release, too: the chart's gateway image tag defaults to appVersion. With
 # VERSION (the release workflow passes the tag without its "v"), <version>
 # must be that one. The release notes in docs/releases name the images of
-# their own release and are not checked. scripts/set-version.sh changes all
-# references at once (docs/releasing.md).
+# their own release: only those of <version>, docs/releases/<version>.md, are
+# checked, and they must name its images. scripts/set-version.sh changes all
+# other references at once (docs/releasing.md).
 #
 # IMAGE_REGISTRY overrides the registry prefix (default ghcr.io/lldeters).
 set -euo pipefail
@@ -73,6 +74,21 @@ else
 			bad=1
 		fi
 	done
+	# The notes of this release become the body of its GitHub release: they
+	# must name its images, not those of the notes they were copied from.
+	notes=docs/releases/$versions.md
+	if [ -f "$notes" ]; then
+		while IFS= read -r hit; do
+			ref=${hit#*:}
+			case $ref in
+			*/quackmux:"$versions" | */duckdb-engine:"$duckdb-$versions") ;;
+			*)
+				echo "check-image-refs: $notes:${hit%%:*}: $ref is not an image of release $versions" >&2
+				bad=1
+				;;
+			esac
+		done < <(grep -noE "$re" "$notes" || true)
+	fi
 fi
 if [ "$bad" -ne 0 ]; then
 	exit 1
