@@ -26,7 +26,8 @@ man in den Einstellungen des Repositorys ein („Dependabot security updates“)
 Ein veröffentlichtes GitHub-Release mit einem Tag `vX.Y.Z` startet `release.yml` (siehe „Ablauf“):
 
 1. Die Checks laufen noch einmal, und `scripts/check-image-refs.sh X.Y.Z` prüft, dass das Repository genau dieses
-   Release referenziert, auch `version` und `appVersion` des Helm-Charts.
+   Release referenziert, auch `version` und `appVersion` des Helm-Charts und die Zeile `VERSION=` der
+   [Deployment-Anleitung](deployment.md).
 2. Am GitHub-Release: die Binaries für linux, darwin und windows (amd64 und arm64) als `tar.gz` bzw. `zip`
    (jeweils mit `LICENSE`, `NOTICE` und `THIRD_PARTY_LICENSES`, den Lizenzen der Go-Module aus
    [scripts/third-party-licenses.sh](../scripts/third-party-licenses.sh); ein Modul ohne Lizenzdatei bricht das
@@ -51,7 +52,7 @@ Engine-Images setzt den Engine-Container-Vertrag um (etwa `QUACKMUX_STOP_TIMEOUT
 ## Ablauf
 
 ```sh
-scripts/set-version.sh 0.2.0     # alle Image-Referenzen und die Chart-Version auf das neue Release
+scripts/set-version.sh 0.2.0     # Image-Referenzen, Chart-Version und VERSION= in docs/deployment.md
 git commit -am "release: 0.2.0"  # über einen Pull Request nach main, CI muss grün sein
 ```
 
