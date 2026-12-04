@@ -8,12 +8,14 @@
 #
 # with <duckdb> the DUCKDB_VERSION of the Makefile, and that version and
 # appVersion of the Helm chart (deploy/helm/quackmux/Chart.yaml) are that
-# release, too: the chart's gateway image tag defaults to appVersion. With
-# VERSION (the release workflow passes the tag without its "v"), <version>
-# must be that one. The release notes in docs/releases name the images of
-# their own release: only those of <version>, docs/releases/<version>.md, are
-# checked, and they must name its images. scripts/set-version.sh changes all
-# other references at once (docs/releasing.md).
+# release, too: the chart's gateway image tag defaults to appVersion. So is
+# the release the deployment guide downloads (its line VERSION=... in
+# docs/deployment.md). With VERSION (the release workflow passes the tag
+# without its "v"), <version> must be that one. The release notes in
+# docs/releases name the images of their own release: only those of
+# <version>, docs/releases/<version>.md, are checked, and they must name its
+# images. scripts/set-version.sh changes all other references at once
+# (docs/releasing.md).
 #
 # IMAGE_REGISTRY overrides the registry prefix (default ghcr.io/lldeters).
 set -euo pipefail
@@ -74,6 +76,14 @@ else
 			bad=1
 		fi
 	done
+	# The deployment guide downloads the binary and the chart of one release:
+	# the one whose images it names.
+	guide=docs/deployment.md
+	guide_versions=$(sed -n 's/^VERSION=//p' "$guide" | sort -u)
+	if [ "$guide_versions" != "$versions" ]; then
+		echo "check-image-refs: $guide: VERSION is ${guide_versions:-missing}, not $versions (run scripts/set-version.sh $versions)" >&2
+		bad=1
+	fi
 	# The notes of this release become the body of its GitHub release: they
 	# must name its images, not those of the notes they were copied from.
 	notes=docs/releases/$versions.md

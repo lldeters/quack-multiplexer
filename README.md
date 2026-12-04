@@ -118,7 +118,7 @@ Releases veröffentlichen Binaries und Images für amd64 und arm64 (`ghcr.io/lld
 | [deploy/helm/quackmux](deploy/helm/quackmux) | Helm-Chart mit denselben Objekten (`ha.enabled` wie `overlays/ha`) |
 | [examples](examples) | Beispielkonfigurationen und Client-SQL |
 | [test/e2e](test/e2e) | End-to-End-Tests mit echtem DuckDB (Docker Compose, kind) |
-| [docs](docs) | [Design](docs/design.md), [Protokoll](docs/protocol.md), [TLS](docs/tls.md) (Zertifikate, `ssl_fingerprint`) |
+| [docs](docs) | [Deployment](docs/deployment.md) (Schritt für Schritt in einen eigenen Cluster), [Design](docs/design.md), [Protokoll](docs/protocol.md), [TLS](docs/tls.md) (Zertifikate, `ssl_fingerprint`) |
 
 ## Tests
 
