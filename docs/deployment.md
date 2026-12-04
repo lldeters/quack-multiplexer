@@ -44,6 +44,7 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
 | Zugriff | Nur im Cluster oder von außen über einen L4-Load-Balancer (`externalService`). **Kein HTTP-Ingress** davor: Lange Queries und große Uploads scheitern an dessen Timeouts und Body-Limits. |
 | TLS | Zertifikat eurer CA bzw. von cert-manager im Gateway. Alternativen: TLS am L4-Load-Balancer, oder ein selbstsigniertes Zertifikat. |
 | Auth | Zum Start `static` (Token-Hashes in den Values). JWT (`auth.mode: jwt`), wenn ihr einen IdP anbinden wollt. |
+| Daten | Die Engines halten ihre Datenbank im Speicher. Tabellen, die Benutzer anlegen, verschwinden mit der Engine: 30 min nach der letzten Session (`engine.idleTimeout`, mit `share_level=connection` sofort), wenn das Gateway sie nach einem Upgrade oder einer Änderung ihres Profils ersetzt, nach einer Räumung. Daten, die bleiben sollen, gehören in einen externen Speicher (S3, ein Katalog wie DuckLake) oder auf ein Volume pro Benutzer (`profiles.<name>.persistence`), siehe [Persistente Daten](../deploy/kubernetes/README.md#persistente-daten). |
 
 ## 1. Voraussetzungen prüfen
 
@@ -59,8 +60,16 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
 
   Dazu kommen die Limits der Konfiguration: bis zu 4 Engines pro Benutzer (`limits.maxEnginesPerUser`), insgesamt
   bis zu 40 (`limits.maxEngines`). Eine ResourceQuota oder LimitRange im Namespace muss das zulassen.
-* **Gateway:** pro Replika Requests 250m CPU und 512 Mi, Limits 2 CPU und 2 Gi. Mit HA zwei Replikas, beim Rollout
-  kurz eine dritte.
+
+  **Platte:** Der Scheduler reserviert nur den kleinen Request für ephemeral-storage. Eine Engine, die
+  Zwischenergebnisse auslagert, belegt auf der Platte des Nodes aber bis zu `max_temp_directory_size` (`default`
+  8 GiB, `large` 32 GiB). Die Nodes brauchen so viel freien Platz für jede Engine, die gleichzeitig auslagert;
+  sonst läuft die Platte voll, und das Kubelet räumt Pods, auch fremde. Wer das ausschließen will, setzt den
+  Request auf das Limit
+  ([Plattenplatz für Auslagerungen](../deploy/kubernetes/README.md#plattenplatz-für-auslagerungen)).
+* **Gateway:** pro Replika Requests 250m CPU und 512 Mi, Limits 2 CPU und 2 Gi. Mit HA zwei Replikas und bei jedem
+  Rollout, auch dem `rollout restart` nach einer Zertifikatserneuerung, kurz eine dritte. Nodes und ResourceQuota
+  müssen dafür Platz lassen, sonst bleibt der Rollout hängen (Abhilfe: `ha.rollingUpdate` in Schritt 6).
 * **Images:** Die Nodes müssen `ghcr.io` erreichen. Die Images sind öffentlich, es braucht kein Pull-Secret.
   * Gateway: `ghcr.io/lldeters/quackmux:0.1.1`
   * Engine: `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1`
@@ -155,6 +164,17 @@ secrets:
 
 Den Admin-Token lest ihr dann aus `quackmux-admin-token-own` statt aus `quackmux-admin-token` (Schritt 10).
 
+Den Release-Namen in der Application festlegen. Argo CD nimmt sonst den Namen der Application, und die Objekte
+heißen nach ihm (etwa `quackmux-prod` statt `quackmux`): Dann passen weder die Befehle dieser Anleitung noch der
+Service-Name im Zertifikat.
+
+```yaml
+spec:
+  source:
+    helm:
+      releaseName: quackmux
+```
+
 ## 5. TLS-Zertifikat bereitstellen
 
 Das Gateway bekommt ein Secret `quackmux-tls` mit `tls.crt` und `tls.key`. In das Zertifikat gehören:
@@ -180,8 +200,17 @@ spec:
     name: euer-issuer
 ```
 
+Warten, bis das Zertifikat ausgestellt ist: Vorher gibt es das Secret nicht, und die Gateway-Pods blieben in
+`ContainerCreating` hängen.
+
+```bash
+kubectl -n quackmux wait --for=condition=Ready certificate/quackmux --timeout=15m
+kubectl -n quackmux get secret quackmux-tls
+```
+
 * **Öffentliche CA:** Eine öffentliche CA wie Let's Encrypt stellt nichts für `.svc.cluster.local` aus. Da kein
-  HTTP-Ingress vor dem Gateway steht, braucht sie die DNS-01-Challenge.
+  HTTP-Ingress vor dem Gateway steht, braucht sie die DNS-01-Challenge. Clients im Cluster verbinden sich dann
+  über den externen Namen (Schritt 9).
 * **Erneuerung:** Das Gateway lädt das Zertifikat nur beim Start. Nach jeder Erneuerung ist
   `kubectl -n quackmux rollout restart deployment/quackmux` nötig, z. B. regelmäßig vor Ablauf. Die Sessions
   überleben das.
@@ -249,8 +278,9 @@ networkPolicy:
           kubernetes.io/metadata.name: monitoring
 ```
 
-Das Chart prüft die Werte gegen sein Schema und lehnt unbekannte Schlüssel ab. `config` wird in die mitgelieferte
-Konfiguration gemischt: Was ihr nicht nennt, behält seinen Default.
+Das Chart prüft die Werte gegen sein Schema und lehnt unbekannte Schlüssel ab, nicht aber innerhalb von `config`:
+Einen Tippfehler dort findet erst `quackmux validate` (Schritt 7) oder das Gateway beim Start. `config` wird in die
+mitgelieferte Konfiguration gemischt: Was ihr nicht nennt, behält seinen Default.
 
 ### Idle-Timeout des Load Balancers
 
@@ -291,7 +321,20 @@ config:
 Das Gateway-Image bekommt in eurer Registry dasselbe Tag wie in `ghcr.io` (`image.tag` ist per Default die
 Version des Charts).
 
-Alle Abschnitte gehören unter einen einzigen `config:`-Schlüssel der Datei.
+Ohne Platz für einen dritten Gateway-Pod (Schritt 1), statt des `ha:`-Blocks oben:
+
+```yaml
+ha:
+  enabled: true
+  rollingUpdate:
+    maxSurge: 0
+    maxUnavailable: 1
+```
+
+Dann geht beim Rollout zuerst ein Pod, und bis sein Ersatz bereit ist, gibt es keinen Standby.
+
+Jeder Schlüssel darf in der Datei nur einmal stehen: Alle Abschnitte gehören unter ein einziges `config:` bzw.
+`ha:`.
 
 ## 7. Vorab prüfen
 
@@ -305,8 +348,9 @@ quackmux validate -config config-gerendert.yaml
 
 Erwartet: `configuration is valid`. `validate` liest die Secret-Dateien nicht.
 
-* Ein aus den Quellen gebautes Helm 3 braucht bei `helm template` zusätzlich `--kube-version 1.30.0`; die
-  Release-Binaries von Helm brauchen das nicht.
+* `helm template` kennt ohne Cluster die Kubernetes-Version nicht und nimmt die an, gegen die Helm gebaut ist. Das
+  Chart verlangt 1.30 oder neuer: Release-Binaries ab Helm 3.15 und Helm 4 passen, ältere Helm-3-Releases und ein
+  aus den Quellen gebautes Helm 3 brauchen zusätzlich `--kube-version 1.30.0`.
 * `yq -r` funktioniert mit beiden verbreiteten yq-Varianten (Go und Python).
 
 ## 8. Installieren
@@ -356,9 +400,12 @@ DETACH lake;
 ```
 
 * Ohne Pin scheitert `localhost` mit `server.tls` an `Bad Request`: Der Client spricht `localhost` von sich aus per
-  HTTP an.
-* `SET GLOBAL http_timeout` ist mit Pin nötig. Sonst bricht der Client jeden Request nach 30 s ab, auch ein
-  `ATTACH`, das auf den Start einer Engine wartet.
+  HTTP an. Ohne Pin geht es mit CA-Prüfung (`SET GLOBAL ca_cert_file`, siehe unten) und
+  `ATTACH 'quack:localhost:9494' AS lake (DISABLE_SSL false)`, wenn `DNS:localhost` im Zertifikat steht (wie in
+  Variante B).
+* `SET GLOBAL http_timeout` ist mit Pin nötig. Sonst wartet der gepinnte Client auf jeden Request höchstens 30 s,
+  sobald im Client-Prozess httpfs geladen ist (etwa für S3), sonst 300 s. Das trifft ein `ATTACH`, das auf den
+  Start einer Engine wartet, und jede lange Query.
 
 Das erste `ATTACH` dauert, bis der Engine-Pod läuft, beim ersten Image-Pull länger (Grenze: 3 min). Zusehen:
 
@@ -382,7 +429,9 @@ ATTACH 'quack:quackmux.example.com:9494' AS lake;
   `cat /etc/ssl/certs/ca-certificates.crt ca.crt > bundle.crt`.
 * Optionen hängen an das Token, z. B. `'<token>?share_level=connection&profile=large'`.
 * Clients im Cluster verbinden sich unter `quackmux.quackmux.svc.cluster.local:9494`, ohne `DISABLE_SSL`. Der Name
-  muss dann im Zertifikat stehen, oder sie pinnen es.
+  muss dann im Zertifikat stehen (eigene CA), oder sie pinnen es. Mit einer öffentlichen CA über cert-manager taugt
+  der Pin nicht: Jede Erneuerung ändert den Fingerprint, und nach dem nächsten Neustart des Gateways scheitern alle
+  gepinnten Clients. Dann verbinden sich auch die Clients im Cluster über den externen Namen.
 
 ### Von außen mit Pin
 
@@ -494,6 +543,9 @@ Release Notes lesen, `VERSION` und damit `CHART` auf das neue Release setzen, da
 `-f meine-werte.yaml`. **Nie `--reuse-values`:** Neue Defaults des Charts kämen so nicht an. Die Engines ersetzt das
 Gateway schrittweise; bestehende Sessions laufen auf der alten Engine höchstens `engine.drainTimeout` (1 h) weiter.
 
+Wer das Engine-Image selbst setzt (`config.profiles.<name>.image`, etwa mit eigener Registry), hebt es dort vor dem
+Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen Wert nicht.
+
 ### Zertifikat erneuert
 
 ```bash
@@ -537,7 +589,8 @@ Admin-Token. `kubectl delete namespace quackmux` entfernt alles.
 | `ImagePullBackOff` | Registry nicht erreichbar oder Pull-Secret fehlt. |
 | Gateway-Pod in `CrashLoopBackOff` | `kubectl -n quackmux logs <pod> --previous`: Konfigurationsfehler, ungültige Benutzerliste. |
 | `Authentication failed` | Falscher Hash in `users`, Token abgelaufen, Benutzer `disabled`, oder `SCOPE` passt nicht zum `ATTACH` (Host oder Port). |
-| `Failed to send message` / `Bad Request` | TLS und HTTP passen nicht zusammen: mit TLS kein `DISABLE_SSL`, über `localhost` nur mit Pin. Oder das Idle-Timeout des Load Balancers ist zu kurz. |
+| Gateway-Pods bleiben `ContainerCreating`, Event `FailedMount … secret "quackmux-tls" not found` | Das TLS-Secret fehlt; mit cert-manager ist das Zertifikat noch nicht ausgestellt: `kubectl -n quackmux describe certificate quackmux`. |
+| `Failed to send message` / `Bad Request` | TLS und HTTP passen nicht zusammen: mit TLS kein `DISABLE_SSL true`; `localhost` (Port-Forward) nur mit Pin oder mit `(DISABLE_SSL false)` und `DNS:localhost` im Zertifikat. Oder das Idle-Timeout des Load Balancers ist zu kurz. |
 | `SSL peer certificate or SSH remote key was not OK` | Zertifikat nicht vertrauenswürdig (`ca_cert_file` fehlt oder ohne `GLOBAL`) oder Hostname nicht im Zertifikat. |
 | `gateway is not ready: not the leader` | Port-Forward auf einen bestimmten Pod statt auf `svc/quackmux`. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe für den Benutzer nicht erlaubt. |
@@ -554,15 +607,135 @@ Weitere Fälle: „Fehlersuche“ in `deploy/kubernetes/README.md`.
 ## Kustomize statt Helm
 
 1. Das Repository auf dem Tag des Releases auschecken: `git checkout v$VERSION`.
-2. Ein eigenes Overlay mit `resources: [<pfad>/deploy/kubernetes/overlays/ha]` anlegen. Darin:
-   * `secretGenerator` mit `behavior: replace` für `session-key`, `admin-token` und `users.yaml`. In
-     `base/secrets` stehen nur öffentliche Platzhalter. Anleitung: „Echte Secrets erzeugen“ in
-     `deploy/kubernetes/README.md`.
-   * Den auskommentierten Service `quackmux-external` aus `base/service.yaml` übernehmen, mit
-     `quackmux.io/leader: "true"` im Selektor.
-   * Den TLS-Patch des Deployments und `server.tls` in der Konfiguration, siehe „Von außen: L4-Load-Balancer“ in
-     `deploy/kubernetes/README.md`.
-3. `kubectl apply -k <overlay>`.
+2. Die Schritte 3 bis 5 wie oben. Kustomize legt den Namespace zwar selbst an, aber das TLS-Secret braucht ihn
+   vorher; `kubectl apply -k` übernimmt den vorhandenen Namespace.
+3. Ein eigenes Overlay neben dem Repository anlegen, ohne echte Secrets im Git:
 
-Kustomize legt den Namespace selbst an. Die Schritte 4, 5 und 9 bis 13 gelten genauso; den Admin-Token habt ihr
-dann selbst erzeugt, und statt `helm upgrade` nehmt ihr `kubectl apply -k`.
+   ```
+   meine-umgebung/
+   ├── kustomization.yaml
+   ├── config.yaml
+   ├── service-external.yaml
+   ├── tls-patch.yaml
+   └── secrets/
+       ├── session-key
+       ├── admin-token
+       └── users.yaml
+   ```
+
+   * `secrets/`: wie unter [Echte Secrets erzeugen](../deploy/kubernetes/README.md#echte-secrets-erzeugen).
+     Session-Key und Admin-Token mit `quackmux token | sed -n 's/^token: *//p' > …`, `users.yaml` mit den sha256
+     aus Schritt 4 (Format wie `users:` in Schritt 6).
+   * `config.yaml`: eine vollständige Kopie von `deploy/kubernetes/overlays/ha/config.yaml`, darin unter `server`
+     die drei Zeilen von `tls` einkommentiert. Kustomize mischt nichts in die Datei, das Overlay ersetzt sie ganz.
+     Nicht `base/config.yaml` nehmen: Ohne `ha.enabled: true` liefen zwei Gateways ohne Leader-Election. Prüfen:
+     `quackmux validate -config meine-umgebung/config.yaml`.
+   * `service-external.yaml`:
+
+     ```yaml
+     apiVersion: v1
+     kind: Service
+     metadata:
+       name: quackmux-external
+       namespace: quackmux
+       labels:
+         app.kubernetes.io/name: quackmux
+         app.kubernetes.io/component: gateway
+         app.kubernetes.io/part-of: quackmux
+       annotations: {}                  # Idle-Timeout des Load Balancers, siehe Schritt 6
+     spec:
+       type: LoadBalancer
+       externalTrafficPolicy: Local
+       loadBalancerSourceRanges:
+         - 10.0.0.0/8                   # nur eure Client-Netze
+       selector:
+         app.kubernetes.io/name: quackmux
+         app.kubernetes.io/component: gateway
+         quackmux.io/leader: "true"     # nur der Leader bedient
+       ports:
+         - name: quack
+           port: 9494
+           targetPort: quack
+           protocol: TCP
+     ```
+
+   * `tls-patch.yaml`:
+
+     ```yaml
+     apiVersion: apps/v1
+     kind: Deployment
+     metadata:
+       name: quackmux
+     spec:
+       template:
+         spec:
+           containers:
+             - name: gateway
+               volumeMounts:
+                 - name: tls
+                   mountPath: /etc/quackmux/tls
+                   readOnly: true
+           volumes:
+             - name: tls
+               secret:
+                 secretName: quackmux-tls
+                 defaultMode: 0440
+     ```
+
+   * `kustomization.yaml`:
+
+     ```yaml
+     apiVersion: kustomize.config.k8s.io/v1beta1
+     kind: Kustomization
+     resources:
+       - ../quack-multiplexer/deploy/kubernetes/overlays/ha
+       - service-external.yaml
+     secretGenerator:
+       - name: quackmux-session-key
+         behavior: replace
+         files: [key=secrets/session-key]
+       - name: quackmux-admin-token
+         behavior: replace
+         files: [token=secrets/admin-token]
+       - name: quackmux-users
+         behavior: replace
+         files: [users.yaml=secrets/users.yaml]
+     configMapGenerator:
+       - name: quackmux-config
+         behavior: replace
+         files: [config.yaml]
+     patches:
+       - path: tls-patch.yaml
+       # Nur für Prometheus in einem anderen Namespace: Port 9495 auch von dort.
+       - target:
+           kind: NetworkPolicy
+           name: quackmux-gateway
+         patch: |-
+           - op: add
+             path: /spec/ingress/1/from/-
+             value:
+               namespaceSelector:
+                 matchLabels:
+                   kubernetes.io/metadata.name: monitoring
+     ```
+
+4. Anwenden und warten:
+
+   ```bash
+   kubectl apply -k meine-umgebung
+   kubectl -n quackmux rollout status deployment/quackmux
+   ```
+
+Danach gelten die Schritte 9 bis 13 sinngemäß, mit diesen Unterschieden:
+
+* **Admin-Token:** aus eurer Datei `meine-umgebung/secrets/admin-token`; das Secret im Cluster trägt einen
+  Hash-Suffix im Namen.
+* **Änderungen** (Benutzer, Konfiguration, neues Release): Dateien anpassen, dann `kubectl apply -k meine-umgebung`
+  statt `helm upgrade`. Für ein neues Release das Repository auf dessen Tag holen und in `config.yaml` die Images der
+  Profile (`profiles.<name>.image`) selbst nachziehen: Die eigene Kopie ändert kein Release.
+* **Alte ConfigMaps und Secrets** mit Hash-Suffix bleiben für `kubectl rollout undo` stehen. Der Befehl aus
+  Schritt 12 passt nicht, das Label `app.kubernetes.io/instance` setzt nur Helm
+  ([Konfiguration ändern](../deploy/kubernetes/README.md#konfiguration-ändern)).
+* **Deinstallieren:** `kubectl delete -k meine-umgebung` löscht den ganzen Namespace, mit Engines und allen
+  Daten-Volumes. Wer den Namespace behalten will: „Achtung beim Deinstallieren“ unter
+  [Persistente Daten](../deploy/kubernetes/README.md#persistente-daten).
