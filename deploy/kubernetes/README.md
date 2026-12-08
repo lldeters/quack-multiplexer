@@ -482,7 +482,7 @@ als Profile mit `extends: s` bzw. `extends: l`; `?profile=large` funktioniert al
   wer bei `default` bleiben will, setzt `config.defaults.profile: default`.
 
 Später entfernt: Sobald kein Client mehr `default` oder `large` wählt
-(`quackmux_sessions_opened_total{profile="large"}` steigt nicht mehr), `config.profiles.default: null` und
+(`quackmux_sessions_opened_total{profile=~"default|large"}` steigt nicht mehr), `config.profiles.default: null` und
 `config.profiles.large: null` setzen bzw. die beiden Profile aus der eigenen Datei löschen. Ein Client mit
 `?profile=large` bekommt dann `quackmux: not permitted: unknown profile "large"`. In einer späteren Version fallen
 sie auch aus der mitgelieferten Konfiguration.
