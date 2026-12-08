@@ -240,6 +240,9 @@ func TestChartRefuses(t *testing.T) {
 		{"own configuration with another engine namespace", "analytics", []string{"--set-file", "configYaml=" + base}, "release namespace"},
 		{"engine namespace by values", "quackmux", []string{"--set", "config.provider.kubernetes.namespace=other"}, "release namespace"},
 		{"configuration that is no map", "quackmux", []string{"--set", "configYaml=- a"}, "not a YAML map"},
+		// large extends l: removing l alone would stop the gateway at start-up.
+		{"size removed that another profile extends", "quackmux", []string{"--set", "config.profiles.l=null"}, "profiles.large extends l, which the configuration does not define"},
+		{"profile that extends an unknown one", "quackmux", []string{"--set", "config.profiles.mine.extends=nope"}, "profiles.mine extends nope"},
 		{"service account without a name", "quackmux", []string{"--set", "serviceAccount.create=false"}, "serviceAccount.name is required"},
 		{"unknown value", "quackmux", []string{"--set", "ha.enable=true"}, "enable"},
 		// The chart stops rendering a Secret it generates once it is named as

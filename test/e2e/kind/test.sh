@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # End-to-end scenarios against the kind cluster prepared by setup.sh: engine
-# pods per share level, the loss of an engine pod, a gateway restart and
-# engines with a data volume per key (persistent profile), all with real
-# DuckDB 2.0 clients (see ../README.md).
+# pods per share level, the loss of an engine pod, a gateway restart, engines
+# with a data volume per key (persistent profile) and an engine size with its
+# limits (profile sized), all with real DuckDB 2.0 clients (see ../README.md).
 #
 #   bash test/e2e/kind/test.sh
 #

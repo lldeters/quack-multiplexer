@@ -137,3 +137,103 @@ profiles:
 	_, err = conn("s4", "carol")
 	wantProfileLimit(t, err, "default", "maxEngines")
 }
+
+// A profile that inherits a limit through extends shares it with the
+// profile that sets it: the transitional name large adds no engines of
+// size l. A profile that sets the limit itself counts on its own.
+func TestProfileLimitsAreSharedWithInheritingProfiles(t *testing.T) {
+	m, _ := newManager(t, `
+profiles:
+  default: {}
+  l: {maxEngines: 3, maxEnginesPerUser: 2}
+  large: {extends: l}
+  l-own: {extends: l, maxEngines: 1, maxEnginesPerUser: 1}
+`, fake.New())
+	if _, err := acquireUser(m, "alice", "one", "l"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireUser(m, "alice", "two", "large"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := acquireUser(m, "alice", "three", "large")
+	if !errors.Is(err, engine.ErrLimit) || !strings.Contains(err.Error(), "engine limit reached for profile large") ||
+		!strings.Contains(err.Error(), "(profiles.l.maxEnginesPerUser)") {
+		t.Errorf("error %q does not name the profile that sets the limit", err)
+	}
+	if _, err := acquireUser(m, "bob", "one", "l"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = acquireUser(m, "carol", "one", "large")
+	if !errors.Is(err, engine.ErrLimit) || !strings.Contains(err.Error(), "engine limit reached for profile large") ||
+		!strings.Contains(err.Error(), "3 engines running (profiles.l.maxEngines)") {
+		t.Errorf("error %q does not count the engines of l and large together", err)
+	}
+	// l-own sets its own limits and is not part of l's budget.
+	if _, err := acquireUser(m, "carol", "one", "l-own"); err != nil {
+		t.Fatalf("l-own: %v", err)
+	}
+	_, err = acquireUser(m, "dave", "one", "l-own")
+	wantProfileLimit(t, err, "l-own", "maxEngines")
+}
+
+// A draining engine takes no new sessions, so it does not count against the
+// per-user limits: a user whose engine is being replaced gets a new one.
+// The profile's maxEngines still counts it.
+func TestDrainingEnginesDoNotCountPerUser(t *testing.T) {
+	m, _ := newManager(t, `
+limits: {maxEnginesPerUser: 1}
+profiles:
+  default: {}
+  xl: {maxEngines: 2, maxEnginesPerUser: 1}
+`, fake.New())
+	l, err := acquireUser(m, "alice", "default", "xl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Commit() // a session stays on the old engine while it drains
+	if err := m.Drain(l.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := acquireUser(m, "alice", "default", "xl")
+	if err != nil {
+		t.Fatalf("new engine while the old one drains: %v", err)
+	}
+	if l2.ID == l.ID {
+		t.Fatalf("got the draining engine %s", l.ID)
+	}
+	l2.Commit()
+	if err := m.Drain(l2.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	// Two engines of xl hold resources: maxEngines refuses a third.
+	_, err = acquireUser(m, "alice", "default", "xl")
+	wantProfileLimit(t, err, "xl", "maxEngines")
+}
+
+// A profile's idleTimeout applies to its USER, GROUP and SERVER engines;
+// a CONNECTION engine still ends with its session.
+func TestProfileIdleTimeoutSparesConnectionEngines(t *testing.T) {
+	m, _ := newManager(t, `
+profiles:
+  default: {}
+  l: {idleTimeout: 15m, maxEnginesPerUser: 1}
+`, fake.New())
+	k := engine.Key{ShareLevel: engine.ShareConnection, Owner: "session-1", Profile: "l"}
+	l, err := m.Acquire(context.Background(), k, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Commit()
+	m.DetachSession(l.ID)
+	m.Reconcile()
+	for _, v := range m.List() {
+		if v.ID == l.ID && v.State != engine.StateTerminating {
+			t.Fatalf("CONNECTION engine of l after its session: %s, want %s", v.State, engine.StateTerminating)
+		}
+	}
+	// The next ATTACH of the user gets a new engine at once.
+	k.Owner = "session-2"
+	if _, err := m.Acquire(context.Background(), k, "alice"); err != nil {
+		t.Fatalf("next CONNECTION session: %v", err)
+	}
+}

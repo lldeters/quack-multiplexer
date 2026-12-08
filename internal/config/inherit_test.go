@@ -189,3 +189,124 @@ profiles:
 		t.Errorf("cpu: null left a CPU limit of %v (the API server would reject a limit of 0 below the request)", p.Resources.Limits)
 	}
 }
+
+// The implicit profile "default", which exists when the file defines none,
+// inherits profileDefaults too.
+func TestProfileDefaultsReachTheImplicitProfile(t *testing.T) {
+	for name, profiles := range map[string]string{
+		"no profiles":    "",
+		"empty profiles": "profiles: {}\n",
+		"null profiles":  "profiles: null\n",
+		"all removed":    "profiles: {default: null}\n",
+	} {
+		c, err := Parse([]byte("auth: {mode: none}\nprofileDefaults: {image: reg/x:1, serviceAccountName: sa}\n" + profiles))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		p, ok := c.Profiles[DefaultProfileName]
+		if len(c.Profiles) != 1 || !ok || p.Image != "reg/x:1" || p.ServiceAccountName != "sa" {
+			t.Errorf("%s: profiles %v, default %+v: want only default with the values of profileDefaults", name, slices.Collect(maps.Keys(c.Profiles)), p)
+		}
+	}
+}
+
+// extends is read as the typed decoding reads it: a number names a profile
+// too, and so does a key in another case.
+func TestExtendsAsTheTypedDecodingReadsIt(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+defaults: {profile: big}
+profiles:
+  "8": {description: eight, settings: {threads: "8"}, maxEngines: 2}
+  big: {extends: 8}
+  other: {Extends: "8"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"big", "other"} {
+		p := c.Profiles[name]
+		if p.Extends != "8" || p.Description != "eight" || p.Settings["threads"] != "8" || p.MaxEngines != 2 {
+			t.Errorf("%s: extends %q, description %q, settings %v, maxEngines %d: want the values of profile 8",
+				name, p.Extends, p.Description, p.Settings, p.MaxEngines)
+		}
+	}
+	for _, cfg := range []string{"big: {extends: 9}", "big: {Extends: missing}"} {
+		_, err := Parse([]byte("auth: {mode: none}\nprofiles:\n  " + cfg + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "is not defined") {
+			t.Errorf("%s: got %v, want an undefined parent", cfg, err)
+		}
+	}
+}
+
+// A profile's own values win whatever the case of their keys, which the
+// typed decoding ignores; two keys for one field are an error.
+func TestProfileKeysInAnotherCase(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+profileDefaults: {image: reg/defaults:1, settings: {threads: "1"}, resources: {limits: {memory: 1Gi}}}
+Profiles:
+  default:
+    Image: reg/own:2
+    Settings: {threads: "8"}
+    Resources: {Limits: {cpu: "2"}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Profiles["default"]
+	if p.Image != "reg/own:2" || p.Settings["threads"] != "8" {
+		t.Errorf("image %q, settings %v: the profile's own values must win", p.Image, p.Settings)
+	}
+	if got := p.Resources.Limits; got.Memory().String() != "1Gi" || got.Cpu().String() != "2" {
+		t.Errorf("limits %v: want memory 1Gi (inherited) and cpu 2 (own)", got)
+	}
+	_, err = Parse([]byte("auth: {mode: none}\nprofiles:\n  default: {image: a, Image: b}\n"))
+	if err == nil || !strings.Contains(err.Error(), "both set the field \"image\"") {
+		t.Errorf("two keys for one field: got %v", err)
+	}
+}
+
+// The limits of a profile apply to the profiles that inherit them, as one
+// budget; a profile that sets a limit itself, or removes it, has its own.
+func TestProfileLimitScope(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+defaults: {profile: plain}
+profiles:
+  l: {maxEngines: 8, maxEnginesPerUser: 2}
+  large: {extends: l}
+  later: {extends: large}
+  own: {extends: l, maxEnginesPerUser: 1}
+  open: {extends: l, maxEngines: null}
+  plain: {}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		profile         string
+		engines, user   string
+		maxEngines, max int
+	}{
+		{"l", "l", "l", 8, 2},
+		{"large", "l", "l", 8, 2},
+		{"later", "l", "l", 8, 2},
+		{"own", "l", "own", 8, 1},
+		{"open", "open", "l", 0, 2},
+		{"plain", "plain", "plain", 0, 0},
+		{"unknown", "unknown", "unknown", 0, 0},
+	} {
+		p := c.Profiles[tc.profile]
+		if got := c.ProfileLimitScope(tc.profile, false); got != tc.engines || p.MaxEngines != tc.maxEngines {
+			t.Errorf("%s: maxEngines %d of %q, want %d of %q", tc.profile, p.MaxEngines, got, tc.maxEngines, tc.engines)
+		}
+		if got := c.ProfileLimitScope(tc.profile, true); got != tc.user || p.MaxEnginesPerUser != tc.max {
+			t.Errorf("%s: maxEnginesPerUser %d of %q, want %d of %q", tc.profile, p.MaxEnginesPerUser, got, tc.max, tc.user)
+		}
+	}
+	_, err = Parse([]byte("auth: {mode: none}\nprofileDefaults: {maxEngines: 4}\n"))
+	if err == nil || !strings.Contains(err.Error(), "profileDefaults.maxEngines and maxEnginesPerUser are not allowed") {
+		t.Errorf("maxEngines in profileDefaults: got %v", err)
+	}
+}

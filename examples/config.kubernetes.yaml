@@ -193,10 +193,10 @@ overrides: []
 #     groups: []
 #     defaults:
 #       shareLevel: CONNECTION
-#       profile: large
+#       profile: l
 #     # What matching users may request ([] = no extra restriction).
 #     allowedShareLevels: [CONNECTION]
-#     allowedProfiles: [large]
+#     allowedProfiles: [l]
 #     # Replaces limits.maxSessionsPerUser for matching users (0 = keep it).
 #     maxSessions: 20
 #     # Replaces the query time limit of the profile and limits.queryTimeout
@@ -233,8 +233,8 @@ session:
   checkInterval: 5s
 
 # -----------------------------------------------------------------------------
-# Engine lifecycle. Profiles can override startupTimeout, idleTimeout and
-# maxLifetime.
+# Engine lifecycle. Profiles can override startupTimeout, idleTimeout (of
+# their USER, GROUP and SERVER engines) and maxLifetime.
 engine:
   # Launch budget until an engine is ready
   # (Kyuubi: kyuubi.session.engine.initialize.timeout).
@@ -285,7 +285,8 @@ limits:
   maxEngines: 0
   # Engines a user caused to be started or claimed (a warm engine), of any
   # share level: also a SERVER or GROUP engine (e.g. for a new subdomain)
-  # counts against the user whose session started it.
+  # counts against the user whose session started it. Draining engines do
+  # not count here (they end with their last session), only for maxEngines.
   maxEnginesPerUser: 0
   # Engines launching at the same time (0 means the default, 20).
   maxStartingEngines: 20
@@ -523,19 +524,26 @@ profiles:
     # applies as well): starting, ready and draining ones, warm ones
     # included. Beyond it a new engine fails with "engine limit reached for
     # profile <name>"; the warm pool is only refilled below it (validate
-    # warns if warmPool.size is not below it).
+    # warns if warmPool.size is not below it). A profile that inherits the
+    # limit through extends shares it: the engines of both count together
+    # (the error names the profile that sets it). Set the limit in the
+    # child, or null it, to give the child a budget of its own. Not allowed
+    # in profileDefaults (limits.maxEngines bounds all profiles together).
     maxEngines: 0
     # Engines of this profile that one user caused to be started or claimed
     # from the warm pool, of any share level (0 = no limit of its own;
     # limits.maxEnginesPerUser applies as well). Sessions on an engine that
-    # already runs do not count.
+    # already runs do not count, nor do draining engines. Shared with
+    # inheriting profiles like maxEngines; not allowed in profileDefaults.
     maxEnginesPerUser: 0
     # maxEngines: 4
     # maxEnginesPerUser: 1
     # Lifecycle overrides (null = the engine.* value).
     startupTimeout: null
     # startupTimeout: 10m
-    # One idle timeout for all share levels of this profile.
+    # One idle timeout for the USER, GROUP and SERVER engines of this
+    # profile. CONNECTION engines keep engine.idleTimeout.CONNECTION (0s:
+    # they end with their session).
     idleTimeout: null
     # idleTimeout: 5m
     maxLifetime: null

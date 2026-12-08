@@ -28,13 +28,14 @@ Alle Konfigurationsoptionen mit ihren Defaults stehen in
   * Gateway `ghcr.io/lldeters/quackmux:0.1.1`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
     Deployment übergibt nur die Argumente `serve -config /etc/quackmux/config.yaml`.
   * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
-    aus [images/engine](../../images/engine), je Profil in `config.yaml` eingetragen (`profiles.<name>.image`).
+    aus [images/engine](../../images/engine), in `config.yaml` für alle Größen in `profileDefaults.image`
+    eingetragen (`profiles.<name>.image` überschreibt es für eine Größe).
   * Beide Images veröffentlicht der Release-Workflow für amd64 und arm64 auf der GitHub Container Registry
     ([docs/releasing.md](../../docs/releasing.md)). Die Tags sind unveränderlich; ein neues Release ändert die
     Referenzen im Repository.
   * Eigene Registry: das Gateway-Image per `kustomize edit set image ghcr.io/lldeters/quackmux=registry.example.com/quackmux:1.2.3`
     (bzw. `images:` im Overlay), das Engine-Image in `config.yaml`. Private Registries brauchen
-    `imagePullSecrets`: für das Gateway per Patch des Deployments, für Engines in `profiles.<name>.imagePullSecrets`.
+    `imagePullSecrets`: für das Gateway per Patch des Deployments, für Engines in `profileDefaults.imagePullSecrets`.
 
 ## Installation
 
@@ -400,9 +401,16 @@ Zwei Felder je Profil begrenzen die Engines einer Größe, zusätzlich zu `limit
   `warmPool.size` nicht darunter liegt.
 * **`profiles.<name>.maxEnginesPerUser`** zählt die Engines des Profils, die Sessions eines Benutzers gestartet
   oder aus dem Warm-Pool übernommen haben, jedes Share-Levels: Auch eine `server`-Engine für eine neue Subdomain
-  zählt für den, dessen Session sie gestartet hat. Sessions auf einer Engine, die schon läuft, zählen nicht.
-  Meldung: `engine limit reached for profile xl: user "alice" already has 1 engines of it
+  zählt für den, dessen Session sie gestartet hat. Sessions auf einer Engine, die schon läuft, zählen nicht,
+  ebenso wenig auslaufende Engines (sie enden mit ihrer letzten Session, für `maxEngines` zählen sie weiter).
+  Meldung: `engine limit reached for profile xl: user "alice" already has 1 engines of this size
   (profiles.xl.maxEnginesPerUser)`.
+
+**Geerbte Grenzen teilen sich das Budget.** Erbt ein Profil eine Grenze über `extends`, zählen seine Engines mit
+denen des Profils, das sie setzt: `large` (`extends: l`) und `l` haben zusammen höchstens 8 Engines und 2 pro
+Benutzer, und die Meldung nennt `profiles.l.maxEngines`. Ein eigenes Budget bekommt ein Profil, das die Grenze
+selbst setzt (z. B. `l-dediziert` mit `maxEngines: 4`) oder mit `null` aufhebt. In `profileDefaults` sind die
+beiden Felder nicht erlaubt; für alle Größen zusammen gelten `limits.maxEngines` und `limits.maxEnginesPerUser`.
 
 Abgelehnte Starts zählt `quackmux_connect_failures_total{reason="limit"}`. Welche Engines welcher Größe laufen,
 zeigt `GET /api/v1/engines` (Feld `profile`) oder `kubectl -n quackmux get pods -L quackmux.io/profile`. Die
@@ -478,6 +486,11 @@ Später entfernt: Sobald kein Client mehr `default` oder `large` wählt
 `config.profiles.large: null` setzen bzw. die beiden Profile aus der eigenen Datei löschen. Ein Client mit
 `?profile=large` bekommt dann `quackmux: not permitted: unknown profile "large"`. In einer späteren Version fallen
 sie auch aus der mitgelieferten Konfiguration.
+
+Wer eine Größe entfernt, entfernt auch die Profile, die von ihr erben: `config.profiles.l: null` allein lehnt das
+Chart beim Rendern ab (`profiles.large extends l, which the configuration does not define`), mit
+`config.profiles.large: null` dazu geht es. Ebenso `s` nur zusammen mit `default`; `defaults.profile` muss dann
+auf eine verbliebene Größe zeigen. Mit Kustomize lehnt `quackmux validate` die Datei ab.
 
 ## Admin-API
 
@@ -1355,7 +1368,7 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | Engine-Pod bleibt `Pending`; Client: `quackmux: could not provide an engine: engine did not become ready in time (3m0s)` | Zu wenig CPU, Speicher oder ephemerer Speicher für die Requests des Profils (Events: `Insufficient cpu`, `Insufficient memory`, `Insufficient ephemeral-storage`), ResourceQuota, NodeSelector oder Taints passen nicht. `kubectl describe pod` zeigt den Grund in den Events. Requests verkleinern, Nodes ergänzen oder `startupTimeout` erhöhen (etwa wenn der Cluster-Autoscaler erst einen Node startet). |
 | `Out of Memory Error: failed to offload data block … This limit was set by the 'max_temp_directory_size' setting.` | Die Query braucht mehr Platz zum Auslagern, als `settings.max_temp_directory_size` des Profils erlaubt. Nur sie scheitert, Session und Engine bleiben; auf einer geteilten Engine zählen die Auslagerungen aller Sessions zusammen. Mehr Speicher (`memory_limit` und `limits.memory`) oder die Grenze zusammen mit `limits.ephemeral-storage` anheben ([Plattenplatz für Auslagerungen](#plattenplatz-für-auslagerungen)). |
 | `quackmux: session closed: engine failed: engine container terminated: Completed (exit code 0)` oder `… engine failed: pod failed: Evicted: …`; Event `Evicted` am Engine-Pod: `Pod ephemeral local storage usage exceeds the total limit of containers …` | Das Kubelet hat die Engine geräumt: Der Pod belegte mehr als `limits.ephemeral-storage` (Auslagerungen und andere Dateien in `/tmp`, Container-Log). Die Engine beendet sich dabei sauber; in Kubernetes 1.37 endet der Pod deshalb als `Succeeded` ohne Grund, und nur sein Event nennt die Räumung (`kubectl -n quackmux get events --field-selector involvedObject.name=<pod>`). Setzt Kubernetes den Grund am Pod, steht er in der Meldung (`pod failed: Evicted: …`). Alle Sessions der Engine enden, das nächste `ATTACH` startet eine neue. Meist hat auf einer Engine ohne `lock_configuration` eine Session die Grenze per `SET GLOBAL max_temp_directory_size` angehoben oder selbst Dateien nach `/tmp` geschrieben; sonst liegt `max_temp_directory_size` zu nah am Limit. Mit `The node was low on resource: ephemeral-storage` war stattdessen die Platte des Nodes voll: Die kleinen Requests überbuchen sie, und das Kubelet räumt zuerst Pods, die mehr als ihren Request belegen ([Plattenplatz für Auslagerungen](#plattenplatz-für-auslagerungen)). Der geräumte Pod bleibt `engine.failedRetention` lang stehen. |
-| `ImagePullBackOff` / `ErrImagePull` | Image-Name oder Tag falsch, Registry nicht erreichbar, private Registry ohne `imagePullSecrets`. Gateway: Deployment patchen; Engines: `profiles.<name>.image` und `imagePullSecrets`. kind: Images mit `kind load docker-image` laden. Fehlgeschlagene Engine-Pods bleiben `engine.failedRetention` (10 min) zur Analyse stehen. |
+| `ImagePullBackOff` / `ErrImagePull` | Image-Name oder Tag falsch, Registry nicht erreichbar, private Registry ohne `imagePullSecrets`. Gateway: Deployment patchen; Engines: `profileDefaults.image` und `profileDefaults.imagePullSecrets` (oder dieselben Felder in `profiles.<name>`, wenn eine Größe sie überschreibt). kind: Images mit `kind load docker-image` laden. Fehlgeschlagene Engine-Pods bleiben `engine.failedRetention` (10 min) zur Analyse stehen. |
 | Gateway-Log: `launch failed: … violates PodSecurity "restricted…"` | Ein Pod-Template des Profils enthält einen Container ohne gehärteten Security-Context (z. B. einen Sidecar). Template anpassen oder den Namespace bewusst auf `enforce: baseline` stellen. |
 | Gateway-Pod in `CrashLoopBackOff` | `kubectl -n quackmux logs deployment/quackmux --previous` (mit `overlays/ha`: `kubectl -n quackmux logs <pod> --previous`, sonst wählt kubectl einen bereiten Pod): Konfigurationsfehler (unbekanntes Feld), fehlende oder ungültige `users.yaml`, Session-Key kürzer als 16 Bytes. |
 | `Authentication failed` | Token unbekannt (in `users.yaml` gehört das sha256 des Tokens ohne `?…`), abgelaufen (`expires`) oder der Benutzer ist `disabled`. Passt der `SCOPE` des Secrets nicht zum Ziel des `ATTACH` (anderer Host oder Port, `localhost` statt `127.0.0.1`), verwendet der Client das Secret nicht. Gateway-Log: `authentication failed` mit Grund; Metrik `quackmux_auth_failures_total`. |
@@ -1373,7 +1386,7 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | HA: Leader bleibt `0/1 READY` mit `starting up`, Service ohne Endpunkt, Log: `not allowed to list/watch engine pods …` | Der Leader kann seine Engine-Registry nicht synchronisieren, und solange er die Lease verlängert, übernimmt niemand. Rechte im Engine-Namespace ergänzen (`base/rbac.yaml`); danach bedient er ohne Neustart. |
 | HA: Gateway startet nicht, Log: `ha: leader election needs the gateway to run as a Kubernetes pod …`, `ha: the gateway pod … does not exist`, `ha: the gateway may not label its pod …` oder `ha: this replica could never lead …` | `POD_NAME` und `POD_NAMESPACE` fehlen oder nennen nicht diesen Pod (Downward-API wie in `base/deployment.yaml`), der Role fehlt `patch` auf Pods im Namespace des Gateways, oder im Namespace der Lease oder der Engines fehlen Role und RoleBinding (`base/rbac.yaml`; die Meldung nennt die fehlenden Rechte). |
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
-| `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht; `GET /api/v1/engines` zeigt, wer sie belegt. |
+| `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe sind für den Benutzer nicht erlaubt (`allowedShareLevels`, `allowedUsers`, `allowedGroups`, `allowedSubdomains`, `overrides`). |
 | `quackmux: could not provide an engine: … the previous engine of this key still holds its data volume …` | Persistentes Profil: Die vorige Engine des Schlüssels läuft noch aus (Drain) oder ihr Pod hängt in `Terminating` (Node ausgefallen, siehe [Persistente Daten](#persistente-daten)); `GET /api/v1/engines` zeigt sie. Mit `(engine pod … exists …)` gibt es einen Pod des Schlüssels, den das Gateway nicht kennt: `kubectl get pods -l quackmux.io/key-hash=<hash>`. Ist sein Token-Secret lesbar, übernimmt das Gateway ihn nach wenigen Sekunden. |
 | `quackmux: could not provide an engine: … this gateway does not hold a fresh leader lease` | Persistentes Profil mit HA: Das `ATTACH` erreichte einen Leader, der gerade seine Lease verliert. Wiederholen. |

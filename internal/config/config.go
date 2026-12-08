@@ -405,10 +405,18 @@ type Profile struct {
 	// and MaxEnginesPerUser the engines of this profile that one user
 	// started or claimed (0 = no bound beyond limits.*). limits.maxEngines
 	// and limits.maxEnginesPerUser count engines whatever their size; these
-	// keep a few users from reserving the cluster with large engines.
+	// keep a few users from reserving the cluster with large engines. A
+	// profile that inherits a limit through extends shares it with the
+	// profile that sets it (Config.ProfileLimitScope).
 	MaxEngines        int `json:"maxEngines,omitempty"`
 	MaxEnginesPerUser int `json:"maxEnginesPerUser,omitempty"`
-	// Lifecycle overrides (nil = engine.* defaults).
+	// maxEnginesScope and maxEnginesPerUserScope name the profile that sets
+	// MaxEngines and MaxEnginesPerUser: this one or one it extends. Empty
+	// means this one.
+	maxEnginesScope, maxEnginesPerUserScope string
+	// Lifecycle overrides (nil = engine.* defaults). IdleTimeout covers
+	// USER, GROUP and SERVER engines; CONNECTION engines keep
+	// engine.idleTimeout.CONNECTION (see EngineIdleTimeout).
 	StartupTimeout *Duration `json:"startupTimeout,omitempty"`
 	IdleTimeout    *Duration `json:"idleTimeout,omitempty"`
 	MaxLifetime    *Duration `json:"maxLifetime,omitempty"`
@@ -528,14 +536,24 @@ func Parse(raw []byte) (*Config, error) {
 	if err := yaml.UnmarshalStrict(raw, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	resolved, err := resolveProfiles(raw)
+	extends := make(map[string]string, len(c.Profiles))
+	for name, p := range c.Profiles {
+		extends[name] = p.Extends
+	}
+	res, err := resolveProfiles(raw, extends)
 	if err != nil {
 		return nil, err
 	}
-	if resolved != nil {
+	if res.json != nil {
 		c = Config{}
-		if err := yaml.UnmarshalStrict(resolved, &c); err != nil {
+		if err := yaml.UnmarshalStrict(res.json, &c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
+		}
+		for name, sc := range res.scopes {
+			if p, ok := c.Profiles[name]; ok {
+				p.maxEnginesScope, p.maxEnginesPerUserScope = sc.maxEngines, sc.maxEnginesPerUser
+				c.Profiles[name] = p
+			}
 		}
 	}
 	c.ApplyDefaults()
@@ -783,6 +801,10 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.ProfileDefaults.MaxEngines != 0 || c.ProfileDefaults.MaxEnginesPerUser != 0 {
+		add("profileDefaults.maxEngines and maxEnginesPerUser are not allowed: limits.maxEngines and " +
+			"limits.maxEnginesPerUser bound all profiles together; set the limits of a size in its profile")
+	}
 	if c.ProfileDefaults.Extends != "" {
 		add("profileDefaults.extends is not allowed: profileDefaults applies to every profile")
 	}
@@ -961,11 +983,33 @@ func isIdentifier(s string) bool {
 }
 
 // EngineIdleTimeout resolves the idle timeout for a share level and profile.
+// A profile's idleTimeout applies to its USER, GROUP and SERVER engines;
+// CONNECTION engines keep engine.idleTimeout.CONNECTION (default: they end
+// with their session), since no other session can ever use them.
 func (c *Config) EngineIdleTimeout(level, profile string) time.Duration {
-	if p, ok := c.Profiles[profile]; ok && p.IdleTimeout != nil {
+	level = strings.ToUpper(level)
+	if p, ok := c.Profiles[profile]; ok && p.IdleTimeout != nil && level != "CONNECTION" {
 		return p.IdleTimeout.Duration
 	}
-	return c.Engine.IdleTimeout[strings.ToUpper(level)].Duration
+	return c.Engine.IdleTimeout[level].Duration
+}
+
+// ProfileLimitScope returns the profile whose maxEngines (or, with perUser,
+// maxEnginesPerUser) applies to profile: the profile itself, or the profile
+// of its extends chain that sets the limit. The engines of all profiles
+// with the same scope count against the limit together, so that a profile
+// that only extends another one (a transitional name, a variant on other
+// nodes) does not get a budget of its own.
+func (c *Config) ProfileLimitScope(profile string, perUser bool) string {
+	p := c.Profiles[profile]
+	scope := p.maxEnginesScope
+	if perUser {
+		scope = p.maxEnginesPerUserScope
+	}
+	if scope == "" {
+		return profile
+	}
+	return scope
 }
 
 // EngineStartupTimeout resolves the startup timeout for a profile.

@@ -44,7 +44,7 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
 | Zugriff | Nur im Cluster oder von außen über einen L4-Load-Balancer (`externalService`). **Kein HTTP-Ingress** davor: Lange Queries und große Uploads scheitern an dessen Timeouts und Body-Limits. |
 | TLS | Zertifikat eurer CA bzw. von cert-manager im Gateway. Alternativen: TLS am L4-Load-Balancer, oder ein selbstsigniertes Zertifikat. |
 | Auth | Zum Start `static` (Token-Hashes in den Values). JWT (`auth.mode: jwt`), wenn ihr einen IdP anbinden wollt. |
-| Daten | Die Engines halten ihre Datenbank im Speicher. Tabellen, die Benutzer anlegen, verschwinden mit der Engine: 30 min nach der letzten Session (`engine.idleTimeout`, mit `share_level=connection` sofort), wenn das Gateway sie nach einem Upgrade oder einer Änderung ihres Profils ersetzt, nach einer Räumung. Daten, die bleiben sollen, gehören in einen externen Speicher (S3, ein Katalog wie DuckLake) oder auf ein Volume pro Benutzer (`profiles.<name>.persistence`), siehe [Persistente Daten](../deploy/kubernetes/README.md#persistente-daten). |
+| Daten | Die Engines halten ihre Datenbank im Speicher. Tabellen, die Benutzer anlegen, verschwinden mit der Engine: 30 min nach der letzten Session (`engine.idleTimeout`; bei den Größen `l` und `xl` 15 bzw. 10 min, mit `share_level=connection` sofort), wenn das Gateway sie nach einem Upgrade oder einer Änderung ihres Profils ersetzt, nach einer Räumung. Daten, die bleiben sollen, gehören in einen externen Speicher (S3, ein Katalog wie DuckLake) oder auf ein Volume pro Benutzer (`profiles.<name>.persistence`), siehe [Persistente Daten](../deploy/kubernetes/README.md#persistente-daten). |
 
 ## 1. Voraussetzungen prüfen
 
@@ -607,7 +607,7 @@ Admin-Token. `kubectl delete namespace quackmux` entfernt alles.
 | `SSL peer certificate or SSH remote key was not OK` | Zertifikat nicht vertrauenswürdig (`ca_cert_file` fehlt oder ohne `GLOBAL`) oder Hostname nicht im Zertifikat. |
 | `gateway is not ready: not the leader` | Port-Forward auf einen bestimmten Pod statt auf `svc/quackmux`. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe für den Benutzer nicht erlaubt. |
-| `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht; `GET /api/v1/engines` zeigt, wer sie belegt. |
+| `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](../deploy/kubernetes/README.md#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 
 Mit HA zeigt `kubectl logs deployment/quackmux` irgendeinen Pod. Den Leader zeigt:
 

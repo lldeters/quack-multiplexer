@@ -5,15 +5,16 @@
 
 image:
   # The gateway image; its entrypoint is the quackmux binary. The engine
-  # image is part of the gateway configuration: profiles.<name>.image (the
-  # shipped one names that of the same release; change it with "config").
+  # image is part of the gateway configuration: profileDefaults.image for all
+  # sizes (the shipped one names that of the same release; change it with
+  # config.profileDefaults.image).
   repository: ghcr.io/lldeters/quackmux
   # Default: the chart's appVersion, the release the chart belongs to.
   tag: ""
   pullPolicy: IfNotPresent
 
 # Pull secrets for the gateway image. Engine images take theirs from the
-# profile (profiles.<name>.imagePullSecrets in the configuration).
+# configuration (config.profileDefaults.imagePullSecrets for all sizes).
 imagePullSecrets: []
 
 # Gateway replicas. Default: 1, with ha.enabled 2. Without leader election
@@ -60,7 +61,9 @@ configYaml: ""
 #         maxEngines: 4
 # A null here removes the key from the file before the gateway reads it, so
 # a profile then inherits that value again (from profileDefaults or its
-# extends); it cannot remove an inherited value. With changes the ConfigMap
+# extends); it cannot remove an inherited value. Removing a size removes the
+# profiles that extend it too (l: null needs large: null, s: null needs
+# default: null); otherwise rendering fails. With changes the ConfigMap
 # holds the merged configuration without the comments of the file.
 config: {}
 
