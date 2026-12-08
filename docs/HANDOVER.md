@@ -32,7 +32,8 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
   * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, darunter Query-Zeitlimit, gehärtete
     Engine, verwaiste Verbindungen und TLS mit gepinnten und CA-prüfenden Clients).
   * `test/e2e/kind/setup.sh` und `test.sh` (Kubernetes v1.37, Overlay `dev`): alle Szenarien grün (seit
-    2026-11-22 k1–k8), auch der Gateway-Neustart mit Session-Adoption und die persistenten Profile.
+    2026-11-22 k1–k8, seit 2026-12-08 k1–k9), auch der Gateway-Neustart mit Session-Adoption, die persistenten
+    Profile und eine Engine-Größe mit ihren Grenzen.
   * `test/e2e/kind/ha.sh` (Overlay `ha`, zwei Replikas, echte Secrets): alle Szenarien grün (seit 2026-11-22 h1–h6
     und h4b). Geprüft werden Leader-Wahl, geordnete Übergabe, ein eingefrorener und wieder aufgeweckter Leader,
     Rollout, ein hängender Rollout, PodDisruptionBudget und ein persistenter Schlüssel beim Failover, jeweils mit
@@ -228,7 +229,9 @@ Dependabot, `make tidy-check`; gebaut mit Go 1.26.11 und `golang.org/x/net` v0.6
 Nach 0.1.1: fünf Engine-Größen `xs` bis `xl` in der mitgelieferten Konfiguration (Speicher-Request gleich Limit,
 kein CPU-Limit, `l` und `xl` nur für `user` und `connection`), Vererbung zwischen Profilen (`profileDefaults`,
 `extends`, Regeln wie beim Merge der Helm-Werte), Grenzen pro Profil (`profiles.<name>.maxEngines`,
-`maxEnginesPerUser`), Warnungen von `validate` zu Größen, die nicht zu ihren Ressourcen passen, und kind-Szenario k9
+`maxEnginesPerUser`; erbende Profile wie `large` teilen sich das Budget des Profils, das die Grenze setzt; auslaufende
+Engines zählen nicht pro Benutzer), Warnungen von `validate` zu Größen, die nicht zu ihren Ressourcen passen, und
+kind-Szenario k9
 ([Issue #16](https://github.com/lldeters/quack-multiplexer/issues/16)).
 
 1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären
