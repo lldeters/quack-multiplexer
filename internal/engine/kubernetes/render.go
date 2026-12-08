@@ -304,6 +304,7 @@ var contractEnvNames = map[string]bool{
 	engine.EnvToken: true, engine.EnvDatabase: true, engine.EnvInitSQL: true, engine.EnvPort: true,
 	engine.EnvEngineID: true, engine.EnvShareLevel: true, engine.EnvOwner: true, engine.EnvSubdomain: true,
 	engine.EnvProfile: true, engine.EnvStopTimeout: true, engine.EnvPostStartSQL: true, homeEnv: true,
+	engine.EnvGatewayDeadlineFile: true,
 }
 
 // stopGraceReserve is the part of the pod's grace period left to the
@@ -717,6 +718,11 @@ func (r *renderer) validateProfiles() error {
 		if prof.Persistence != nil {
 			if err := r.validatePersistence(name, prof, pod); err != nil {
 				errs = append(errs, err)
+			}
+		}
+		if r.gatewayTimeout(name) > 0 {
+			if err := checkDeadlineMount(&pod.Spec); err != nil {
+				errs = append(errs, fmt.Errorf("profiles.%s: %w", name, err))
 			}
 		}
 	}

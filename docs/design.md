@@ -249,6 +249,17 @@ höchstens ~140 Zeichen und lehnt alles ab, was länger würde.
   `DetachSession`, also bevor das `DISCONNECT` der letzten Session an die Engine geht; das `DETACH` stört diese
   Verbindung nicht. Parallele Sessions, Secrets, Einstellungen und Tabellen in der Engine-Datenbank deckt es nicht
   ab (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge, die Sessions anhängen“).
+* Fremde Namespaces eines angehängten Katalogs filtert das Gateway nicht, weder im Katalog-Traffic noch über die
+  Autorisierungsfunktion der Engine: Das hinge an der internen Katalog-SQL des DuckDB-Clients und versteckte
+  Tabellen still. Einschränken lässt sich ein Katalog nur über die Identität, mit der die Engine ihn abfragt
+  (`serviceAccountName` pro Profil). Gemessen mit DuckDB v2.0.0: Unter `TABLE_RESOLUTION 'eager'` werden Tabellen,
+  die die Engine nicht laden kann, zu Platzhaltern mit einer Spalte vom Typ `UNKNOWN`, an denen jedes
+  Quack-`ATTACH` scheitert; die Validierung warnt bei einem Iceberg-`ATTACH` ohne eager im `initSQL` oder
+  `postStartSQL` (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“).
+* `engine.gatewayTimeout` (Provider `kubernetes`, Default max(2 h, 2 × `session.backendHeartbeatTimeout`), pro
+  Profil überschreibbar, 0 aus): Engines stoppen sich selbst, wenn kein Gateway ihre Deadline so lange verlängert
+  hat (Abschnitt 7). Ein zurückkehrendes Gateway meldet eine Engine mit abgelaufener Deadline als FAILED („gateway
+  deadline passed“, Metrik-Grund `expired`), auch wenn ihr Pod noch läuft.
 * Pod-Ereignisse kommen über einen Informer: Ready, Failed, gelöscht, `ImagePullBackOff` usw. Wird ein Pod extern
   gelöscht oder stürzt er ab, gehen seine Sessions auf CLOSED („engine terminated“). Folge-Requests bekommen
   `must_invalidate`.
@@ -548,6 +559,25 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   Node-Ausfall, ein eigener Scheduler ohne die ReadWriteOncePod-Prüfung und mit HA die Bearbeitungszeit eines
   schon gesendeten Requests sind die Grenzen (deploy/kubernetes/README.md, „Persistente Daten“). Andere Provider
   lehnen `persistence` ab.
+* Gateway-Deadline (`engine.gatewayTimeout`): Engines enden auch, wenn kein Gateway mehr da ist (Deinstallation,
+  0 Replikas, Crash-Schleife); sonst beendet sie niemand, und nach einer Deinstallation fehlen ihnen die
+  NetworkPolicies. Beim Launch bekommt der Pod die Annotation `quackmux.io/gateway-deadline` (jetzt + Timeout,
+  Unix-Sekunden), ein Downward-API-Volume darauf (als Verzeichnis `/var/run/quackmux/gateway`, nicht per `subPath`,
+  damit der Kubelet die Datei nachführt) und `QUACKMUX_GATEWAY_DEADLINE_FILE`. Alles drei liegt außerhalb des
+  Spec-Hashes: Eine Änderung des Timeouts ersetzt keine Engines. Der Provider verlängert in Runden (sofort nach dem
+  Cache-Sync, dann alle Timeout/12, 1–10 min, als Follower alle 15 s ein Versuch) die Deadline jedes Pods, der mit
+  der Variable gestartet wurde, per Merge-Patch über einen eigenen Client (5 Requests/s, Burst 10) hinter der
+  HA-Fence (Abschnitt 6). Mit Timeout 0 entfernt er die Annotation (Disarm), damit Abschalten nie Engines
+  hinterlässt, die später stoppen. Abgelaufene Deadlines verlängert er nicht mehr: Die Engine stoppt bereits, und
+  `resolve` meldet sie als FAILED. Der Entrypoint des Images prüft die Datei alle 30 s mit Bash und stoppt wie bei
+  `SIGTERM`; Engines brauchen dafür weder einen Netzweg zum Gateway noch Zugangsdaten. Grenzen: synchrone Uhren
+  (das Gateway warnt bei mehr als 1 min Abweichung zur Uhr des API-Servers), und scheiternde Verlängerungen
+  beenden Engines auch bei laufendem Gateway (Error-Log ab der halben Frist, Metriken
+  `quackmux_engine_deadline_*`). Verworfen: OwnerReferences aufs Gateway-Deployment (Garbage Collection beim
+  Uninstall, aber nicht bei 0 Replikas oder Crash-Schleife, und ein Löschen mit `--cascade=orphan` hebelt sie
+  aus), Polling des Gateways per HTTP (bräuchte einen Netzweg von Engines zum Gateway, den die NetworkPolicy
+  bewusst nicht erlaubt), eine Lease pro Engine (RBAC und Zugangsdaten in der Engine), ein lokaler Idle-Timeout
+  der Engine (unterscheidet ein Gateway, dessen Sessions gerade nichts schicken, nicht von einem fehlenden) und `activeDeadlineSeconds` (nicht verlängerbar).
 * Grace Period beim Löschen: `provider.kubernetes.deleteGracePeriod` (Default 30 s, mindestens 1 s). Das Gateway
   setzt `QUACKMUX_STOP_TIMEOUT` der Engine auf 5 s weniger (mindestens 1 s), damit der Entrypoint DuckDB samt
   Checkpoint stoppt, bevor das Kubelet den Container tötet.

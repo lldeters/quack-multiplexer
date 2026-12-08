@@ -273,6 +273,21 @@ engine:
   replaceOnSpecChange: true
   # Failed engines (pods) are kept this long for debugging, then deleted.
   failedRetention: 10m
+  # Provider kubernetes: engine pods stop themselves once no gateway has
+  # renewed their deadline for this long, so that engines do not run on
+  # unmanaged (and, after an uninstall, without the NetworkPolicies) while no
+  # gateway exists: uninstalled, scaled to 0, crash-looping. The gateway
+  # (with HA the leader) renews the deadline of its engines every
+  # gatewayTimeout/12 (1 to 10 min) through the pod annotation
+  # quackmux.io/gateway-deadline; the engine image's entrypoint checks it
+  # every 30s and stops like on SIGTERM. Changing the value replaces no
+  # engines; 0 switches it off and disarms running engines within 10 min
+  # (do that before rolling the gateway back to a version without it).
+  # Needs the engine image of this release (older images ignore it).
+  # Default max(2h, 2 * session.backendHeartbeatTimeout); minimum 5m; the
+  # gateway warns below backendHeartbeatTimeout + heartbeatGrace + 12 min.
+  # profiles.<name>.gatewayTimeout overrides it per profile.
+  gatewayTimeout: 2h
 
 # -----------------------------------------------------------------------------
 # Limits that protect the cluster. 0 = unlimited.
@@ -548,6 +563,11 @@ profiles:
     # idleTimeout: 5m
     maxLifetime: null
     # maxLifetime: 24h
+    # Gateway deadline of this profile's engines (null =
+    # engine.gatewayTimeout, 0s = none). Not part of the pod spec hash:
+    # changing it does not replace running engines.
+    gatewayTimeout: null
+    # gatewayTimeout: 6h
     # Query time limit of the sessions on this profile (null =
     # limits.queryTimeout, 0s = no limit). A gateway policy that does not
     # shape the pod: changing it does not replace running engines.
@@ -674,6 +694,38 @@ profiles:
   #     node-pool: duckdb
   #   tolerations:
   #     - {key: dedicated, operator: Equal, value: duckdb, effect: NoSchedule}
+  # A profile whose engines see one namespace of a shared Iceberg catalog
+  # (AWS Glue on EKS here). DuckDB cannot limit an attached catalog to some
+  # namespaces, and a table it cannot load (another tool's non-Iceberg
+  # table, a table without permission) breaks every Quack ATTACH to the
+  # engine. The catalog lists what the calling identity may see, so the
+  # profile gets its own service account, bound to an IAM role (IRSA
+  # annotation or EKS Pod Identity association) that may list and read only
+  # the namespace "analytics" (deploy/kubernetes/README.md, "Kataloge pro
+  # Profil einschränken": IAM policy, Lake Formation grants, checks). The
+  # image needs the extensions iceberg, avro and aws (build argument
+  # DUCKDB_EXTENSIONS="quack httpfs iceberg avro aws").
+  # lake-analytics:
+  #   extends: default
+  #   description: "Glue namespace analytics, read only"
+  #   image: registry.example.com/duckdb-engine:2.0.0-0.1.1-iceberg
+  #   serviceAccountName: duckdb-engine-analytics
+  #   env:
+  #     - {name: AWS_REGION, value: eu-central-1}
+  #     # Fail instead of falling back to the node's instance role.
+  #     - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+  #   initSQL: |
+  #     LOAD httpfs; LOAD aws; LOAD avro; LOAD iceberg;
+  #     -- IRSA; with EKS Pod Identity: CHAIN 'container', REFRESH auto.
+  #     -- An explicit chain fails the engine start without credentials.
+  #     CREATE SECRET glue (TYPE s3, PROVIDER credential_chain,
+  #         CHAIN 'web_identity', REGION 'eu-central-1');
+  #     -- eager: without it every Quack ATTACH fails on UNKNOWN columns.
+  #     ATTACH '111122223333' AS lake (TYPE iceberg, ENDPOINT_TYPE 'glue',
+  #         SECRET glue, TABLE_RESOLUTION 'eager', READ_ONLY);
+  #   # Do not harden such a profile (postStartSQL with
+  #   # enable_external_access = false): DuckDB could no longer refresh the
+  #   # credentials, and Glue answers 403 once they expire.
 
 # -----------------------------------------------------------------------------
 # Query audit log.

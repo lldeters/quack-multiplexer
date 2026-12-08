@@ -282,6 +282,8 @@ func cmdServe(args []string) error {
 	}
 
 	var prov engine.Provider
+	// kprov is the kubernetes provider, nil for the other providers.
+	var kprov *kubernetes.Provider
 	var kube kclient.Interface
 	var namespace string
 	switch cfg.Provider.Type {
@@ -299,8 +301,14 @@ func cmdServe(args []string) error {
 		if err != nil {
 			return err
 		}
+		deadlineClient, err := kubernetes.NewDeadlineClient(rc)
+		if err != nil {
+			return fmt.Errorf("kubernetes client: %w", err)
+		}
+		kp.SetDeadlineClient(deadlineClient)
+		kp.SetMetrics(met)
 		namespace = kp.Namespace()
-		prov = kp
+		prov, kprov = kp, kp
 	case "process":
 		if prov, err = process.New(cfg, log); err != nil {
 			return err
@@ -349,6 +357,11 @@ func cmdServe(args []string) error {
 		// close sessions or stop engines that the new leader serves by now.
 		sessions.SetFence(elector.Fresh)
 		engines.SetFence(elector.Fresh)
+		if kprov != nil {
+			// Renewing the gateway deadlines of the engines, too: a former
+			// leader must not keep engines alive that the new leader stops.
+			kprov.SetFence(elector.Fresh)
+		}
 	}
 
 	var leading atomic.Bool

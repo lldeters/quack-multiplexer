@@ -212,7 +212,7 @@ jobs:
         run: bash test/e2e/kind/setup.sh
       # k5-k8 (persistent profile) use kind's default StorageClass, which
       # supports ReadWriteOncePod.
-      - name: Scenarios k1-k10
+      - name: Scenarios k1-k11
         run: bash test/e2e/kind/test.sh
       # The chart's lookups of the cluster (kept secrets, the refusal of a
       # second gateway and of an early switch to HA), which the helm job

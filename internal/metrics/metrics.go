@@ -23,12 +23,18 @@ type Metrics struct {
 	EngineStartTime  *prometheus.HistogramVec
 	EngineTerminated *prometheus.CounterVec
 	// EngineResets counts the resets of idle engines (resetOnIdle).
-	EngineResets   *prometheus.CounterVec
-	Requests       *prometheus.CounterVec
-	RequestSeconds *prometheus.HistogramVec
-	Bytes          *prometheus.CounterVec
-	InFlight       prometheus.Gauge
-	IsLeader       prometheus.Gauge
+	EngineResets *prometheus.CounterVec
+	// EngineDeadlineRenewals counts the renewals of the gateway deadlines
+	// of engine pods (engine.gatewayTimeout) by result;
+	// EngineDeadlineMinRemaining is the shortest time an armed engine had
+	// left when the last round renewed it (NaN without armed engines).
+	EngineDeadlineRenewals     *prometheus.CounterVec
+	EngineDeadlineMinRemaining prometheus.Gauge
+	Requests                   *prometheus.CounterVec
+	RequestSeconds             *prometheus.HistogramVec
+	Bytes                      *prometheus.CounterVec
+	InFlight                   prometheus.Gauge
+	IsLeader                   prometheus.Gauge
 	// QueryTimeouts counts queries cancelled at their time limit
 	// (limits.queryTimeout and the profile and override values).
 	QueryTimeouts *prometheus.CounterVec
@@ -85,6 +91,16 @@ func New() *Metrics {
 			Name: "quackmux_engine_resets_total",
 			Help: "Resets of idle engines of profiles with resetOnIdle, by profile and result (clean: nothing to detach; detached: databases detached; failed: the reset failed and the engine was terminated; unknown_baseline: the databases the engine started with were unknown and it was terminated).",
 		}, []string{"profile", "result"}),
+		EngineDeadlineRenewals: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "quackmux_engine_deadline_renewals_total",
+			Help: "Renewals of the gateway deadline of engine pods (engine.gatewayTimeout) by result: ok, failed, " +
+				"not_found, expired (passed, not renewed), disarmed (deadline switched off).",
+		}, []string{"result"}),
+		EngineDeadlineMinRemaining: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "quackmux_engine_deadline_min_remaining_seconds",
+			Help: "Shortest time an armed engine had left before it stops itself when the last round renewed the " +
+				"deadlines (NaN without armed engines).",
+		}),
 		Requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_requests_total", Help: "Quack requests by message type and outcome.",
 		}, []string{"type", "outcome"}),
@@ -122,7 +138,8 @@ func New() *Metrics {
 	}
 	r.MustRegister(m.OrphanSweeps, m.OrphansClosed)
 	r.MustRegister(m.SessionsOpen, m.SessionsOpened, m.SessionsClosed, m.ConnectFailures, m.AuthFailures,
-		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.EngineResets, m.Requests, m.RequestSeconds,
+		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.EngineResets, m.EngineDeadlineRenewals,
+		m.EngineDeadlineMinRemaining, m.Requests, m.RequestSeconds,
 		m.Bytes, m.InFlight, m.IsLeader, m.QueryTimeouts)
 	return m
 }

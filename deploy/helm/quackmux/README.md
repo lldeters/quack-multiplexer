@@ -293,6 +293,11 @@ bzw. `--rollback-on-failure` (Helm 4) rollt Helm dann selbst zurück, außer bei
 ([Hochverfügbarkeit](#hochverfügbarkeit)). `helm rollback` stellt Konfiguration und Image einer früheren Revision
 wieder her.
 
+Vor einem Rollback auf ein Chart ohne `engine.gatewayTimeout` (0.1.x) zuerst mit dem neuen Chart die Deadline
+abschalten (`engine.gatewayTimeout: 0`) und eine Runde abwarten (höchstens 10 min): Das alte Gateway verlängert
+keine Deadlines, und die Engines, die das neue gestartet hat, stoppten sonst nach spätestens 2 h
+([Engines ohne Gateway](../../kubernetes/README.md#engines-ohne-gateway-enginegatewaytimeout), „Rollback“).
+
 ## Deinstallieren
 
 Zuerst das Gateway stoppen und die Engines löschen, dann deinstallieren:
@@ -311,6 +316,12 @@ kann jeder Benutzer einer geteilten Engine lesen), und die Sperre des Metadata-D
 zuerst, weil es Engines des Warm-Pools sonst gleich wieder startet. Die Token-Secrets der Engines gehen mit ihren
 Pods. Wer nur neu installieren und die Engines behalten will, deinstalliert nicht, sondern nimmt `helm upgrade`
 oder `helm rollback`.
+
+Vergessene Engines stoppen sich zwar selbst, wenn kein Gateway ihre Deadline mehr verlängert
+(`engine.gatewayTimeout`, Default 2 h, siehe
+[Engines ohne Gateway](../../kubernetes/README.md#engines-ohne-gateway-enginegatewaytimeout)). Bis dahin laufen sie
+aber ohne NetworkPolicies, deshalb die Engines trotzdem vor der Deinstallation löschen. Die Pods, die sich selbst
+beendet haben, bleiben als `Succeeded` stehen, bis Sie sie löschen (Befehl oben).
 
 `helm uninstall` entfernt die Objekte des Charts bis auf die, die Helm behält. Es bleiben:
 

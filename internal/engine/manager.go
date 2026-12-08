@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1181,6 +1182,9 @@ func (m *Manager) terminateLocked(e *engine, reason string) {
 
 // terminationLabel keeps metric label cardinality bounded.
 func terminationLabel(reason string) string {
+	if strings.Contains(reason, GatewayDeadlinePassed) {
+		return "expired"
+	}
 	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset"} {
 		if len(reason) >= len(p) && reason[:len(p)] == p {
 			return p

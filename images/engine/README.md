@@ -41,6 +41,8 @@ Basis ist `debian:bookworm-slim`; das offizielle `duckdb/duckdb`-Image ist distr
 | `QUACKMUX_MAX_CONNECTIONS` | DuckDB-Default (1024) | `quack_server_max_connections`: gleichzeitige TCP-Verbindungen. Der Server nutzt einen Thread pro Verbindung. |
 | `QUACKMUX_KEEP_ALIVE_TIMEOUT` | DuckDB-Default (300) | `quack_server_keep_alive_timeout` in Sekunden. Der Wert sollte über `server.upstream.idleConnTimeout` des Gateways liegen (Default 90 s), damit das Gateway inaktive Verbindungen zuerst schließt. |
 | `QUACKMUX_STOP_TIMEOUT` | `20` | So viele Sekunden (`20` oder `20s`) wartet der Entrypoint beim Stoppen auf DuckDB, danach folgt `SIGKILL`. Der Wert muss unter der Grace Period des Pods liegen. Unter Kubernetes setzt ihn das Gateway auf `provider.kubernetes.deleteGracePeriod` − 5 s (mindestens 1 s); ein eigener Wert im Profil wird ignoriert. |
+| `QUACKMUX_GATEWAY_DEADLINE_FILE` | – | Datei mit der Gateway-Deadline (Unix-Sekunden). Ist sie vorbei, stoppt sich die Engine selbst (siehe „Gateway-Deadline“). Fehlt die Datei, ist sie leer oder steht keine Zahl darin, gilt keine Deadline. Unter Kubernetes setzt das Gateway die Variable selbst; ein eigener Wert im Profil ist nicht erlaubt. |
+| `QUACKMUX_GATEWAY_DEADLINE_INTERVAL` | `30` | So viele Sekunden liegen zwischen zwei Prüfungen der Deadline-Datei. Nur für Tests. |
 | `QUACKMUX_DUCKDB_BIN` | `duckdb` | Pfad der DuckDB-CLI, für eigene Images. |
 | `TMPDIR` | `/tmp` | Hier legt der Entrypoint sein privates Verzeichnis an. Es muss beschreibbar sein. |
 | `QUACKMUX_ENGINE_ID`, `QUACKMUX_SHARE_LEVEL`, `QUACKMUX_OWNER`, `QUACKMUX_SUBDOMAIN`, `QUACKMUX_PROFILE` | – | Setzt das Gateway. Sie erscheinen nur in der Logzeile. |
@@ -156,9 +158,25 @@ Entrypoint wartet höchstens `QUACKMUX_STOP_TIMEOUT` Sekunden, dann beendet er D
 beendet DuckDB sofort. Kommt das Signal noch während des Starts, unterbricht der Entrypoint das laufende
 Init-Statement mit `SIGINT`.
 
+### Gateway-Deadline
+
+Mit `QUACKMUX_GATEWAY_DEADLINE_FILE` prüft ein Hintergrundprozess des Entrypoints die Datei alle 30 Sekunden. Darin
+steht die Unix-Zeit, bis zu der ein Gateway verspricht, die Deadline zu verlängern. Unter Kubernetes ist das die
+Annotation `quackmux.io/gateway-deadline` des Pods, die der Kubelet über ein Downward-API-Volume als Datei
+nachführt (siehe `engine.gatewayTimeout` in [deploy/kubernetes/README.md](../../deploy/kubernetes/README.md),
+„Engines ohne Gateway“). Ist die Zeit vorbei, verwaltet kein Gateway die Engine mehr. Der Entrypoint stoppt dann
+wie bei `SIGTERM` (Exit-Code 0) und schreibt `gateway deadline passed at …` ins Log und nach
+`/dev/termination-log`. Ein `SIGTERM`, das danach noch kommt, beendet DuckDB nicht sofort, erst ein zweites. Ist die
+Deadline schon beim Start vorbei, startet DuckDB gar nicht.
+
+Der Entrypoint liest die Datei nur mit Bash. DuckDB und SQL-Sessions brauchen sie nicht, sie ist read-only gemountet.
+Uhren: Die Deadline ist eine Wall-Clock-Zeit, die der Node der Engine mit seiner Uhr vergleicht. Die Uhren von
+Gateway und Nodes müssen also synchron laufen (NTP); das Gateway warnt, wenn seine Uhr deutlich von der des
+API-Servers abweicht.
+
 | Exit-Code | Bedeutung |
 |---|---|
-| 0 | nach einem Stop-Signal sauber beendet |
+| 0 | nach einem Stop-Signal oder nach Ablauf der Gateway-Deadline sauber beendet |
 | 1 | DuckDB-Fehler, z. B. im Init-SQL; auch wenn sich DuckDB ohne Stop-Signal beendet hat |
 | 78 | Konfigurationsfehler, z. B. `QUACK_TOKEN` fehlt |
 | 137 | DuckDB per `SIGKILL` beendet (Stop-Timeout oder zweites Signal) |
@@ -175,8 +193,10 @@ make docker-engine        # mit geprüftem Download (DUCKDB_SHA256_* im Makefile
 Der Build-Kontext ist `images/engine`. Beim Bauen lädt Docker das Release von GitHub und die Extensions von
 `extensions.duckdb.org`. Am Ende startet der Build `quackmux-engine-selftest` im fertigen Image als UID 1000: Start,
 `GET /`, kein Token in Ausgabe und Prozessargumenten, `SIGTERM`, Exit-Code 0, ein Init-SQL-Ergebnis in einer
-Datenbankdatei und zwei gehärtete Engines mit den Fällen des Autorisierungs-Makros (`quackmux_authorize` und
-`quackmux_authorize_listing`). Schlägt der Test fehl, bricht der Build mit dem Log der Engine ab.
+Datenbankdatei, zwei gehärtete Engines mit den Fällen des Autorisierungs-Makros (`quackmux_authorize` und
+`quackmux_authorize_listing`) und eine Engine mit Gateway-Deadline: Sie läuft ohne, mit leerer und mit verlängerter
+Deadline weiter, stoppt sich sauber, sobald die Deadline vorbei ist, und startet gar nicht, wenn sie schon beim Start
+vorbei ist. Schlägt der Test fehl, bricht der Build mit dem Log der Engine ab.
 
 | Build-Argument | Default | Bedeutung |
 |---|---|---|
@@ -300,6 +320,11 @@ legt das Gateway pro Engine-Schlüssel ein PVC an und mountet es auf `/data` (Da
 `fsGroup: 1000`). Ein PVC im `podTemplate` mounten dagegen alle Engines des Profils gleichzeitig; eine
 Datenbankdatei darauf kann nur eine Engine schreibend öffnen. Beides beschreibt
 [deploy/kubernetes/README.md](../../deploy/kubernetes/README.md), „Persistente Daten“.
+
+Mit `engine.gatewayTimeout` (Default 2 h) mountet das Gateway zusätzlich ein Downward-API-Volume auf
+`/var/run/quackmux/gateway` und setzt `QUACKMUX_GATEWAY_DEADLINE_FILE`. Eigene Images, die diese Variable
+ignorieren, laufen ohne Gateway weiter wie bisher. Kommt ein Gateway zurück, behandelt es ihre Engines nach Ablauf der
+Deadline trotzdem als ausgefallen: keine neuen Sessions, Löschen nach `engine.failedRetention`.
 
 ## Sicherheit
 

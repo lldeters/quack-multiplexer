@@ -23,6 +23,13 @@
 # a command line, a statement, a result or a log line. Never enable xtrace
 # (set -x) in this script.
 #
+# With QUACKMUX_GATEWAY_DEADLINE_FILE, a watcher checks the gateway deadline
+# in that file every 30 seconds (QUACKMUX_GATEWAY_DEADLINE_INTERVAL): the
+# Unix time by which a gateway promises to have renewed it (quackmux,
+# engine.gatewayTimeout). Once it has passed, no gateway manages the engine
+# any more, and it stops gracefully as on SIGTERM. A missing or empty file, or
+# one without a number, means no deadline.
+#
 # Every connection can read the last result of the CLI's own connection
 # (FROM _, a replacement scan of the CLI) and the statements the CLI read from
 # its stdin (shell_history()). Only harmless statements and the .read commands
@@ -37,16 +44,19 @@ readonly ex_config=78
 readonly safe_path_re='^[A-Za-z0-9._/-]+$'
 readonly bind_re='^[][A-Za-z0-9._:-]+$'
 
-# State shared with the signal handler.
-signal_count=0   # TERM/INT/HUP signals received so far
-stop_requested=0 # set by the first signal
-force_kill=0     # set by a second signal: kill DuckDB without waiting
+# State shared with the signal handlers.
+signal_count=0   # signals handled so far (TERM/INT/HUP and the deadline)
+term_signals=0   # TERM/INT/HUP signals received so far
+stop_requested=0 # set by the first signal or the deadline
+force_kill=0     # set by a second TERM/INT/HUP: kill DuckDB without waiting
 
 workdir=       # private directory with the FIFO, removed once DuckDB serves
 duckdb_pid=    # PID of the DuckDB CLI
 duckdb_status= # exit status of the DuckDB CLI once collected
 serving=0      # 1 once the server runs and the post-start SQL is done
 post_start=0   # 1 if there is post-start SQL
+watcher_pid=   # PID of the gateway deadline watcher
+deadline=      # gateway deadline read last (Unix seconds), empty if none
 
 log() {
 	printf '%s: %s\n' "$prog" "$*" >&2
@@ -76,17 +86,57 @@ positive_int() {
 # shellcheck disable=SC2317 # called by the traps below
 on_signal() {
 	signal_count=$((signal_count + 1))
-	if ((stop_requested)); then
+	term_signals=$((term_signals + 1))
+	if ((term_signals > 1)); then
 		force_kill=1
 		log "received SIG$1 again, killing DuckDB"
+	elif ((stop_requested)); then
+		log "received SIG$1 while shutting down; a second signal kills DuckDB"
 	else
 		stop_requested=1
 		log "received SIG$1, shutting down"
 	fi
 }
 
+# on_deadline handles SIGUSR1 from the deadline watcher. A TERM that follows
+# (the pod is deleted meanwhile) does not kill DuckDB; only a second one does.
+# shellcheck disable=SC2317 # called by the USR1 trap
+on_deadline() {
+	signal_count=$((signal_count + 1))
+	if ((stop_requested)); then
+		return 0
+	fi
+	stop_requested=1
+	read_deadline
+	deadline_stop_message
+}
+
+# deadline_stop_message logs why the engine stops itself and leaves the same
+# message for Kubernetes (terminationMessagePath), where quackmux and kubectl
+# describe find it.
+deadline_stop_message() {
+	local at=$deadline message
+	if [[ -n $deadline ]]; then
+		at=$(date -u -d "@$deadline" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || at="@$deadline"
+	fi
+	message="gateway deadline passed at $at: no gateway renewed it, the engine stops itself"
+	log "$message (QUACKMUX_GATEWAY_DEADLINE_FILE); shutting down"
+	if [[ -w /dev/termination-log ]]; then
+		printf '%s\n' "$message" >/dev/termination-log 2>/dev/null || true
+	fi
+}
+
+# stop_watcher ends the deadline watcher.
+stop_watcher() {
+	if [[ -n $watcher_pid ]]; then
+		kill "$watcher_pid" 2>/dev/null || true
+		watcher_pid=
+	fi
+}
+
 # shellcheck disable=SC2317 # called by the EXIT trap
 cleanup() {
+	stop_watcher
 	if [[ -n $workdir ]]; then
 		rm -rf -- "$workdir" || true
 	fi
@@ -155,10 +205,71 @@ read_settings() {
 	fi
 	stop_timeout=$((10#$stop_timeout))
 
+	deadline_file=${QUACKMUX_GATEWAY_DEADLINE_FILE:-}
+	if [[ $deadline_file == *[[:cntrl:]]* ]]; then
+		config_error "QUACKMUX_GATEWAY_DEADLINE_FILE must not contain control characters"
+	fi
+	deadline_interval=${QUACKMUX_GATEWAY_DEADLINE_INTERVAL:-30}
+	if ! positive_int "$deadline_interval"; then
+		config_error "QUACKMUX_GATEWAY_DEADLINE_INTERVAL must be a positive number of seconds, got '$(printable "$deadline_interval")'"
+	fi
+	deadline_interval=$((10#$deadline_interval))
+
 	duckdb_bin=${QUACKMUX_DUCKDB_BIN:-duckdb}
 	if ! command -v "$duckdb_bin" >/dev/null 2>&1; then
 		config_error "DuckDB CLI '$(printable "$duckdb_bin")' not found (QUACKMUX_DUCKDB_BIN)"
 	fi
+}
+
+# read_deadline sets $deadline to the gateway deadline in the deadline file
+# (Unix seconds), or to nothing if there is none: no file configured, a
+# missing or empty file, or no number in it.
+read_deadline() {
+	local value=
+	deadline=
+	if [[ -n $deadline_file && -r $deadline_file ]]; then
+		# A downward API file has no trailing newline: read then fails at EOF
+		# but has read the value.
+		IFS= read -r -n 32 value <"$deadline_file" 2>/dev/null || true
+	fi
+	value=${value//[[:space:]]/}
+	if [[ $value =~ ^[0-9]{1,12}$ ]] && ((10#$value > 0)); then
+		deadline=$((10#$value))
+	fi
+	return 0
+}
+
+# deadline_passed succeeds when the gateway deadline has passed.
+deadline_passed() {
+	local now
+	read_deadline
+	if [[ -z $deadline ]]; then
+		return 1
+	fi
+	printf -v now '%(%s)T' -1
+	((now >= deadline))
+}
+
+# start_watcher starts the deadline watcher: a subshell that checks the
+# deadline every $deadline_interval seconds and sends SIGUSR1 to this script
+# once it has passed. It does not hold the FIFO (fd 3), so DuckDB still sees
+# EOF if this script dies.
+start_watcher() {
+	local main=$$
+	if [[ -z $deadline_file ]]; then
+		return 0
+	fi
+	(
+		set +e
+		trap - TERM INT HUP USR1 EXIT
+		while sleep "$deadline_interval"; do
+			if deadline_passed; then
+				kill -USR1 "$main" 2>/dev/null
+				exit 0
+			fi
+		done
+	) 3>&- &
+	watcher_pid=$!
 }
 
 # is_local_file_database succeeds when QUACKMUX_DATABASE names a local
@@ -360,7 +471,8 @@ collect_duckdb_status() {
 # stop_duckdb stops the server, checkpoints a database file and ends the CLI,
 # killing it when it does not exit within the stop timeout.
 stop_duckdb() {
-	local nl=$'\n' commands deadline reason=
+	local nl=$'\n' commands stop_deadline reason=
+	stop_watcher
 	# Run every step even if one fails; the CLI still reports errors in its
 	# exit status.
 	commands=".bail off$nl.output /dev/null$nl"
@@ -382,11 +494,11 @@ stop_duckdb() {
 	# EOF after the commands ends the CLI even if .quit is never reached.
 	exec 3>&-
 
-	deadline=$((SECONDS + stop_timeout))
+	stop_deadline=$((SECONDS + stop_timeout))
 	while kill -0 "$duckdb_pid" 2>/dev/null; do
 		if ((force_kill)); then
 			reason="after a second signal"
-		elif ((SECONDS >= deadline)); then
+		elif ((SECONDS >= stop_deadline)); then
 			reason="after the stop timeout of ${stop_timeout}s (QUACKMUX_STOP_TIMEOUT)"
 		fi
 		if [[ -n $reason ]]; then
@@ -413,10 +525,19 @@ main() {
 	trap 'on_signal TERM' TERM
 	trap 'on_signal INT' INT
 	trap 'on_signal HUP' HUP
+	trap on_deadline USR1
 	trap cleanup EXIT
 
 	read_settings
 	warn_dac_override
+	if [[ -n $deadline_file ]]; then
+		if deadline_passed; then
+			# Started (or restarted) after the gateway was gone.
+			deadline_stop_message
+			exit 0
+		fi
+		log "stopping when the gateway deadline in $(printable "$deadline_file") passes (checked every ${deadline_interval}s)"
+	fi
 	prepare_workdir
 	build_bootstrap
 
@@ -425,6 +546,7 @@ main() {
 		exit 0
 	fi
 	log "starting DuckDB ($(engine_details))"
+	start_watcher
 	start_duckdb
 	wait_until_serving
 

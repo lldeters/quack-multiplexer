@@ -32,8 +32,9 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
   * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, darunter Query-Zeitlimit, gehärtete
     Engine, verwaiste Verbindungen und TLS mit gepinnten und CA-prüfenden Clients).
   * `test/e2e/kind/setup.sh` und `test.sh` (Kubernetes v1.37, Overlay `dev`): alle Szenarien grün (seit
-    2026-11-22 k1–k8, seit 2026-12-08 k1–k10), auch der Gateway-Neustart mit Session-Adoption, die persistenten
-    Profile, eine Engine-Größe mit ihren Grenzen und das Zurücksetzen im Leerlauf (`resetOnIdle`).
+    2026-11-22 k1–k8, seit 2026-12-08 k1–k11), auch der Gateway-Neustart mit Session-Adoption, die persistenten
+    Profile, eine Engine-Größe mit ihren Grenzen, das Zurücksetzen im Leerlauf (`resetOnIdle`) und die
+    Selbstabschaltung einer Engine ohne Gateway (`gatewayTimeout`).
   * `test/e2e/kind/ha.sh` (Overlay `ha`, zwei Replikas, echte Secrets): alle Szenarien grün (seit 2026-11-22 h1–h6
     und h4b). Geprüft werden Leader-Wahl, geordnete Übergabe, ein eingefrorener und wieder aufgeweckter Leader,
     Rollout, ein hängender Rollout, PodDisruptionBudget und ein persistenter Schlüssel beim Failover, jeweils mit
@@ -202,6 +203,17 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
     SQL und Ergebnisse gehen im Klartext durch das Pod-Netz. Gegen Mitlesen auf den Nodes hilft nur ein
     Service-Mesh mit mTLS oder ein CNI mit Verschlüsselung. Alles in `deploy/kubernetes/README.md`, „Härtung
     geteilter Engines“.
+11. **Selbstabschaltung ohne Gateway** (`engine.gatewayTimeout`): Eine Engine stoppt sich auch, wenn das Gateway
+    lebt, die Deadline aber nicht verlängern kann (API-Server länger als etwa `gatewayTimeout` minus eine
+    Verlängerungsrunde nicht erreichbar, kein Leader), und vergleicht die Deadline mit der Uhr ihres Nodes (Gateway
+    und Nodes brauchen NTP; das Gateway warnt ab 1 min Abweichung zum API-Server). Ältere oder eigene Images ohne
+    die Prüfung ignorieren sie, Sidecars halten den Pod am Leben. Kein Ersatz für das Aufräumen bei der
+    Deinstallation. Alles in `deploy/kubernetes/README.md`, „Engines ohne Gateway“.
+12. **Kataloge einschränken geht nur über die Identität:** DuckDB kann einen Iceberg-Katalog beim `ATTACH` nicht auf
+    Namespaces begrenzen, und das Gateway filtert keinen Katalog-Traffic. Jede gelistete Tabelle, die die Engine
+    nicht laden kann, lässt jedes Quack-`ATTACH` scheitern. Die Identität eines Profils nutzt jeder SQL-Benutzer
+    seiner Engines, und gehärtete Engines können `credential_chain`-Credentials nicht erneuern. Alles in
+    `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“.
 
 ## Nächste Schritte (priorisiert)
 
@@ -238,21 +250,54 @@ einer neuen Engine (Pod-Annotation `quackmux.io/baseline-databases`) und löst n
 angehängt haben, etwa lazy angehängte Iceberg-Kataloge, an denen jedes spätere Quack-`ATTACH` scheitert; scheitert
 das, endet die Engine (`quackmux_engine_resets_total`, kind-Szenario k10, Makro-Fälle r01/r02).
 
+Danach: **Engines ohne Gateway stoppen sich selbst** (`engine.gatewayTimeout`, Default 2 h, mindestens 5 min, `0` aus;
+pro Profil `profiles.<name>.gatewayTimeout`). Das Gateway setzt beim Start einer Engine die Pod-Annotation
+`quackmux.io/gateway-deadline` und verlängert sie als Leader regelmäßig (alle `gatewayTimeout`/12, 1–10 min, eigener
+API-Client mit eigener Rate); die Engine liest sie über die Downward-API-Datei `/var/run/quackmux/gateway/deadline`
+und endet nach Ablauf geordnet mit Exit-Code 0 und der Meldung `gateway deadline passed at …`. Bisher liefen Engines
+nach dem Ende des Gateways (Deinstallation, gelöschtes Deployment) unbegrenzt weiter. Metriken
+`quackmux_engine_deadline_renewals_total` und `quackmux_engine_deadline_min_remaining_seconds`, Grund `expired` in
+`quackmux_engines_terminated_total`, Selbsttest des Images und kind-Szenario k11. Begründung des Defaults und
+Rollback in `deploy/kubernetes/README.md`, „Engines ohne Gateway“, Alternativen in [docs/design.md](design.md),
+Abschnitt 7.
+
+Dazu **Kataloge pro Profil einschränken** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)):
+Doku mit eigenem ServiceAccount pro Profil, IAM-Policy und Lake-Formation-Grants für Glue, einem generischen
+REST-Katalog und einer Prüfung vor dem Rollout (`deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“),
+ein Beispielprofil in `examples/config.kubernetes.yaml`, Einträge in der Fehlersuche und zwei Warnungen von
+`validate` (Iceberg-`ATTACH` ohne `TABLE_RESOLUTION 'eager'`; `credential_chain` zusammen mit
+`enable_external_access = false`). Das Verhalten von DuckDB v2.0.0 (iceberg `4c0c0874c4`) ist gegen einen
+Test-Katalog mit Iceberg-REST-API gemessen: Das eager `ATTACH` beim Start lädt keine Tabellen, das erste Auflisten
+lädt sie; nicht ladbare Tabellen (404, 403) werden zu `UNKNOWN`-Platzhaltern, an denen jedes Quack-`ATTACH`
+scheitert, ohne dass das Engine-Log warnt; 403 auf eine Liste ergibt eine leere Liste. Den Feature-Request an
+duckdb-iceberg gibt es als Entwurf ([docs/upstream/duckdb-iceberg-namespace-filter.md](upstream/duckdb-iceberg-namespace-filter.md)).
+
 1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären
    (`defaults.profile` wird `s`, mehr reservierter Speicher, eigene Anpassungen an `default` und `large` wandern
    nach `profileDefaults` bzw. `s` und `l`; Text in `deploy/kubernetes/README.md`, „Übergang von `default` und
    `large`“). Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
    wann `default` und `large` aus der mitgelieferten Konfiguration fallen.
 2. **Lazy angehängte Kataloge** ([Issue #15](https://github.com/lldeters/quack-multiplexer/issues/15)): Option B
-   ist umgesetzt, getestet mit einer `:memory:`-Datenbank. Offen: der Test gegen Glue im Zielcluster, die Messungen
-   (Dauer eines eager `ATTACH` des Katalogs, eines Quack-`ATTACH` darauf, ob eager an fremden Glue-Datenbanken
-   scheitert), davon abhängig Option A mit eigenem `startupTimeout` und Option D, ob auch Secrets aus Sessions
-   entfernt werden sollen (heute nicht) sowie die Aufgaben 3 (fremde Glue-Datenbanken ausschließen) und 4
-   (Schleifenschutz, wenn eine Engine ihr eigenes Gateway attacht) aus dem Issue.
-3. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
+   ist umgesetzt, getestet mit einer `:memory:`-Datenbank. Gegen einen Test-Katalog gemessen (siehe oben): Eager
+   verzögert den Engine-Start nicht, ein eigener `startupTimeout` für Option A ist also unnötig; an fremden
+   Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
+   Quack-`ATTACH` gegen Glue im Zielcluster, Option D, ob auch Secrets aus Sessions entfernt werden sollen (heute
+   nicht) und Aufgabe 4 (Schleifenschutz, wenn eine Engine ihr eigenes Gateway attacht) aus dem Issue.
+3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
+   fertig, die Glue-Beispiele folgen der AWS-Doku. Offen und nur mit einem AWS-Konto zu prüfen: eine eingeschränkte
+   Identität im Zielcluster (eager `ATTACH`, `information_schema.tables` und ein Quack-`ATTACH` zeigen nur die
+   freigegebenen Namespaces) und ob der Iceberg-REST-Endpoint von Glue fremde Namespaces und Tabellen herausfiltert
+   oder mit 403 ablehnt, je für IAM und Lake Formation (Tabelle in „Filtern oder Fehler?“ danach anpassen). Den
+   Feature-Request aus [docs/upstream/duckdb-iceberg-namespace-filter.md](upstream/duckdb-iceberg-namespace-filter.md)
+   einreichen und in der Doku verlinken.
+4. **`engine.gatewayTimeout` in den Release-Notes:** Engines, die das neue Gateway startet, stoppen sich nach 2 h
+   ohne Gateway selbst; Engines anderer Images ignorieren die Deadline. Rollback auf ein älteres Gateway: vorher
+   `gatewayTimeout: 0` ausrollen und eine Verlängerungsrunde abwarten (`deploy/kubernetes/README.md`, „Engines
+   ohne Gateway“).
+5. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
    [docs/upstream/client-go-leaderelection-release.md](upstream/client-go-leaderelection-release.md) (ein
    Leader, der nach einer Pause aufwacht, gibt die Lease des neuen Leaders frei; quackmux umgeht das schon).
-4. Optional:
+6. Optional:
    * TLS-Zertifikat ohne Neustart neu laden (das Gateway liest `server.tls` nur beim Start). Gepinnte Clients
      (`ssl_fingerprint`) haben 30 s `http_timeout` nur mit geladenem httpfs, sonst 300 s; statt eines Warm-Pools
      hilft `SET GLOBAL http_timeout = 86400` vor dem `ATTACH` ([docs/tls.md](tls.md)).

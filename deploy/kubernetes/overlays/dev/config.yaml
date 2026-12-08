@@ -123,6 +123,15 @@ profiles:
     initSQL: |
       ATTACH ':memory:' AS e2e_init;
 
+  # Stops itself 5 minutes after the last renewal of its gateway deadline
+  # (scenario k11 of test/e2e/kind/test.sh); the gateway renews it every
+  # minute. Short enough to test, so the gateway warns about it at start.
+  expiring:
+    extends: default
+    description: "Development engine that stops itself soon once no gateway renews it"
+    allowedShareLevels: [USER]
+    gatewayTimeout: 5m
+
   persistent:
     description: "Development engine with a data volume per user"
     image: quackmux/duckdb-engine:2.0.0

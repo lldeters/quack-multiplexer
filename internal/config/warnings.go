@@ -7,11 +7,23 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // attachDetachRE finds ATTACH and DETACH statements (and the words in
 // comments or strings: a warning, not a parser).
 var attachDetachRE = regexp.MustCompile(`(?i)\b(attach|detach)\b`)
+
+// Text heuristics for the catalog warnings, like attachDetachRE: an Iceberg
+// ATTACH (TYPE iceberg) and its eager table resolution, the AWS credential
+// chain and the engine hardening that switches off external access.
+var (
+	attachRE           = regexp.MustCompile(`(?i)\battach\b`)
+	icebergTypeRE      = regexp.MustCompile(`(?i)\btype\s+'?iceberg\b`)
+	eagerResolutionRE  = regexp.MustCompile(`(?i)\btable_resolution\s+'?eager\b`)
+	credentialChainRE  = regexp.MustCompile(`(?i)\bcredential_chain\b`)
+	noExternalAccessRE = regexp.MustCompile(`(?i)\benable_external_access\s*(=|\bto\b)\s*'?false\b`)
+)
 
 // Warnings returns what is valid but probably not meant, as sentences for
 // "quackmux validate" and the start-up log.
@@ -35,6 +47,7 @@ func (c *Config) Warnings() []string {
 				"post-start SQL ran, and a reset then detaches what the post-start SQL attached or fails; attach in "+
 				"initSQL instead", name))
 		}
+		warnings = append(warnings, catalogWarnings(name, c.Profiles[name])...)
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 		}
@@ -63,7 +76,80 @@ func (c *Config) Warnings() []string {
 			warnings = append(warnings, staticProfileWarnings(name, c.Profiles[name])...)
 		}
 	}
+	if c.Provider.Type == "kubernetes" {
+		warnings = append(warnings, c.gatewayTimeoutWarnings(names)...)
+	}
 	return append(warnings, c.queryTimeoutWarnings()...)
+}
+
+// catalogWarnings warns about engine SQL that attaches an Iceberg catalog
+// without TABLE_RESOLUTION 'eager' (DuckDB 2.0 lists its tables with a
+// placeholder column of type UNKNOWN, and every Quack ATTACH to the engine
+// fails on it) and about the AWS credential chain on an engine that switches
+// off external access (DuckDB then refuses the provider, also when the secret
+// refreshes its expired credentials).
+func catalogWarnings(name string, p Profile) []string {
+	var out []string
+	for _, f := range []struct{ field, sql string }{{"initSQL", p.InitSQL}, {"postStartSQL", p.PostStartSQL}} {
+		for stmt := range strings.SplitSeq(f.sql, ";") {
+			if attachRE.MatchString(stmt) && icebergTypeRE.MatchString(stmt) && !eagerResolutionRE.MatchString(stmt) {
+				out = append(out, fmt.Sprintf("profiles.%s.%s attaches an Iceberg catalog without "+
+					"TABLE_RESOLUTION 'eager': DuckDB lists its tables with a column of type UNKNOWN, and every "+
+					"Quack ATTACH to the engine fails (\"Type with name UNKNOWN does not exist\")", name, f.field))
+				break
+			}
+		}
+	}
+	all := p.InitSQL + "\n" + p.PostStartSQL
+	if credentialChainRE.MatchString(all) && noExternalAccessRE.MatchString(all) {
+		out = append(out, fmt.Sprintf("profiles.%s uses PROVIDER credential_chain and sets enable_external_access "+
+			"= false: DuckDB refuses the credential chain once external access is off, so the secret cannot "+
+			"refresh its credentials, and catalog and object store requests fail once they expire", name))
+	}
+	return out
+}
+
+// gatewayDeadlineSlack covers the delay until an engine sees a renewed
+// deadline (the kubelet updates the downward API file, the engine reads it
+// every 30s).
+const gatewayDeadlineSlack = 2 * time.Minute
+
+// gatewayTimeoutWarnings warns about gateway deadlines (engine.gatewayTimeout
+// and the profile overrides) short enough that an engine may stop itself
+// after a gateway outage while sessions could still come back: a session
+// lives on its engine as long as its engine lease
+// (session.backendHeartbeatTimeout).
+func (c *Config) gatewayTimeoutWarnings(names []string) []string {
+	lease := c.Session.BackendHeartbeatTimeout.Duration + c.Session.HeartbeatGrace.Duration
+	check := func(field string, d time.Duration) string {
+		if d <= 0 || d-GatewayRenewInterval(d)-gatewayDeadlineSlack > lease {
+			return ""
+		}
+		return fmt.Sprintf("%s (%s) is short: after a gateway outage an engine may stop itself %s after the "+
+			"gateway's last renewal, while its sessions could come back for %s (session.backendHeartbeatTimeout plus "+
+			"heartbeatGrace); keep it above %s", field, d, d-GatewayRenewInterval(d), lease,
+			ceilMinute(lease+GatewayRenewInterval(d)+gatewayDeadlineSlack))
+	}
+	var warnings []string
+	if w := check("engine.gatewayTimeout", c.Engine.GatewayTimeout.Duration); w != "" {
+		warnings = append(warnings, w)
+	}
+	for _, name := range names {
+		if g := c.Profiles[name].GatewayTimeout; g != nil {
+			if w := check("profiles."+name+".gatewayTimeout", g.Duration); w != "" {
+				warnings = append(warnings, w)
+			}
+		}
+	}
+	return warnings
+}
+
+// ceilMinute rounds d up to a whole minute.
+func ceilMinute(d time.Duration) time.Duration {
+	if r := d.Truncate(time.Minute); r < d {
+		return r + time.Minute
+	}
+	return d
 }
 
 // profileLimitWarnings warns about engine limits of a profile that its own

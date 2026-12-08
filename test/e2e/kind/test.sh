@@ -3,8 +3,9 @@
 # End-to-end scenarios against the kind cluster prepared by setup.sh: engine
 # pods per share level, the loss of an engine pod, a gateway restart, engines
 # with a data volume per key (persistent profile), an engine size with its
-# limits (profile sized) and an engine that is reset when idle (profile
-# resettable), all with real DuckDB 2.0 clients (see ../README.md).
+# limits (profile sized), an engine that is reset when idle (profile
+# resettable) and an engine that stops itself without a gateway (profile
+# expiring), all with real DuckDB 2.0 clients (see ../README.md).
 #
 #   bash test/e2e/kind/test.sh
 #
@@ -164,6 +165,7 @@ cleanup() {
 	session_kill_all
 	if [ "$rc" -ne 0 ]; then diagnostics; fi
 	key_watch_stop
+	scale_gateway_up || rc=1
 	restore_gateway_config || rc=1
 	cleanup_engines
 	if [ -n "$MOUNT_POD" ]; then
@@ -876,6 +878,116 @@ scenario_reset() {
 	terminate_engine "$e" || return 1
 }
 
+# Gateway deadline (profiles.expiring of the dev overlay) ---------------------
+
+# GATEWAY_REPLICAS is set while k11 has scaled the gateway to 0: cleanup
+# scales it back to this many replicas.
+GATEWAY_REPLICAS=''
+
+# deadline_of POD prints the gateway deadline annotation of POD.
+deadline_of() { kctl -n "$NS" get pod "$1" -o jsonpath='{.metadata.annotations.quackmux\.io/gateway-deadline}' 2>/dev/null; }
+
+# deadline_file_of POD prints the deadline file as the engine of POD reads it.
+deadline_file_of() { kctl -n "$NS" exec "$1" -c engine -- cat /var/run/quackmux/gateway/deadline 2>/dev/null; }
+
+deadline_after() {
+	local d
+	d=$(deadline_of "$1")
+	[ -n "$d" ] && [ "$d" -gt "$2" ]
+}
+
+deadline_file_after() {
+	local d
+	d=$(deadline_file_of "$1")
+	[ -n "$d" ] && [ "$d" -gt "$2" ]
+}
+
+pod_phase_is() { [ "$(kctl -n "$NS" get pod "$1" -o jsonpath='{.status.phase}' 2>/dev/null)" = "$2" ]; }
+
+# engine_status POD FIELD prints a field of the terminated state of the
+# engine container of POD.
+engine_status() {
+	kctl -n "$NS" get pod "$1" -o jsonpath="{.status.containerStatuses[?(@.name==\"engine\")].state.terminated.$2}" 2>/dev/null
+}
+
+# scale_gateway_down scales the gateway to 0 and waits until its pods are
+# gone; scale_gateway_up scales it back and restarts the port-forward.
+scale_gateway_down() {
+	local old_pods p
+	old_pods=$(gateway_pods) || return 1
+	GATEWAY_REPLICAS=$(kctl -n "$NS" get deployment "$DEPLOY" -o jsonpath='{.spec.replicas}') || return 1
+	kctl -n "$NS" scale "deployment/$DEPLOY" --replicas=0 >/dev/null || return 1
+	pf_stop
+	for p in $old_pods; do
+		wait_for 120 "gateway pod $p to terminate" pod_gone "$p" || return 1
+	done
+}
+
+scale_gateway_up() {
+	[ -n "$GATEWAY_REPLICAS" ] || return 0
+	kctl -n "$NS" scale "deployment/$DEPLOY" --replicas="$GATEWAY_REPLICAS" >/dev/null || return 1
+	kctl -n "$NS" rollout status "deployment/$DEPLOY" --timeout=180s >/dev/null || return 1
+	GATEWAY_REPLICAS=''
+	pf_start
+}
+
+# k11: an engine of profile expiring (gatewayTimeout 5m) carries its gateway
+# deadline in the pod annotation quackmux.io/gateway-deadline and reads it
+# from a downward API file; the gateway renews both every minute. Without a
+# gateway (scaled to 0) the engine stops itself once its deadline has passed:
+# instead of waiting the 5 minutes after the last renewal, the test sets a
+# deadline 20s ahead, as a last renewal long ago would have left it. The pod
+# ends Succeeded (exit code 0) with the termination message, and the gateway
+# that comes back reports the engine as failed with that message.
+scenario_gateway_deadline() {
+	local user=e2e-kim-$RUN_ID e first now_s msg
+	open_client k11_a "$user" user profile=expiring || return 1
+	e=$(engine_of "$user")
+	[ -n "$e" ] || {
+		bad "no engine for $user"
+		return 1
+	}
+	first=$(deadline_of "$e")
+	now_s=$(now)
+	case $first in
+	'' | *[!0-9]*)
+		bad "engine $e has no gateway deadline annotation ('$first')"
+		return 1
+		;;
+	esac
+	if [ "$first" -lt $((now_s + 180)) ] || [ "$first" -gt $((now_s + 330)) ]; then
+		bad "engine $e has the deadline $first, want about $((now_s + 300)) (gatewayTimeout 5m)"
+		return 1
+	fi
+	ok "engine $e carries a deadline $((first - now_s))s ahead"
+	expect_eq "$(deadline_file_of "$e")" "$first" "engine $e reads the same deadline from its downward API file" || return 1
+	wait_for 150 "the gateway to renew the deadline of engine $e" deadline_after "$e" "$first" || return 1
+	ok "the gateway renewed the deadline of engine $e ($(($(deadline_of "$e") - $(now)))s ahead)"
+	wait_for 150 "the kubelet to update the deadline file of engine $e" deadline_file_after "$e" "$first" || return 1
+	ok "the deadline file of engine $e follows the renewal"
+	query_with_retry k11_a "$(probe_sql k11_a-alive)" k11_a-alive || return 1
+	close_client k11_a || return 1
+
+	scale_gateway_down || return 1
+	ok "the gateway is scaled to 0"
+	kctl -n "$NS" annotate pod "$e" --overwrite "quackmux.io/gateway-deadline=$(($(now) + 20))" >/dev/null || return 1
+	wait_for 180 "engine $e to stop itself (pod Succeeded)" pod_phase_is "$e" Succeeded || return 1
+	msg=$(engine_status "$e" message)
+	case $msg in
+	*'gateway deadline passed at'*) ok "engine $e stopped itself without a gateway: $msg" ;;
+	*)
+		bad "engine $e ended without the deadline message: '$msg'"
+		return 1
+		;;
+	esac
+	expect_eq "$(engine_status "$e" exitCode)" 0 "engine $e stopped gracefully (exit code 0)" || return 1
+	scale_gateway_up || return 1
+	wait_for 60 "the gateway to report engine $e as failed with the deadline message" \
+		engine_message_has "$e" 'gateway deadline passed' || return 1
+	ok "the gateway that came back reports engine $e as stopped by its deadline"
+	terminate_engine "$e" || return 1
+}
+
 # cleanup_volumes deletes the claims of this run's users (their keys contain
 # the run id; a long name may be cut short); claims of engines that still stop
 # are deleted once they are gone.
@@ -928,5 +1040,6 @@ run_scenario k7 "persistence: a profile change replaces the engine without overl
 run_scenario k8 "persistence: the admin API lists and deletes data volumes" scenario_volume_admin
 run_scenario k9 "engine sizes: settings, inherited resources and profile limits" scenario_sizes
 run_scenario k10 "resetOnIdle: an idle engine detaches what sessions attached, also after a gateway restart" scenario_reset
+run_scenario k11 "gateway deadline: renewed while the gateway runs, the engine stops itself without one" scenario_gateway_deadline
 
 summary "kind e2e" || exit 1
