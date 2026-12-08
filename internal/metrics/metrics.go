@@ -22,11 +22,13 @@ type Metrics struct {
 	EngineStarts     *prometheus.CounterVec
 	EngineStartTime  *prometheus.HistogramVec
 	EngineTerminated *prometheus.CounterVec
-	Requests         *prometheus.CounterVec
-	RequestSeconds   *prometheus.HistogramVec
-	Bytes            *prometheus.CounterVec
-	InFlight         prometheus.Gauge
-	IsLeader         prometheus.Gauge
+	// EngineResets counts the resets of idle engines (resetOnIdle).
+	EngineResets   *prometheus.CounterVec
+	Requests       *prometheus.CounterVec
+	RequestSeconds *prometheus.HistogramVec
+	Bytes          *prometheus.CounterVec
+	InFlight       prometheus.Gauge
+	IsLeader       prometheus.Gauge
 	// QueryTimeouts counts queries cancelled at their time limit
 	// (limits.queryTimeout and the profile and override values).
 	QueryTimeouts *prometheus.CounterVec
@@ -79,6 +81,10 @@ func New() *Metrics {
 		EngineTerminated: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_engines_terminated_total", Help: "Engines terminated, by reason.",
 		}, []string{"reason"}),
+		EngineResets: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "quackmux_engine_resets_total",
+			Help: "Resets of idle engines of profiles with resetOnIdle, by profile and result (clean: nothing to detach; detached: databases detached; failed: the reset failed and the engine was terminated; unknown_baseline: the databases the engine started with were unknown and it was terminated).",
+		}, []string{"profile", "result"}),
 		Requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_requests_total", Help: "Quack requests by message type and outcome.",
 		}, []string{"type", "outcome"}),
@@ -116,7 +122,7 @@ func New() *Metrics {
 	}
 	r.MustRegister(m.OrphanSweeps, m.OrphansClosed)
 	r.MustRegister(m.SessionsOpen, m.SessionsOpened, m.SessionsClosed, m.ConnectFailures, m.AuthFailures,
-		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.Requests, m.RequestSeconds,
+		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.EngineResets, m.Requests, m.RequestSeconds,
 		m.Bytes, m.InFlight, m.IsLeader, m.QueryTimeouts)
 	return m
 }

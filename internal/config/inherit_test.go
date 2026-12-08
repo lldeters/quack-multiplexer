@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -308,5 +309,61 @@ profiles:
 	_, err = Parse([]byte("auth: {mode: none}\nprofileDefaults: {maxEngines: 4}\n"))
 	if err == nil || !strings.Contains(err.Error(), "profileDefaults.maxEngines and maxEnginesPerUser are not allowed") {
 		t.Errorf("maxEngines in profileDefaults: got %v", err)
+	}
+}
+
+func TestResetOnIdleValidation(t *testing.T) {
+	base := `
+auth: {mode: none}
+provider:
+  type: %s
+  static:
+    engines:
+      - {name: e, url: "http://e:9494", token: t, shareLevel: USER}
+defaults: {profile: lake}
+profiles:
+  lake:
+    resetOnIdle: true
+    allowedShareLevels: [%s]
+`
+	c, err := Parse([]byte(fmt.Sprintf(base, "kubernetes", "USER, CONNECTION")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Profiles["lake"].ResetOnIdle {
+		t.Fatal("resetOnIdle not read")
+	}
+	for _, w := range c.Warnings() {
+		if strings.Contains(w, "resetOnIdle") {
+			t.Fatalf("unexpected warning: %s", w)
+		}
+	}
+	if c, err = Parse([]byte(fmt.Sprintf(base, "kubernetes", "CONNECTION"))); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(c.Warnings(), func(w string) bool { return strings.Contains(w, "profiles.lake.resetOnIdle has no effect") }) {
+		t.Fatalf("no warning for a CONNECTION-only profile: %q", c.Warnings())
+	}
+	if _, err := Parse([]byte(fmt.Sprintf(base, "static", "USER"))); err == nil ||
+		!strings.Contains(err.Error(), "profiles.lake.resetOnIdle needs a provider that launches engines") {
+		t.Fatalf("static provider: %v", err)
+	}
+	// What the post-start SQL attaches may run after the gateway listed the
+	// engine's databases.
+	withPostStart := fmt.Sprintf(base, "kubernetes", "USER") + "    postStartSQL: \"ATTACH 's3://b/ref.duckdb' AS ref (READ_ONLY);\"\n"
+	if c, err = Parse([]byte(withPostStart)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(c.Warnings(), func(w string) bool { return strings.Contains(w, "profiles.lake.postStartSQL attaches or detaches") }) {
+		t.Fatalf("no warning for ATTACH in the post-start SQL: %q", c.Warnings())
+	}
+	hardening := fmt.Sprintf(base, "kubernetes", "USER") + "    postStartSQL: \"SET GLOBAL enable_external_access = false;\"\n"
+	if c, err = Parse([]byte(hardening)); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range c.Warnings() {
+		if strings.Contains(w, "postStartSQL") {
+			t.Fatalf("unexpected warning for a hardening post-start SQL: %s", w)
+		}
 	}
 }

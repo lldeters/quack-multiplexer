@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -49,6 +50,14 @@ func instanceFromPod(pod *corev1.Pod) (engine.Instance, error) {
 	}
 	// An unreadable value counts as none: the deadline starts again.
 	replaceDue, _ := time.Parse(time.RFC3339, pod.Annotations[AnnotationReplaceDue])
+	// Likewise: an engine without a readable baseline is terminated when it
+	// becomes idle instead of being reset (engine/reset.go).
+	var baseline []string
+	if v, ok := pod.Annotations[AnnotationBaseline]; ok {
+		if err := json.Unmarshal([]byte(v), &baseline); err != nil || baseline == nil {
+			baseline = nil
+		}
+	}
 	return engine.Instance{
 		ID:          pod.Name,
 		Key:         key,
@@ -62,6 +71,7 @@ func instanceFromPod(pod *corev1.Pod) (engine.Instance, error) {
 		Message:     msg,
 		Volume:      volume,
 		ReplaceDue:  replaceDue,
+		Baseline:    baseline,
 	}, nil
 }
 

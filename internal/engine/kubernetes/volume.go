@@ -410,7 +410,30 @@ func mountsClaim(pod *corev1.Pod, claim string) bool {
 	return false
 }
 
-var _ engine.ReplacementRecorder = (*Provider)(nil)
+var (
+	_ engine.ReplacementRecorder = (*Provider)(nil)
+	_ engine.BaselineRecorder    = (*Provider)(nil)
+)
+
+// RecordBaseline implements engine.BaselineRecorder: it annotates the engine
+// pod with the databases it had when it became ready (AnnotationBaseline).
+func (p *Provider) RecordBaseline(ctx context.Context, id string, databases []string) error {
+	list, err := json.Marshal(databases)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"annotations": map[string]string{AnnotationBaseline: string(list)},
+	}})
+	if err != nil {
+		return err
+	}
+	if _, err := p.client.CoreV1().Pods(p.namespace).Patch(ctx, id, types.MergePatchType, data,
+		metav1.PatchOptions{FieldManager: eventComponent}); err != nil {
+		return fmt.Errorf("record the databases on engine pod %s: %w", id, err)
+	}
+	return nil
+}
 
 // RecordReplacementDue implements engine.ReplacementRecorder: it annotates
 // the engine pod with the moment its replacement fell due

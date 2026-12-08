@@ -3,10 +3,15 @@ package config
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 )
+
+// attachDetachRE finds ATTACH and DETACH statements (and the words in
+// comments or strings: a warning, not a parser).
+var attachDetachRE = regexp.MustCompile(`(?i)\b(attach|detach)\b`)
 
 // Warnings returns what is valid but probably not meant, as sentences for
 // "quackmux validate" and the start-up log.
@@ -19,6 +24,17 @@ func (c *Config) Warnings() []string {
 	sort.Strings(names)
 	for _, name := range names {
 		warnings = append(warnings, profileLimitWarnings(name, c.Profiles[name])...)
+		if p := c.Profiles[name]; p.ResetOnIdle && len(p.AllowedShareLevels) > 0 &&
+			!slices.ContainsFunc(p.AllowedShareLevels, func(l string) bool { return !strings.EqualFold(l, "CONNECTION") }) {
+			warnings = append(warnings, fmt.Sprintf("profiles.%s.resetOnIdle has no effect: the profile allows only "+
+				"CONNECTION engines, which end with their session", name))
+		}
+		if p := c.Profiles[name]; p.ResetOnIdle && attachDetachRE.MatchString(p.PostStartSQL) {
+			warnings = append(warnings, fmt.Sprintf("profiles.%s.postStartSQL attaches or detaches databases: with "+
+				"resetOnIdle the gateway lists the databases of an engine as soon as it answers, perhaps before its "+
+				"post-start SQL ran, and a reset then detaches what the post-start SQL attached or fails; attach in "+
+				"initSQL instead", name))
+		}
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 		}

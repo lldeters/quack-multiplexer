@@ -112,6 +112,17 @@ profiles:
       limits:
         cpu: null
 
+  # Reset when idle (scenario k10 of test/e2e/kind/test.sh): once the last
+  # session of an engine ends, the gateway detaches the databases that
+  # sessions attached; e2e_init of the init SQL stays.
+  resettable:
+    extends: default
+    description: "Development engine that detaches what sessions attached once it is idle"
+    allowedShareLevels: [USER, CONNECTION]
+    resetOnIdle: true
+    initSQL: |
+      ATTACH ':memory:' AS e2e_init;
+
   persistent:
     description: "Development engine with a data volume per user"
     image: quackmux/duckdb-engine:2.0.0

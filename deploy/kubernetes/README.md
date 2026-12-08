@@ -529,7 +529,7 @@ curl.exe -s -H "Authorization: Bearer $token" http://localhost:9495/api/v1/engin
 | `DELETE /api/v1/sessions/{id}[?force=true]` | Session schließen (409, solange Requests laufen, außer mit `force=true`) |
 | `POST /api/v1/sessions/{id}/cancel` | laufende Query der Session abbrechen |
 | `GET /api/v1/engines` | alle Engines mit Zustand, Sessions und ob ihre Spec aktuell ist |
-| `GET /api/v1/engines/{id}` | eine Engine samt Sessions |
+| `GET /api/v1/engines/{id}` | eine Engine samt Sessions; mit `resetOnIdle` auch der Ausgangsstand (`baselineDatabases`) und `resetting` |
 | `POST /api/v1/engines/{id}/drain` | keine neuen Sessions; die Engine endet mit ihrer letzten Session (spätestens nach `engine.drainTimeout` werden die Sessions geschlossen) |
 | `DELETE /api/v1/engines/{id}` | Engine sofort beenden und ihre Sessions schließen |
 | `GET /api/v1/volumes[?owner=…]` | Daten-Volumes persistenter Profile mit Größe, Zustand, letztem Start und der Engine, die sie nutzt (503, wenn diese Replika nicht Leader ist oder noch nicht alle Engines kennt) |
@@ -591,6 +591,7 @@ spec:
 | `quackmux_bytes_total{direction}` | durchgereichte Bytes (`in`: Client→Engine, `out`: Engine→Client) |
 | `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes, fehlgeschlagene Authentifizierungen |
 | `quackmux_query_timeouts_total{profile,result}` | Queries, die das Query-Zeitlimit abgebrochen hat (`limits.queryTimeout`, siehe Fehlersuche). `result="failed"`: Das Gateway konnte die Query nicht auf der Engine abbrechen, sie kann dort weiterlaufen; jeder Anstieg verdient einen Alarm. Requests, die das Gateway deshalb beantwortet, zählt `quackmux_requests_total` mit `outcome="query_timeout"`. |
+| `quackmux_engine_resets_total{profile,result}` | Zurücksetzen von Engines mit `resetOnIdle` nach ihrer letzten Session: `clean` (nichts zu lösen), `detached` (Datenbanken gelöst), `failed` (gescheitert, Engine beendet), `unknown_baseline` (Ausgangsstand unbekannt, Engine beendet); siehe [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle) |
 | `quackmux_requests_in_flight`, `quackmux_is_leader` | laufende Requests; 1 auf der Replika, die bedient |
 | `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}` | nur mit HA: 1, solange der eigene Pod das Label `quackmux.io/leader` trägt (von der API bestätigt); Patches des Labels (`set`, `remove`, `remove_stale`) nach Ergebnis. Alarm (über den `PodMonitor`), wenn `max(quackmux_leader_label)` länger als eine Minute 0 ist oder fehlt: Dann bedient keine Replika, und der Service hat keinen Endpunkt. Ist dabei `max(quackmux_is_leader)` 1, findet der Leader nicht in den Dienst (Label, Engine-Registry, siehe Fehlersuche); ist es 0, führt keine Replika (Lease nicht nutzbar). Quack-Requests, die bei einem Follower ankommen, zählt `quackmux_requests_total` mit `outcome="not_leader"`. |
 
@@ -1117,6 +1118,109 @@ einzige Query kann so den Node füllen. Die mitgelieferten Profile setzen deshal
   max_temp_directory_size` verschieben; dann bleibt nur das Limit des Kubelets, und es trifft alle Sessions der
   Engine. Eine gehärtete Engine sperrt das ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)).
 
+## Kataloge, die Sessions anhängen (`resetOnIdle`)
+
+Ein `ATTACH` gilt in DuckDB für die ganze Engine, nicht für eine Verbindung. USER-, GROUP- und SERVER-Engines laufen
+über das Ende einer Session hinaus; was eine Session anhängt, sehen alle späteren und parallelen Sessions derselben
+Engine. Beim Quack-`ATTACH` übernimmt der Client die Tabellendefinitionen aller Datenbanken der Engine.
+
+### Fehlerbild: lazy angehängte Iceberg-Kataloge
+
+Hängt eine Session einen Iceberg-Katalog (etwa AWS Glue) mit dem Default `TABLE_RESOLUTION 'lazy'` an, listet DuckDB
+dessen Tabellen mit einer Platzhalterspalte vom Typ `UNKNOWN`. Ab dann scheitert jedes weitere Quack-`ATTACH` auf
+diese Engine:
+
+```
+Binder Error: Failed to bind remote table ...
+while attaching quack catalog "lake": Catalog Error: Type with name UNKNOWN does not exist!
+```
+
+DuckDB dokumentiert das ([Troubleshooting Quack](https://duckdb.org/docs/2.0/quack/troubleshooting#attach-fails-to-bind-a-remote-table-definition),
+[Iceberg-Optionen](https://duckdb.org/docs/2.0/core_extensions/iceberg/iceberg_options#attach-options)). Betroffen
+sind **(a)** eine zweite Verbindung desselben Benutzers, solange die erste offen ist, **(b)** ein neues `ATTACH`
+nach dem Ende der Session, solange die Engine noch läuft (bis `engine.idleTimeout`), und **(c)** eine Engine, die
+sich über den Ingress mit ihrem eigenen Gateway verbindet. Filtern kann das Gateway den Katalog-Traffic nicht: Es
+reicht die Nachrichten byte-genau durch, und die SQL, mit der der Client den Katalog abfragt, ist ein internes
+Detail von DuckDB.
+
+| Option | Deckt ab | Kosten und Grenzen |
+|---|---|---|
+| **A. eager im Profil:** `ATTACH … (TYPE iceberg, …, TABLE_RESOLUTION 'eager')` im `initSQL` | (a), (b) | Jeder Engine-Start dauert so lange wie das eager `ATTACH`; das Profil braucht einen passenden `startupTimeout`. Jedes Quack-`ATTACH` überträgt danach die Spalten aller Tabellen. Lassen sich die Metadaten einer einzigen Tabelle nicht laden (möglicherweise bei fremden Glue-Datenbanken), scheitert das ganze `ATTACH` und mit ihm der Engine-Start. Ein lazy `ATTACH` einer Session zur Laufzeit macht es wieder kaputt. |
+| **B. `resetOnIdle: true` im Profil** (unten) | (b) | lazy bleibt schnell. Parallele Sessions (a) deckt es nicht ab. |
+| **C. CONNECTION-Engines:** `allowedShareLevels: [CONNECTION]` im Profil (Token `share_level=connection`) | (a), (b) | Jede Session startet eine Engine (ein Warm-Pool verbirgt das, `warmPool`), kein geteilter Zustand, mehr Pods, `maxEnginesPerUser` ist schneller erreicht. |
+| **D. lazy `ATTACH` ablehnen** | verhindert das Fehlerbild | Nicht eingebaut: Das Gateway müsste den SQL-Text prüfen, ein Hinweis für Benutzer, keine Grenze. Gehärtete Engines lehnen jedes `ATTACH` einer Session ohnehin ab ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)). |
+
+Welche Option passt, hängt davon ab, wie lange ein eager `ATTACH` des Katalogs dauert: Sekunden sprechen für A,
+Minuten für B (Benutzer arbeiten nacheinander) oder C (parallele Sessions). B und C lassen sich kombinieren:
+CONNECTION-Engines eines Profils mit `resetOnIdle` enden ohnehin mit ihrer Session.
+
+### Zurücksetzen im Leerlauf (`resetOnIdle`)
+
+```yaml
+profiles:
+  lakehouse:
+    extends: m
+    description: "Lakehouse-Arbeit: Kataloge der Sessions werden im Leerlauf gelöst"
+    resetOnIdle: true
+    initSQL: |
+      -- Was das initSQL anhängt, gehört zum Ausgangsstand und bleibt. Ein
+      -- Iceberg-Katalog hier braucht TABLE_RESOLUTION 'eager' (Option A).
+      ATTACH 's3://example-bucket/lake.duckdb' AS lake (READ_ONLY);
+```
+
+* **Ausgangsstand:** Sobald der Quack-Server der neuen Engine antwortet, listet das Gateway über eine eigene
+  Verbindung mit dem Engine-Token ihre Datenbanken (`SELECT database_name FROM duckdb_databases()`) und schreibt die
+  Liste in die Pod-Annotation `quackmux.io/baseline-databases`. Erst dann bekommt die Engine Sessions. Was das
+  `initSQL` anhängt, steht in der Liste. Das `postStartSQL` läuft dagegen erst nach `quack_serve`; was es anhängt,
+  fehlt womöglich, und ein Zurücksetzen löst es dann oder scheitert. Die Validierung warnt deshalb bei `ATTACH` oder
+  `DETACH` im `postStartSQL` eines solchen Profils: Datenbanken gehören ins `initSQL`. Gehärtete Engines lehnen das
+  Listing ab, bis das `postStartSQL` sie gehärtet hat. Das Gateway wiederholt ein gescheitertes Listing jede Sekunde
+  bis zum Ende von `startupTimeout` (Profil oder `engine.startupTimeout`). Gelingt es bis dahin nicht, beendet es
+  die Engine; wartende Clients bekommen eine Meldung mit `reset: listing the databases of the new engine failed
+  (resetOnIdle): …` und dem letzten Fehler.
+* **Auslöser:** Endet die letzte Session einer Engine, auf der seit dem letzten Zurücksetzen eine Session war, und
+  läuft kein Request und ist keine neue Session reserviert, löst das Gateway jede Datenbank, die nicht im
+  Ausgangsstand steht (`DETACH DATABASE IF EXISTS "…"`), und prüft das Ergebnis mit einem zweiten Listing. Neue
+  Sessions der Engine warten so lange (höchstens eine Minute). Die Engine, ihr Speicher und ihre Datenbanken aus
+  dem Ausgangsstand bleiben.
+* **Fehlerfall:** Scheitert das Zurücksetzen (Engine nicht erreichbar, `DETACH` abgelehnt, eine Datenbank des
+  Ausgangsstands fehlt, nach dem `DETACH` ist noch etwas übrig), beendet das Gateway die Engine: Eine neue Engine
+  ist immer sauber. Wartende Sessions bekommen eine neue Engine.
+* **Neustart und Übernahme:** Ein neu gestartetes Gateway (auch der neue Leader mit `overlays/ha`) liest den
+  Ausgangsstand aus der Annotation; selbst listet es eine Engine, die es beim Start vorfindet, nicht. Solche
+  Engines gelten als benutzt: Das Gateway setzt sie zurück, sobald sie nach `engine.recoveryGrace` ohne Session
+  sind, auch wenn keine Session zurückkam. Bis dahin können Clients zurückkommen, deren Sessions es noch nicht
+  kennt. Fehlt die Annotation (Engine von einem Gateway ohne `resetOnIdle` gestartet), beendet es die Engine
+  stattdessen. Wer `resetOnIdle` für ein Profil einschaltet und das Gateway neu startet, verliert so die
+  ungenutzten Engines des Profils etwa `engine.recoveryGrace` später.
+* **Zurückkehrende Clients:** Meldet sich nach einem Gateway-Neustart ein Client, während das Gateway seine Engine
+  zurücksetzt, bekommt er `engine … is being reset, try again shortly` und kann es erneut versuchen. Hat das
+  Zurücksetzen Datenbanken gelöst, seit seine Session geöffnet wurde, übernimmt das Gateway die Session nicht mehr
+  (`the engine was reset since the session was opened (resetOnIdle)`): Was sie angehängt hatte, kann fehlen. Der
+  Client muss neu `ATTACH`en.
+* **HA:** Nur der Leader setzt zurück. Ist seine Lease direkt vor dem `DETACH` nicht mehr frisch, bricht er ab und
+  überlässt die Engine dem nächsten Leader, der sie als benutzt übernimmt.
+
+Grenzen:
+
+* **Parallele Sessions (a):** Solange eine Session der Engine offen ist, löst das Gateway nichts; der Katalog
+  bleibt allen Sessions sichtbar. Dafür Option C.
+* **Nur Datenbanken:** Secrets (`CREATE SECRET` einer Session), Einstellungen (`SET GLOBAL`), geladene Extensions,
+  Makros und Tabellen in der Engine-Datenbank `memory` bleiben. Auf GROUP- und SERVER-Engines können also andere
+  Benutzer ein Secret weiter nutzen, das eine Session angelegt hat; wer das ausschließen muss, gibt Benutzern
+  eigene Engines oder härtet die Engine.
+* **Nach Namen:** Das Gateway vergleicht nur Namen. Löst eine Session eine Datenbank des Ausgangsstands, scheitert
+  das Zurücksetzen, und die Engine endet; hängt sie unter demselben Namen etwas anderes an, bleibt das.
+* **Gehärtete Engines:** `quackmux_authorize` lässt das Listing des Gateways durch und lehnt `ATTACH` und `DETACH`
+  jeder Session ab; das Zurücksetzen findet dort also nichts. Ein eigenes Makro, das Sessions `ATTACH` erlaubt,
+  muss auch `DETACH DATABASE IF EXISTS "…"` erlauben, sonst endet die Engine nach jeder solchen Session.
+* **Provider:** nur `kubernetes` und `process` (mit `static` lehnt die Validierung `resetOnIdle` ab, denn das Gateway
+  beendet eine Engine, deren Zurücksetzen scheitert). CONNECTION-Engines und Warm-Pools betrifft es nicht.
+
+`GET /api/v1/engines/{id}` zeigt den Ausgangsstand (`baselineDatabases`) und, während das Gateway zurücksetzt,
+`"resetting": true`; die Metrik `quackmux_engine_resets_total{profile,result}` zählt die Ergebnisse
+([Metriken](#metriken)).
+
 ## Härtung geteilter Engines
 
 Das Gateway authentifiziert, wählt die Engine und setzt Limits durch. **SQL prüft es nicht**: Innerhalb einer
@@ -1386,6 +1490,11 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | HA: Leader bleibt `0/1 READY` mit `starting up`, Service ohne Endpunkt, Log: `not allowed to list/watch engine pods …` | Der Leader kann seine Engine-Registry nicht synchronisieren, und solange er die Lease verlängert, übernimmt niemand. Rechte im Engine-Namespace ergänzen (`base/rbac.yaml`); danach bedient er ohne Neustart. |
 | HA: Gateway startet nicht, Log: `ha: leader election needs the gateway to run as a Kubernetes pod …`, `ha: the gateway pod … does not exist`, `ha: the gateway may not label its pod …` oder `ha: this replica could never lead …` | `POD_NAME` und `POD_NAMESPACE` fehlen oder nennen nicht diesen Pod (Downward-API wie in `base/deployment.yaml`), der Role fehlt `patch` auf Pods im Namespace des Gateways, oder im Namespace der Lease oder der Engines fehlen Role und RoleBinding (`base/rbac.yaml`; die Meldung nennt die fehlenden Rechte). |
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
+| `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog mit `TABLE_RESOLUTION 'lazy'`, den eine Session angehängt hat. `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). |
+| Gateway-Log: `engine reset failed, terminating it` | Das Zurücksetzen einer Engine mit `resetOnIdle` ist gescheitert; `err` nennt den Grund (Engine nicht erreichbar, `detach "…": …` etwa vom Autorisierungs-Makro abgelehnt, `databases the engine started with are gone: …`, `still attached after DETACH: …`). Die Engine endet, das nächste `ATTACH` bekommt eine neue. Metrik `quackmux_engine_resets_total{result="failed"}`. |
+| Gateway-Log: `terminating idle engine: the databases it started with are unknown` | Die Engine hat keine Annotation `quackmux.io/baseline-databases`, meist weil sie vor dem Einschalten von `resetOnIdle` startete. Sie endet, sobald sie nach `engine.recoveryGrace` ohne Session ist; neue Engines haben die Annotation. |
+| Client-Fehler `the engine was reset since the session was opened (resetOnIdle)` nach einem Gateway-Neustart | Der Client kam erst zurück, nachdem das neue Gateway seine Engine zurückgesetzt hatte (nach `engine.recoveryGrace`); was die Session angehängt hatte, kann fehlen. `DETACH` und erneutes `ATTACH` im Client. Bei `engine … is being reset, try again shortly` genügt ein neuer Versuch. |
+| Engine mit `resetOnIdle` startet nicht, Meldung `startup timeout after …: reset: listing the databases of the new engine failed (resetOnIdle): …` | Das Gateway konnte die Datenbanken der neuen Engine bis zum Ende von `startupTimeout` nicht listen. Der letzte Fehler steht hinter dem Doppelpunkt: Ein eigenes Autorisierungs-Makro lehnt `SELECT database_name FROM duckdb_databases()` ab, das `postStartSQL` härtet die Engine nicht (`quackmux_authorize: the engine is not hardened yet`), oder die Engine war nicht erreichbar. |
 | `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe sind für den Benutzer nicht erlaubt (`allowedShareLevels`, `allowedUsers`, `allowedGroups`, `allowedSubdomains`, `overrides`). |
 | `quackmux: could not provide an engine: … the previous engine of this key still holds its data volume …` | Persistentes Profil: Die vorige Engine des Schlüssels läuft noch aus (Drain) oder ihr Pod hängt in `Terminating` (Node ausgefallen, siehe [Persistente Daten](#persistente-daten)); `GET /api/v1/engines` zeigt sie. Mit `(engine pod … exists …)` gibt es einen Pod des Schlüssels, den das Gateway nicht kennt: `kubectl get pods -l quackmux.io/key-hash=<hash>`. Ist sein Token-Secret lesbar, übernimmt das Gateway ihn nach wenigen Sekunden. |

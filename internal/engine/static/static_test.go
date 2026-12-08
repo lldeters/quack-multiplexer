@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,7 +212,7 @@ func TestNewBuildsInstances(t *testing.T) {
 			t.Errorf("%s: phase before the first probe %s", got.ID, got.Phase)
 		}
 		got.CreatedAt, got.Phase = time.Time{}, ""
-		if got != w {
+		if !reflect.DeepEqual(got, w) {
 			t.Errorf("instance %d:\n got %+v\nwant %+v", i, got, w)
 		}
 	}

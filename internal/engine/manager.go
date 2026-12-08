@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -73,6 +74,23 @@ type engine struct {
 	// replaceSince is when a persistent engine became due for replacement
 	// (see replaceLocked); zero while it is not.
 	replaceSince time.Time
+	// resetOnIdle (reset.go): baseline lists the databases the engine had
+	// when it became ready (nil: unknown); baselining is set while they are
+	// listed; dirty is set once a session used the engine since its last
+	// reset; resetDone is open while a reset runs; resetFailed marks an
+	// engine terminated because its reset failed; wasReset is set once a
+	// reset of this process detached databases (sessions from before may
+	// no longer be adopted, see AttachAdopted).
+	baseline    []string
+	baselining  bool
+	dirty       bool
+	resetDone   chan struct{}
+	resetFailed bool
+	wasReset    bool
+	// recoveredUntil ends the recovery grace of an engine this process found
+	// running (Recovered): its own, for engines that turned up after the
+	// start as well.
+	recoveredUntil time.Time
 
 	inFlight atomic.Int64
 	lastUsed atomic.Int64 // unix nanos
@@ -127,6 +145,11 @@ type View struct {
 	SpecHash    string    `json:"specHash"`
 	SpecCurrent bool      `json:"specCurrent"`
 	Volume      string    `json:"volume,omitempty"`
+	// BaselineDatabases are the databases a profile with resetOnIdle keeps
+	// (those the engine had when it became ready); Resetting is set while
+	// the other ones are detached.
+	BaselineDatabases []string `json:"baselineDatabases,omitempty"`
+	Resetting         bool     `json:"resetting,omitempty"`
 }
 
 // Target is what the proxy needs to forward a request.
@@ -156,6 +179,7 @@ func (l *Lease) Commit() {
 	if e := l.m.engines[l.ID]; e != nil {
 		e.Reserved--
 		e.Sessions++
+		e.dirty = true
 		e.touch(l.m.now())
 	}
 }
@@ -192,6 +216,8 @@ type Manager struct {
 	// volumeOps counts data volume deletions in progress per key; no engine
 	// is launched for such a key (see DeleteVolume).
 	volumeOps map[Key]int
+	// dbs lists and detaches databases for resetOnIdle (reset.go).
+	dbs DatabaseResetter
 
 	synced   chan struct{}
 	syncOnce sync.Once
@@ -298,8 +324,15 @@ func (m *Manager) registerLocked(inst Instance, now time.Time, recovered bool) *
 		Volume:      inst.Volume,
 		// Recorded by an earlier gateway process (see replaceLocked).
 		replaceSince: inst.ReplaceDue,
-		ready:        make(chan struct{}),
-		gone:         make(chan struct{}),
+		// Likewise (see takeBaseline). Sessions of the earlier process may
+		// have attached databases: reset the engine once it is idle.
+		baseline: inst.Baseline,
+		dirty:    recovered,
+		ready:    make(chan struct{}),
+		gone:     make(chan struct{}),
+	}
+	if recovered {
+		e.recoveredUntil = now.Add(m.cfg.Engine.RecoveryGrace.Duration)
 	}
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = now
@@ -383,6 +416,11 @@ func (m *Manager) applyEvent(inst Instance, only *engine) {
 	if inst.Volume != "" {
 		e.Volume = inst.Volume
 	}
+	if e.baseline == nil && inst.Baseline != nil && !e.baselining {
+		// Recorded by another gateway process, such as an HA leader that
+		// listed the engine while this one took over (see takeBaseline).
+		e.baseline = inst.Baseline
+	}
 	switch inst.Phase {
 	case PhaseReady:
 		if e.State == StateFailed && !m.prov.CanLaunch() {
@@ -392,18 +430,18 @@ func (m *Manager) applyEvent(inst Instance, only *engine) {
 			m.log.Info("engine recovered", "engine", e.ID, "key", e.Key.String())
 		}
 		if e.State == StateStarting {
-			e.State, e.ReadyAt, e.StateSince = StateReady, now, now
-			e.touch(now)
-			close(e.ready)
-			if e.Warm {
-				delete(m.warmFailures, e.ProfileName)
-				delete(m.warmRetryAt, e.ProfileName)
+			// List the databases of a new engine before any session reaches
+			// it (reset.go). Not those of an engine this process found
+			// running: sessions of the previous process may have attached
+			// databases, which must not become its baseline.
+			if m.resetsOnIdle(e) && e.baseline == nil && e.Endpoint != "" && !e.Recovered {
+				if !e.baselining {
+					e.baselining = true
+					go m.takeBaseline(e, e.Endpoint, e.Token)
+				}
+			} else {
+				m.markReadyLocked(e, now)
 			}
-			if m.met != nil {
-				m.met.EngineStarts.WithLabelValues(e.ProfileName, "ready").Inc()
-				m.met.EngineStartTime.WithLabelValues(e.ProfileName).Observe(now.Sub(e.CreatedAt).Seconds())
-			}
-			m.log.Info("engine ready", "engine", e.ID, "key", e.Key.String(), "startup", now.Sub(e.CreatedAt).Round(time.Millisecond))
 		}
 	case PhaseFailed:
 		if e.State != StateFailed && e.State != StateTerminating {
@@ -429,6 +467,22 @@ func (m *Manager) applyEvent(inst Instance, only *engine) {
 	if notify && m.closer != nil {
 		m.closer.EngineGone(inst.ID, reason)
 	}
+}
+
+// markReadyLocked moves a STARTING engine to READY: it takes sessions.
+func (m *Manager) markReadyLocked(e *engine, now time.Time) {
+	e.State, e.ReadyAt, e.StateSince = StateReady, now, now
+	e.touch(now)
+	close(e.ready)
+	if e.Warm {
+		delete(m.warmFailures, e.ProfileName)
+		delete(m.warmRetryAt, e.ProfileName)
+	}
+	if m.met != nil {
+		m.met.EngineStarts.WithLabelValues(e.ProfileName, "ready").Inc()
+		m.met.EngineStartTime.WithLabelValues(e.ProfileName).Observe(now.Sub(e.CreatedAt).Seconds())
+	}
+	m.log.Info("engine ready", "engine", e.ID, "key", e.Key.String(), "startup", now.Sub(e.CreatedAt).Round(time.Millisecond))
 }
 
 // leaveStartingLocked closes the ready channel when an engine leaves STARTING.
@@ -877,16 +931,37 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 		return nil, ctx.Err()
 	case <-timer.C:
 		m.release(e.ID)
+		// Why it is not ready, if the engine says (a pending pod, a
+		// listing that failed so far, see takeBaseline).
+		m.mu.RLock()
+		why := e.Message
+		m.mu.RUnlock()
+		if why != "" {
+			return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+		}
 		return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
 	}
 	m.mu.Lock()
+	// A reset of the engine (reset.go) ends within resetTimeout.
+	for e.resetDone != nil && m.engines[e.ID] == e {
+		done := e.resetDone
+		m.mu.Unlock()
+		select {
+		case <-done:
+		case <-e.gone:
+		case <-ctx.Done():
+			m.release(e.ID)
+			return nil, ctx.Err()
+		}
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 	if m.engines[e.ID] == e && e.State == StateReady && e.Endpoint != "" {
 		return &Lease{Target: e.target(), m: m}, nil
 	}
 	e.Reserved--
 	e.touch(m.now())
-	if e.State == StateDraining {
+	if e.State == StateDraining || e.resetFailed {
 		return nil, errRetry
 	}
 	msg := e.Message
@@ -930,15 +1005,26 @@ func (m *Manager) Exists(id string) (State, bool) {
 
 // AttachAdopted accounts a session that was re-attached after a gateway
 // restart. A warm engine that turns out to carry a session is marked claimed
-// so that it is never handed out a second time.
-func (m *Manager) AttachAdopted(id, sessionID, user string) {
+// so that it is never handed out a second time. An engine of a profile with
+// resetOnIdle refuses the session while it is being reset
+// (ErrEngineResetting) and once a reset of this process detached databases
+// (ErrEngineWasReset): the session was opened before, and what it attached
+// may be gone.
+func (m *Manager) AttachAdopted(id, sessionID, user string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.engines[id]
 	if e == nil {
-		return
+		return nil
+	}
+	if e.resetDone != nil {
+		return ErrEngineResetting
+	}
+	if e.wasReset {
+		return ErrEngineWasReset
 	}
 	e.Sessions++
+	e.dirty = true
 	e.touch(m.now())
 	if e.Warm {
 		e.Warm = false
@@ -953,15 +1039,19 @@ func (m *Manager) AttachAdopted(id, sessionID, user string) {
 			}
 		}()
 	}
+	return nil
 }
 
-// DetachSession accounts a closed session.
+// DetachSession accounts a closed session. The last one starts the reset
+// of an engine with resetOnIdle (reset.go).
 func (m *Manager) DetachSession(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e := m.engines[id]; e != nil && e.Sessions > 0 {
+		now := m.now()
 		e.Sessions--
-		e.touch(m.now())
+		e.touch(now)
+		m.maybeResetLocked(e, now)
 	}
 }
 
@@ -1091,7 +1181,7 @@ func (m *Manager) terminateLocked(e *engine, reason string) {
 
 // terminationLabel keeps metric label cardinality bounded.
 func terminationLabel(reason string) string {
-	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced"} {
+	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset"} {
 		if len(reason) >= len(p) && reason[:len(p)] == p {
 			return p
 		}
@@ -1130,6 +1220,7 @@ func (m *Manager) viewLocked(e *engine) View {
 		StateSince: e.StateSince, LastUsed: e.idleSince(), Message: e.Message, Recovered: e.Recovered,
 		Sessions: e.Sessions, Reserved: e.Reserved, InFlight: e.inFlight.Load(), SpecHash: e.SpecHash,
 		SpecCurrent: m.specCurrentLocked(e), Volume: e.Volume,
+		BaselineDatabases: slices.Clone(e.baseline), Resetting: e.resetDone != nil,
 	}
 }
 
@@ -1193,6 +1284,9 @@ func (m *Manager) Reconcile() {
 			if e.Warm {
 				continue // see maintainWarmPoolsLocked
 			}
+			if e.resetDone != nil {
+				continue // the reset ends it or hands it back (reset.go)
+			}
 			if why := m.replacementDueLocked(e, now); why != "" {
 				if !m.mountsVolumeLocked(e) {
 					m.drainLocked(e, why)
@@ -1211,7 +1305,11 @@ func (m *Manager) Reconcile() {
 			if idle && !protected {
 				if limit := m.cfg.EngineIdleTimeout(string(e.Key.ShareLevel), e.ProfileName); idleFor >= limit {
 					m.terminateLocked(e, fmt.Sprintf("idle for %s", idleFor.Round(time.Second)))
+					continue
 				}
+				// A reset that DetachSession could not start (a request was
+				// still in flight, the engine was reserved or protected).
+				m.maybeResetLocked(e, now)
 			}
 		case StateDraining:
 			if idle && !protected {

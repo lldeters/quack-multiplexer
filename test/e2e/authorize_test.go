@@ -32,6 +32,14 @@ func TestAuthorizeMacroListing(t *testing.T) {
 	if want := "\tLISTING\tQ\t" + wire.ActiveConnectionsSQL + "\n"; !bytes.Contains(cases, []byte(want)) {
 		t.Errorf("authorize-cases.tsv has no case for the listing %q", wire.ActiveConnectionsSQL)
 	}
+	// The databases of an engine with resetOnIdle: both variants let the
+	// listing through; DETACH is rejected (sessions cannot attach either).
+	if want := "\tOK\tQ\t" + wire.DatabasesSQL + "\n"; !bytes.Contains(cases, []byte(want)) {
+		t.Errorf("authorize-cases.tsv has no case that lets %q through", wire.DatabasesSQL)
+	}
+	if want := "\tBLOCK\tQ\t" + wire.DetachSQL("authz_none") + "\n"; !bytes.Contains(cases, []byte(want)) {
+		t.Errorf("authorize-cases.tsv has no case that rejects %q", wire.DetachSQL("authz_none"))
+	}
 	compose := readFile(t, filepath.Join("compose", "docker-compose.yaml"))
 	if want := "SET GLOBAL quack_authorization_function = 'quackmux_authorize_listing';"; !bytes.Contains(compose, []byte(want)) {
 		t.Errorf("compose/docker-compose.yaml: engine-analytics does not switch to quackmux_authorize_listing")

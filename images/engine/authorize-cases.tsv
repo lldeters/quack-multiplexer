@@ -82,6 +82,12 @@ l23	BLOCK	Q	EXPLAIN SELECT connection_id FROM quack_active_connections()
 l24	BLOCK	Q	SELECT connection_id FROM system.main.quack_active_connections()
 l25	BLOCK	Q	SELECT connection_id FROM quack_active_connections(){tab}
 
+# The listing of the databases (wire.DatabasesSQL, profiles with
+# resetOnIdle): both variants let it through. DETACH stays rejected: on a
+# hardened engine sessions cannot attach anything, so a reset never needs it.
+r01	OK	Q	SELECT database_name FROM duckdb_databases()
+r02	BLOCK	Q	DETACH DATABASE IF EXISTS "authz_none"
+
 # SQL that is not in the text of the query: built at run time, read from
 # files or called by name.
 b01	BLOCK	Q	SELECT * FROM query('SELECT * FROM quac' || 'k_stop(''quack:0.0.0.0:9494'')')

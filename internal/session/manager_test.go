@@ -33,11 +33,11 @@ func TestPaused(t *testing.T) {
 // stubEngines knows no engines.
 type stubEngines struct{}
 
-func (stubEngines) IDByUID(engine.UID) (string, bool)    { return "", false }
-func (stubEngines) Lookup(string) (engine.Target, bool)  { return engine.Target{}, false }
-func (stubEngines) Exists(string) (engine.State, bool)   { return "", false }
-func (stubEngines) AttachAdopted(string, string, string) {}
-func (stubEngines) DetachSession(string)                 {}
+func (stubEngines) IDByUID(engine.UID) (string, bool)          { return "", false }
+func (stubEngines) Lookup(string) (engine.Target, bool)        { return engine.Target{}, false }
+func (stubEngines) Exists(string) (engine.State, bool)         { return "", false }
+func (stubEngines) AttachAdopted(string, string, string) error { return nil }
+func (stubEngines) DetachSession(string)                       {}
 
 // newTestManager returns a manager for tests whose sessions are on engine
 // e1 of engines.

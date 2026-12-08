@@ -317,6 +317,7 @@ func cmdServe(args []string) error {
 	engines := engine.NewManager(cfg, prov, log, met)
 	sessions := session.NewManager(cfg, engines, up, sealer, log, met)
 	engines.SetSessionCloser(sessions)
+	engines.SetDatabaseResetter(up)
 	if rv, ok := authn.(auth.Revalidator); ok {
 		// Removing a user or token, disabling a user or taking a user out of
 		// the group of a GROUP session also ends the sessions that are open
