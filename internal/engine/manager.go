@@ -78,12 +78,19 @@ type engine struct {
 	// when it became ready (nil: unknown); baselining is set while they are
 	// listed; dirty is set once a session used the engine since its last
 	// reset; resetDone is open while a reset runs; resetFailed marks an
-	// engine terminated because its reset failed.
+	// engine terminated because its reset failed; wasReset is set once a
+	// reset of this process detached databases (sessions from before may
+	// no longer be adopted, see AttachAdopted).
 	baseline    []string
 	baselining  bool
 	dirty       bool
 	resetDone   chan struct{}
 	resetFailed bool
+	wasReset    bool
+	// recoveredUntil ends the recovery grace of an engine this process found
+	// running (Recovered): its own, for engines that turned up after the
+	// start as well.
+	recoveredUntil time.Time
 
 	inFlight atomic.Int64
 	lastUsed atomic.Int64 // unix nanos
@@ -324,6 +331,9 @@ func (m *Manager) registerLocked(inst Instance, now time.Time, recovered bool) *
 		ready:    make(chan struct{}),
 		gone:     make(chan struct{}),
 	}
+	if recovered {
+		e.recoveredUntil = now.Add(m.cfg.Engine.RecoveryGrace.Duration)
+	}
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = now
 	}
@@ -406,6 +416,11 @@ func (m *Manager) applyEvent(inst Instance, only *engine) {
 	if inst.Volume != "" {
 		e.Volume = inst.Volume
 	}
+	if e.baseline == nil && inst.Baseline != nil && !e.baselining {
+		// Recorded by another gateway process, such as an HA leader that
+		// listed the engine while this one took over (see takeBaseline).
+		e.baseline = inst.Baseline
+	}
 	switch inst.Phase {
 	case PhaseReady:
 		if e.State == StateFailed && !m.prov.CanLaunch() {
@@ -415,8 +430,11 @@ func (m *Manager) applyEvent(inst Instance, only *engine) {
 			m.log.Info("engine recovered", "engine", e.ID, "key", e.Key.String())
 		}
 		if e.State == StateStarting {
-			if m.resetsOnIdle(e) && e.baseline == nil && e.Endpoint != "" {
-				// List its databases before any session reaches it (reset.go).
+			// List the databases of a new engine before any session reaches
+			// it (reset.go). Not those of an engine this process found
+			// running: sessions of the previous process may have attached
+			// databases, which must not become its baseline.
+			if m.resetsOnIdle(e) && e.baseline == nil && e.Endpoint != "" && !e.Recovered {
 				if !e.baselining {
 					e.baselining = true
 					go m.takeBaseline(e, e.Endpoint, e.Token)
@@ -913,6 +931,14 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 		return nil, ctx.Err()
 	case <-timer.C:
 		m.release(e.ID)
+		// Why it is not ready, if the engine says (a pending pod, a
+		// listing that failed so far, see takeBaseline).
+		m.mu.RLock()
+		why := e.Message
+		m.mu.RUnlock()
+		if why != "" {
+			return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+		}
 		return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
 	}
 	m.mu.Lock()
@@ -979,13 +1005,23 @@ func (m *Manager) Exists(id string) (State, bool) {
 
 // AttachAdopted accounts a session that was re-attached after a gateway
 // restart. A warm engine that turns out to carry a session is marked claimed
-// so that it is never handed out a second time.
-func (m *Manager) AttachAdopted(id, sessionID, user string) {
+// so that it is never handed out a second time. An engine of a profile with
+// resetOnIdle refuses the session while it is being reset
+// (ErrEngineResetting) and once a reset of this process detached databases
+// (ErrEngineWasReset): the session was opened before, and what it attached
+// may be gone.
+func (m *Manager) AttachAdopted(id, sessionID, user string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.engines[id]
 	if e == nil {
-		return
+		return nil
+	}
+	if e.resetDone != nil {
+		return ErrEngineResetting
+	}
+	if e.wasReset {
+		return ErrEngineWasReset
 	}
 	e.Sessions++
 	e.dirty = true
@@ -1003,6 +1039,7 @@ func (m *Manager) AttachAdopted(id, sessionID, user string) {
 			}
 		}()
 	}
+	return nil
 }
 
 // DetachSession accounts a closed session. The last one starts the reset

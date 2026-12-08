@@ -1168,10 +1168,16 @@ profiles:
       ATTACH 's3://example-bucket/lake.duckdb' AS lake (READ_ONLY);
 ```
 
-* **Ausgangsstand:** Ist die Engine bereit (nach `initSQL` und `postStartSQL`), listet das Gateway über eine eigene
+* **Ausgangsstand:** Sobald der Quack-Server der neuen Engine antwortet, listet das Gateway über eine eigene
   Verbindung mit dem Engine-Token ihre Datenbanken (`SELECT database_name FROM duckdb_databases()`) und schreibt die
-  Liste in die Pod-Annotation `quackmux.io/baseline-databases`. Erst dann bekommt die Engine Sessions. Scheitert das
-  Listing dreimal, gilt der Start als gescheitert, und das Gateway beendet die Engine.
+  Liste in die Pod-Annotation `quackmux.io/baseline-databases`. Erst dann bekommt die Engine Sessions. Was das
+  `initSQL` anhängt, steht in der Liste. Das `postStartSQL` läuft dagegen erst nach `quack_serve`; was es anhängt,
+  fehlt womöglich, und ein Zurücksetzen löst es dann oder scheitert. Die Validierung warnt deshalb bei `ATTACH` oder
+  `DETACH` im `postStartSQL` eines solchen Profils: Datenbanken gehören ins `initSQL`. Gehärtete Engines lehnen das
+  Listing ab, bis das `postStartSQL` sie gehärtet hat. Das Gateway wiederholt ein gescheitertes Listing jede Sekunde
+  bis zum Ende von `startupTimeout` (Profil oder `engine.startupTimeout`). Gelingt es bis dahin nicht, beendet es
+  die Engine; wartende Clients bekommen eine Meldung mit `reset: listing the databases of the new engine failed
+  (resetOnIdle): …` und dem letzten Fehler.
 * **Auslöser:** Endet die letzte Session einer Engine, auf der seit dem letzten Zurücksetzen eine Session war, und
   läuft kein Request und ist keine neue Session reserviert, löst das Gateway jede Datenbank, die nicht im
   Ausgangsstand steht (`DETACH DATABASE IF EXISTS "…"`), und prüft das Ergebnis mit einem zweiten Listing. Neue
@@ -1181,10 +1187,19 @@ profiles:
   Ausgangsstands fehlt, nach dem `DETACH` ist noch etwas übrig), beendet das Gateway die Engine: Eine neue Engine
   ist immer sauber. Wartende Sessions bekommen eine neue Engine.
 * **Neustart und Übernahme:** Ein neu gestartetes Gateway (auch der neue Leader mit `overlays/ha`) liest den
-  Ausgangsstand aus der Annotation. Engines, die es beim Start vorfindet, setzt es erst nach `engine.recoveryGrace`
-  zurück; bis dahin können Clients zurückkommen, deren Sessions es noch nicht kennt. Fehlt die Annotation (Engine
-  von einem Gateway ohne `resetOnIdle` gestartet), beendet es die Engine nach ihrer letzten Session, statt sie
-  zurückzusetzen.
+  Ausgangsstand aus der Annotation; selbst listet es eine Engine, die es beim Start vorfindet, nicht. Solche
+  Engines gelten als benutzt: Das Gateway setzt sie zurück, sobald sie nach `engine.recoveryGrace` ohne Session
+  sind, auch wenn keine Session zurückkam. Bis dahin können Clients zurückkommen, deren Sessions es noch nicht
+  kennt. Fehlt die Annotation (Engine von einem Gateway ohne `resetOnIdle` gestartet), beendet es die Engine
+  stattdessen. Wer `resetOnIdle` für ein Profil einschaltet und das Gateway neu startet, verliert so die
+  ungenutzten Engines des Profils etwa `engine.recoveryGrace` später.
+* **Zurückkehrende Clients:** Meldet sich nach einem Gateway-Neustart ein Client, während das Gateway seine Engine
+  zurücksetzt, bekommt er `engine … is being reset, try again shortly` und kann es erneut versuchen. Hat das
+  Zurücksetzen Datenbanken gelöst, seit seine Session geöffnet wurde, übernimmt das Gateway die Session nicht mehr
+  (`the engine was reset since the session was opened (resetOnIdle)`): Was sie angehängt hatte, kann fehlen. Der
+  Client muss neu `ATTACH`en.
+* **HA:** Nur der Leader setzt zurück. Ist seine Lease direkt vor dem `DETACH` nicht mehr frisch, bricht er ab und
+  überlässt die Engine dem nächsten Leader, der sie als benutzt übernimmt.
 
 Grenzen:
 
@@ -1477,8 +1492,9 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
 | `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog mit `TABLE_RESOLUTION 'lazy'`, den eine Session angehängt hat. `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). |
 | Gateway-Log: `engine reset failed, terminating it` | Das Zurücksetzen einer Engine mit `resetOnIdle` ist gescheitert; `err` nennt den Grund (Engine nicht erreichbar, `detach "…": …` etwa vom Autorisierungs-Makro abgelehnt, `databases the engine started with are gone: …`, `still attached after DETACH: …`). Die Engine endet, das nächste `ATTACH` bekommt eine neue. Metrik `quackmux_engine_resets_total{result="failed"}`. |
-| Gateway-Log: `terminating idle engine: the databases it started with are unknown` | Die Engine hat keine Annotation `quackmux.io/baseline-databases`, meist weil sie vor dem Einschalten von `resetOnIdle` startete. Sie endet nach ihrer letzten Session; neue Engines haben die Annotation. |
-| Engine mit `resetOnIdle` startet nicht, Meldung `reset: listing the databases of the new engine failed (resetOnIdle): …` | Das Gateway konnte die Datenbanken der neuen Engine nicht listen: Das Autorisierungs-Makro lehnt `SELECT database_name FROM duckdb_databases()` ab (eigenes Makro), oder die Engine war nicht erreichbar. |
+| Gateway-Log: `terminating idle engine: the databases it started with are unknown` | Die Engine hat keine Annotation `quackmux.io/baseline-databases`, meist weil sie vor dem Einschalten von `resetOnIdle` startete. Sie endet, sobald sie nach `engine.recoveryGrace` ohne Session ist; neue Engines haben die Annotation. |
+| Client-Fehler `the engine was reset since the session was opened (resetOnIdle)` nach einem Gateway-Neustart | Der Client kam erst zurück, nachdem das neue Gateway seine Engine zurückgesetzt hatte (nach `engine.recoveryGrace`); was die Session angehängt hatte, kann fehlen. `DETACH` und erneutes `ATTACH` im Client. Bei `engine … is being reset, try again shortly` genügt ein neuer Versuch. |
+| Engine mit `resetOnIdle` startet nicht, Meldung `startup timeout after …: reset: listing the databases of the new engine failed (resetOnIdle): …` | Das Gateway konnte die Datenbanken der neuen Engine bis zum Ende von `startupTimeout` nicht listen. Der letzte Fehler steht hinter dem Doppelpunkt: Ein eigenes Autorisierungs-Makro lehnt `SELECT database_name FROM duckdb_databases()` ab, das `postStartSQL` härtet die Engine nicht (`quackmux_authorize: the engine is not hardened yet`), oder die Engine war nicht erreichbar. |
 | `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe sind für den Benutzer nicht erlaubt (`allowedShareLevels`, `allowedUsers`, `allowedGroups`, `allowedSubdomains`, `overrides`). |
 | `quackmux: could not provide an engine: … the previous engine of this key still holds its data volume …` | Persistentes Profil: Die vorige Engine des Schlüssels läuft noch aus (Drain) oder ihr Pod hängt in `Terminating` (Node ausgefallen, siehe [Persistente Daten](#persistente-daten)); `GET /api/v1/engines` zeigt sie. Mit `(engine pod … exists …)` gibt es einen Pod des Schlüssels, den das Gateway nicht kennt: `kubectl get pods -l quackmux.io/key-hash=<hash>`. Ist sein Token-Secret lesbar, übernimmt das Gateway ihn nach wenigen Sekunden. |

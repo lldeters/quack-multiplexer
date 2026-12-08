@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -21,6 +22,11 @@ import (
 // With resetOnIdle the gateway lists the databases of an engine once it is
 // ready, before any session reaches it (the baseline, recorded on the
 // instance where the provider can, so that it survives a gateway restart).
+// Providers report an engine ready once its server answers, which may be
+// before its post-start SQL is done: what the init SQL attaches is in the
+// baseline, what the post-start SQL attaches may not be. On a hardened
+// engine the listing waits for the hardening (the authorization macro
+// refuses every request until then).
 // When the last session of the engine ended and nothing is reserved or in
 // flight, the gateway detaches every database that is not in the baseline,
 // on a control connection of its own; new sessions of the engine wait for
@@ -43,11 +49,14 @@ type BaselineRecorder interface {
 }
 
 const (
-	// baselineTimeout bounds one listing of the baseline; baselineAttempts
-	// listings are made, baselineRetry apart, before the engine fails.
-	baselineTimeout  = 30 * time.Second
-	baselineAttempts = 3
-	baselineRetry    = time.Second
+	// baselineTimeout bounds one listing of the baseline. A listing that
+	// fails is repeated baselineRetry later until the engine's startup
+	// timeout fails it.
+	baselineTimeout = 30 * time.Second
+	baselineRetry   = time.Second
+	// baselineMessage starts the message of an engine whose databases could
+	// not be listed yet.
+	baselineMessage = "reset: listing the databases of the new engine failed (resetOnIdle): "
 	// resetTimeout bounds a whole reset: a listing, the DETACH statements
 	// and a second listing.
 	resetTimeout = time.Minute
@@ -64,6 +73,21 @@ const (
 	resetUnknown = "unknown_baseline"
 )
 
+// errStaleLease aborts a reset of a gateway that lost its leader lease:
+// another replica may serve the engine by now.
+var errStaleLease = errors.New("the leader lease is no longer fresh")
+
+// Adoption of a session that was opened before this gateway process (or the
+// replica it took over from) knew it; see AttachAdopted.
+var (
+	// ErrEngineResetting: the engine is being reset; adopt it once that is
+	// over.
+	ErrEngineResetting = errors.New("the engine is being reset")
+	// ErrEngineWasReset: a reset detached databases of the engine after the
+	// session was opened, perhaps the session's own.
+	ErrEngineWasReset = errors.New("the engine was reset since the session was opened (resetOnIdle)")
+)
+
 // SetDatabaseResetter wires the control connection for resetOnIdle. Without
 // it, profiles with resetOnIdle behave as if it were off.
 func (m *Manager) SetDatabaseResetter(r DatabaseResetter) { m.dbs = r }
@@ -78,31 +102,56 @@ func (m *Manager) resetsOnIdle(e *engine) bool {
 
 // takeBaseline lists the databases of an engine that the provider reported
 // ready, records them on the instance and then lets the engine take
-// sessions. An engine whose databases cannot be listed fails.
+// sessions. A listing that fails is repeated while the engine is starting:
+// a hardened engine refuses it until its post-start SQL hardened it. An
+// engine whose databases cannot be listed within its startup timeout fails.
 func (m *Manager) takeBaseline(e *engine, endpoint, token string) {
+	m.mu.Lock()
+	limit := m.cfg.EngineStartupTimeout(e.ProfileName)
+	deadline := e.startedAt().Add(limit)
+	m.mu.Unlock()
 	var names []string
-	var err error
-	for attempt := 0; attempt < baselineAttempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			time.Sleep(baselineRetry)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), baselineTimeout)
-		names, err = m.dbs.Databases(ctx, endpoint, token)
+		list, err := m.dbs.Databases(ctx, endpoint, token)
 		cancel()
 		if err == nil {
+			names = list
 			break
 		}
-	}
-	if err == nil {
-		names = slices.Sorted(slices.Values(names))
-		if br, ok := m.prov.(BaselineRecorder); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), recordTimeout)
-			if rerr := br.RecordBaseline(ctx, e.ID, names); rerr != nil {
-				m.log.Warn("recording the databases of the engine on it failed; a restarted gateway terminates "+
-					"it when it becomes idle instead of resetting it", "engine", e.ID, "err", rerr)
-			}
-			cancel()
+		m.mu.Lock()
+		if m.engines[e.ID] != e || e.State != StateStarting {
+			e.baselining = false
+			m.mu.Unlock()
+			return
 		}
+		e.Message = baselineMessage + err.Error()
+		if now := m.now(); now.After(deadline) {
+			e.baselining = false
+			msg := fmt.Sprintf("startup timeout after %s: %s", limit, e.Message)
+			m.setFailedLocked(e, now, msg)
+			m.terminateLocked(e, msg)
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		if attempt == 0 {
+			m.log.Info("the new engine does not list its databases yet (resetOnIdle); trying again until its "+
+				"startup timeout", "engine", e.ID, "err", err)
+		}
+	}
+	// Never nil: nil is an unknown baseline (see maybeResetLocked).
+	names = append([]string{}, slices.Sorted(slices.Values(names))...)
+	if br, ok := m.prov.(BaselineRecorder); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), recordTimeout)
+		if rerr := br.RecordBaseline(ctx, e.ID, names); rerr != nil {
+			m.log.Warn("recording the databases of the engine on it failed; a restarted gateway terminates "+
+				"it when it becomes idle instead of resetting it", "engine", e.ID, "err", rerr)
+		}
+		cancel()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -110,11 +159,8 @@ func (m *Manager) takeBaseline(e *engine, endpoint, token string) {
 	if m.engines[e.ID] != e || e.State != StateStarting {
 		return
 	}
-	if err != nil {
-		msg := "reset: listing the databases of the new engine failed (resetOnIdle): " + err.Error()
-		m.setFailedLocked(e, m.now(), msg)
-		m.terminateLocked(e, msg)
-		return
+	if strings.HasPrefix(e.Message, baselineMessage) {
+		e.Message = ""
 	}
 	e.baseline = names
 	m.log.Info("engine databases recorded for resetOnIdle", "engine", e.ID, "databases", names)
@@ -123,12 +169,13 @@ func (m *Manager) takeBaseline(e *engine, endpoint, token string) {
 
 // maybeResetLocked starts the reset of an idle engine that sessions used
 // since its last reset. It does nothing for other engines, while the
-// leader lease is not fresh, and during the recovery grace for engines
-// found at start-up (sessions of the previous gateway may still be adopted).
+// leader lease is not fresh, and during the recovery grace of engines this
+// process found running (sessions of the previous gateway may still be
+// adopted).
 func (m *Manager) maybeResetLocked(e *engine, now time.Time) {
 	if !e.dirty || e.resetDone != nil || e.State != StateReady || !m.resetsOnIdle(e) ||
 		e.Sessions != 0 || e.Reserved != 0 || e.inFlight.Load() != 0 ||
-		(e.Recovered && now.Before(m.recoveryUntil)) || (m.fence != nil && !m.fence()) {
+		(e.Recovered && now.Before(e.recoveredUntil)) || (m.fence != nil && !m.fence()) {
 		return
 	}
 	e.dirty = false
@@ -144,6 +191,10 @@ func (m *Manager) maybeResetLocked(e *engine, now time.Time) {
 	go m.reset(e, e.Endpoint, e.Token, e.baseline, done)
 }
 
+// leaseFresh reports whether this gateway may still change engines (always
+// without HA).
+func (m *Manager) leaseFresh() bool { return m.fence == nil || m.fence() }
+
 // reset detaches the databases of an idle engine that are not in its
 // baseline. New sessions of the engine wait until it closes done.
 func (m *Manager) reset(e *engine, endpoint, token string, baseline []string, done chan struct{}) {
@@ -155,6 +206,11 @@ func (m *Manager) reset(e *engine, endpoint, token string, baseline []string, do
 	e.resetDone = nil
 	close(done)
 	switch {
+	case errors.Is(err, errStaleLease):
+		// Not this gateway's engine to change any more; the next leader
+		// resets it (it treats every engine it finds as used).
+		e.dirty = true
+		m.log.Info("engine reset aborted: the leader lease is no longer fresh", "engine", e.ID)
 	case err != nil:
 		m.countReset(e, resetFailed)
 		if m.engines[e.ID] == e && e.State != StateTerminating {
@@ -163,6 +219,7 @@ func (m *Manager) reset(e *engine, endpoint, token string, baseline []string, do
 			m.terminateLocked(e, "reset failed: "+err.Error())
 		}
 	case len(detached) > 0:
+		e.wasReset = true
 		m.countReset(e, resetDetached)
 		m.log.Info("engine reset: detached the databases that sessions attached", "engine", e.ID,
 			"key", e.Key.String(), "databases", detached)
@@ -175,7 +232,8 @@ func (m *Manager) reset(e *engine, endpoint, token string, baseline []string, do
 // resetDatabases lists the databases of an engine, detaches those that are
 // not in baseline and checks that they are gone. It returns the detached
 // ones. A database of the baseline that is missing is an error: the engine
-// cannot get it back.
+// cannot get it back. Right before the DETACH statements it checks the
+// leader lease again (errStaleLease): the listing may have taken long.
 func (m *Manager) resetDatabases(ctx context.Context, endpoint, token string, baseline []string) ([]string, error) {
 	current, err := m.dbs.Databases(ctx, endpoint, token)
 	if err != nil {
@@ -187,6 +245,9 @@ func (m *Manager) resetDatabases(ctx context.Context, endpoint, token string, ba
 	}
 	if len(extra) == 0 {
 		return nil, nil
+	}
+	if !m.leaseFresh() {
+		return nil, errStaleLease
 	}
 	if err := m.dbs.DetachDatabases(ctx, endpoint, token, extra); err != nil {
 		return nil, err

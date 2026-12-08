@@ -48,8 +48,8 @@ func (e *sweepEngines) Exists(id string) (engine.State, bool) {
 	}
 	return engine.StateReady, id == sweepEngine
 }
-func (e *sweepEngines) AttachAdopted(string, string, string) {}
-func (e *sweepEngines) DetachSession(string)                 {}
+func (e *sweepEngines) AttachAdopted(string, string, string) error { return nil }
+func (e *sweepEngines) DetachSession(string)                       {}
 
 // sweepBackend is an engine's connection table behind the Backend interface,
 // with the lease semantics of the Quack server: a message for a connection

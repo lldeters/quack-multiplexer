@@ -513,7 +513,18 @@ func (g *Gateway) handleRouted(w http.ResponseWriter, r *http.Request, br *bufio
 		writeError(w, closedMessage(&session.Closed{Reason: "engine no longer available"}), wire.ExceptionConnection, true)
 		return "engine_gone"
 	}
+	// A request for the engine counts as in flight before the session admits
+	// it: a close of the session in between (another connection's
+	// DISCONNECT, the admin API) must not start the reset of an engine with
+	// resetOnIdle under it (engine.Manager.DetachSession).
+	forwarded := h.Type != wire.TypeHeartbeatRequest && h.Type != wire.TypeDisconnect
+	if forwarded {
+		g.engines.BeginRequest(target.ID)
+	}
 	if c, ok := sess.Begin(g.now(), h.Type); !ok {
+		if forwarded {
+			g.engines.EndRequest(target.ID)
+		}
 		writeError(w, closedMessage(c), wire.ExceptionConnection, c.MustInvalidate)
 		return "session_closed"
 	}
@@ -536,8 +547,7 @@ func (g *Gateway) handleRouted(w http.ResponseWriter, r *http.Request, br *bufio
 		return "ok_local"
 	}
 
-	g.engines.BeginRequest(target.ID)
-	defer g.engines.EndRequest(target.ID)
+	defer g.engines.EndRequest(target.ID) // forwarded: begun above
 
 	if h.Type == wire.TypePrepareRequest && g.audit != nil {
 		g.auditQuery(br, hlen, h, sess, target)

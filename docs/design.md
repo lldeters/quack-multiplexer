@@ -227,17 +227,28 @@ höchstens ~140 Zeichen und lehnt alles ab, was länger würde.
   Engine, und ein lazy angehängter Iceberg-Katalog lässt jedes spätere Quack-`ATTACH` scheitern
   (`Type with name UNKNOWN does not exist`). Mit `resetOnIdle` listet das Gateway die Datenbanken einer USER-,
   GROUP- oder SERVER-Engine, sobald der Provider sie bereit meldet (`SELECT database_name FROM duckdb_databases()`
-  über eine eigene Verbindung mit dem Engine-Token, drei Versuche, sonst FAILED), schreibt die Liste als
-  Pod-Annotation `quackmux.io/baseline-databases` und setzt die Engine erst dann auf READY. Sinkt die Zahl der
+  über eine eigene Verbindung mit dem Engine-Token), schreibt die Liste als Pod-Annotation
+  `quackmux.io/baseline-databases` und setzt die Engine erst dann auf READY. Bereit heißt hier: Der Quack-Server
+  antwortet (Readiness-Probe). Das `initSQL` ist dann gelaufen, das `postStartSQL` womöglich noch nicht; die
+  Validierung warnt deshalb bei `ATTACH`/`DETACH` im `postStartSQL`. Ein gescheitertes Listing (etwa
+  `quackmux_authorize` vor der Härtung) wiederholt das Gateway jede Sekunde bis zum Ende des Start-Timeouts; danach
+  ist die Engine FAILED, und `Message` nennt den letzten Fehler, auch wartenden Clients. Sinkt die Zahl der
   Sessions auf 0, ohne Reservierung und laufende Requests, und hatte die Engine seit dem letzten Zurücksetzen eine
   Session, löst das Gateway jede Datenbank, die nicht im Ausgangsstand steht (`DETACH DATABASE IF EXISTS`), und
   prüft mit einem zweiten Listing (höchstens 1 min). Neue Sessions der Engine warten so lange. Scheitert das, oder
-  fehlt eine Datenbank des Ausgangsstands, wird die Engine beendet. Wiedergefundene Engines (Abschnitt 6) setzt
-  das Gateway frühestens nach `recoveryGrace` zurück; ohne Annotation beendet es sie nach ihrer letzten Session.
-  Das Zurücksetzen startet `DetachSession`, also bevor das `DISCONNECT` der letzten Session an die Engine geht;
-  das `DETACH` stört diese Verbindung nicht. Parallele Sessions, Secrets, Einstellungen und Tabellen in der
-  Engine-Datenbank deckt es nicht ab (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge, die Sessions
-  anhängen“).
+  fehlt eine Datenbank des Ausgangsstands, wird die Engine beendet. Direkt vor dem `DETACH` prüft das Gateway die
+  Leader-Lease (Abschnitt 6) erneut; ist sie nicht mehr frisch, bricht es ab, ohne die Engine zu beenden.
+  Wiedergefundene Engines (Abschnitt 6) listet das Gateway nicht neu: Den Ausgangsstand liest es aus der
+  Annotation, auch wenn ein anderes Gateway sie erst später schreibt. Es behandelt sie als benutzt und setzt sie
+  zurück, sobald sie nach ihrem eigenen `recoveryGrace` (ab ihrer Registrierung) ohne Session sind; ohne
+  Annotation beendet es sie dann. Eine Session, die es adoptieren soll (Abschnitt 6), sieht während eines Zurücksetzens
+  eine vorübergehende Ablehnung; hat ein Zurücksetzen dieses Gateway-Prozesses Datenbanken gelöst, lehnt es jede
+  weitere Adoption auf dieser Engine mit `must_invalidate` ab und schließt ihre Verbindung: Solche Sessions hat ein
+  früherer Prozess geöffnet, also vor dem Zurücksetzen. Weitergereichte Requests zählen ab vor `Session.Begin` als
+  laufend, so dass ein Zurücksetzen nicht zwischen Adoption und erstem Request beginnt. Das Zurücksetzen startet
+  `DetachSession`, also bevor das `DISCONNECT` der letzten Session an die Engine geht; das `DETACH` stört diese
+  Verbindung nicht. Parallele Sessions, Secrets, Einstellungen und Tabellen in der Engine-Datenbank deckt es nicht
+  ab (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge, die Sessions anhängen“).
 * Pod-Ereignisse kommen über einen Informer: Ready, Failed, gelöscht, `ImagePullBackOff` usw. Wird ein Pod extern
   gelöscht oder stürzt er ab, gehen seine Sessions auf CLOSED („engine terminated“). Folge-Requests bekommen
   `must_invalidate`.

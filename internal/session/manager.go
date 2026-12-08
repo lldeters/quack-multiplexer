@@ -27,7 +27,7 @@ type Engines interface {
 	IDByUID(uid engine.UID) (string, bool)
 	Lookup(id string) (engine.Target, bool)
 	Exists(id string) (engine.State, bool)
-	AttachAdopted(id, sessionID, user string)
+	AttachAdopted(id, sessionID, user string) error
 	DetachSession(id string)
 }
 
@@ -455,7 +455,13 @@ func (m *Manager) adopt(route Route) (*Session, *Closed, error) {
 	s.lastBackend.Store(confirmedAt.UnixNano()) // the confirming heartbeat renewed the engine lease
 	// Attach to the engine before the session becomes visible: a close right
 	// after (engine gone, admin) detaches it, which must not come first.
-	m.engines.AttachAdopted(s.EngineID, s.ID, s.User)
+	if err := m.engines.AttachAdopted(s.EngineID, s.ID, s.User); err != nil {
+		if errors.Is(err, engine.ErrEngineResetting) {
+			return nil, &Closed{Reason: "engine " + engineID + " is being reset, try again shortly",
+				Transient: true, ClosedAt: m.now()}, nil
+		}
+		return m.refuseReset(route, engineID, target, err.Error())
+	}
 	m.mu.Lock()
 	if existing := m.sessions[s.ID]; existing != nil { // lost a race with a concurrent adoption
 		m.mu.Unlock()
@@ -475,6 +481,31 @@ func (m *Manager) adopt(route Route) (*Session, *Closed, error) {
 	m.metricOpened(s)
 	m.log.Info("session adopted", "session", s.ID, "user", s.User, "engine", s.EngineID)
 	return s, nil, nil
+}
+
+// refuseReset refuses to adopt a session whose engine a reset changed after
+// the session was opened (engine.ErrEngineWasReset): databases the session
+// attached may be gone. It remembers the session as closed and disconnects
+// its connection on the engine.
+func (m *Manager) refuseReset(route Route, engineID string, target engine.Target, reason string) (*Session, *Closed, error) {
+	c := Closed{Reason: reason, MustInvalidate: true, ClosedAt: m.now()}
+	m.mu.Lock()
+	if s := m.sessions[route.SessionID]; s != nil {
+		m.mu.Unlock()
+		return s, nil, nil
+	}
+	if t, dead := m.tombstones[route.SessionID]; dead {
+		m.mu.Unlock()
+		closed := t.Closed
+		return nil, &closed, nil
+	}
+	m.tombstones[route.SessionID] = tombstone{Closed: c, user: route.User}
+	m.mu.Unlock()
+	m.log.Info("refused to adopt a session: its engine was reset since it was opened", "session", route.SessionID,
+		"user", route.User, "engine", engineID)
+	conn := &Session{ID: route.SessionID, User: route.User, EngineID: engineID, BackendConnID: route.BackendConnID}
+	m.spawn(func() { m.disconnect(conn, target) })
+	return nil, &c, nil
 }
 
 // refuseRevoked answers the adoption of a session whose access was revoked:

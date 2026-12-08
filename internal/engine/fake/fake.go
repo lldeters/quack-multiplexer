@@ -89,6 +89,16 @@ func (p *Provider) Emit(id string, phase engine.Phase, msg string) {
 	p.events <- inst
 }
 
+// SetPhase changes the phase an instance is listed with, without an event
+// (tests: an engine that a restarted gateway finds while it is not ready).
+func (p *Provider) SetPhase(id string, phase engine.Phase) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.instances[id]; e != nil {
+		e.inst.Phase = phase
+	}
+}
+
 // NewID implements engine.Provider.
 func (p *Provider) NewID(key engine.Key, warm bool) string {
 	n := p.seq.Add(1)

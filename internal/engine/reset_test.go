@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,13 @@ var startDatabases = append(slices.Clone(quacktest.DefaultDatabases), "init_db")
 // gateway (upstream.Client) and returns it with its metrics.
 func newResetManager(t *testing.T, yaml string, prov *fake.Provider) (*engine.Manager, *metrics.Metrics) {
 	t.Helper()
+	return newResetManagerWith(t, yaml, prov, nil)
+}
+
+// newResetManagerWith is newResetManager with a hook that configures the
+// manager before it starts.
+func newResetManagerWith(t *testing.T, yaml string, prov *fake.Provider, setup func(*engine.Manager)) (*engine.Manager, *metrics.Metrics) {
+	t.Helper()
 	cfg, err := config.Parse([]byte("auth: {mode: none}\n" + yaml))
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +57,9 @@ func newResetManager(t *testing.T, yaml string, prov *fake.Provider) (*engine.Ma
 		DialTimeout: config.D(time.Second), ControlTimeout: config.D(5 * time.Second),
 		MaxIdleConnsPerEngine: 4, IdleConnTimeout: config.D(time.Minute),
 	}))
+	if setup != nil {
+		setup(m)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
@@ -270,17 +281,184 @@ func TestResetWaitsForRequestsInFlight(t *testing.T) {
 	waitFor(t, "the reset", func() bool { return resets(t, met, "lake", "detached") == 1 })
 }
 
-// An engine whose databases cannot be listed when it becomes ready never
-// takes sessions.
+// An engine whose databases cannot be listed within its startup timeout
+// never takes sessions.
 func TestBaselineFailureFailsTheEngine(t *testing.T) {
 	prov := fake.New()
 	prov.OnLaunch = func(_ string, srv *quacktest.Server) { srv.SetDatabasesError("Authorization callback failed: no") }
-	m, _ := newResetManager(t, resetConfig, prov)
+	m, _ := newResetManager(t, `
+defaults: {profile: lake}
+profiles:
+  lake:
+    resetOnIdle: true
+    startupTimeout: 2s
+`, prov)
 	_, err := m.Acquire(context.Background(), engine.Key{ShareLevel: engine.ShareUser, Owner: "alice",
 		Subdomain: "default", Profile: "lake"}, "alice")
-	if !errors.Is(err, engine.ErrEngineFailed) || !strings.Contains(err.Error(), "listing the databases of the new engine failed") {
+	// The client's wait and the engine's startup timeout end together; either
+	// way the client learns why.
+	if err == nil || !strings.Contains(err.Error(), "listing the databases of the new engine failed") {
 		t.Fatalf("got %v", err)
 	}
+	ids := prov.IDs()
+	if len(ids) != 1 {
+		t.Fatalf("engines %v", ids)
+	}
+	waitFor(t, "the engine to fail", func() bool {
+		v, ok := m.Get(ids[0])
+		return !ok || (v.State != engine.StateStarting && v.State != engine.StateReady)
+	})
+	if v, ok := m.Get(ids[0]); ok && !strings.Contains(v.Message, "startup timeout after 2s: reset: listing the databases") {
+		t.Fatalf("engine message %q", v.Message)
+	}
+}
+
+// Providers report an engine ready once its server answers; a hardened
+// engine refuses the listing until its post-start SQL hardened it. The
+// gateway keeps listing, and the engine takes sessions once that worked.
+func TestBaselineWaitsForTheHardening(t *testing.T) {
+	prov := fake.New()
+	prov.OnLaunch = func(_ string, srv *quacktest.Server) {
+		srv.SetDatabases(startDatabases...)
+		srv.SetDatabasesError("quackmux_authorize: the engine is not hardened yet (post-start SQL); try again")
+		time.AfterFunc(1500*time.Millisecond, func() { srv.SetDatabasesError("") })
+	}
+	m, _ := newResetManager(t, resetConfig, prov)
+	id := session(t, m, "lake")
+	v := view(t, m, id)
+	if !slices.Equal(v.BaselineDatabases, slices.Sorted(slices.Values(startDatabases))) {
+		t.Fatalf("baseline %v", v.BaselineDatabases)
+	}
+	if v.Message != "" {
+		t.Fatalf("message of the ready engine: %q", v.Message)
+	}
+}
+
+// An engine that a restarted gateway finds while it is not ready gets no
+// baseline: sessions of the previous gateway may have attached databases.
+// Without one it is terminated once it is idle after the recovery grace.
+func TestRecoveredEngineTakesNoBaseline(t *testing.T) {
+	prov1 := fake.New()
+	prov1.FailRecord = errors.New("api down")
+	m1, _ := newResetManager(t, resetConfig, prov1)
+	id := session(t, m1, "lake")
+	srv := prov1.Server(id)
+	srv.AttachDatabase("lake")
+
+	listings := func() int {
+		n := 0
+		for _, r := range sent(srv) {
+			if r == wire.DatabasesSQL {
+				n++
+			}
+		}
+		return n
+	}
+	before := listings() // the baseline of the first gateway
+
+	prov2 := fake.New()
+	prov2.Adopt(prov1)
+	prov2.SetPhase(id, engine.PhaseStarting) // its readiness probe failed for a moment
+	m2, met2 := newResetManager(t, resetConfig, prov2)
+	prov2.Emit(id, engine.PhaseReady, "")
+	waitFor(t, "the engine to be ready", func() bool { return view(t, m2, id).State == engine.StateReady })
+	if got := view(t, m2, id).BaselineDatabases; got != nil {
+		t.Fatalf("a recovered engine took the baseline %v", got)
+	}
+	if n := listings(); n != before {
+		t.Fatal("the restarted gateway listed the databases of the recovered engine")
+	}
+	later := time.Now().Add(10 * time.Minute)
+	m2.SetClock(func() time.Time { return later })
+	m2.Reconcile()
+	if resets(t, met2, "lake", "unknown_baseline") != 1 {
+		t.Fatal("the engine without baseline was not terminated")
+	}
+}
+
+// A baseline that another gateway process records after this one found the
+// engine (an HA leader that listed it while this one took over) is taken
+// over from the instance.
+func TestBaselineRecordedByAnotherGateway(t *testing.T) {
+	prov1 := fake.New()
+	prov1.FailRecord = errors.New("not yet")
+	m1, _ := newResetManager(t, resetConfig, prov1)
+	id := session(t, m1, "lake")
+
+	prov2 := fake.New()
+	prov2.Adopt(prov1)
+	m2, _ := newResetManager(t, resetConfig, prov2)
+	if got := view(t, m2, id).BaselineDatabases; got != nil {
+		t.Fatalf("baseline before it was recorded: %v", got)
+	}
+	want := slices.Sorted(slices.Values(startDatabases))
+	if err := prov2.RecordBaseline(context.Background(), id, want); err != nil {
+		t.Fatal(err)
+	}
+	prov2.Emit(id, engine.PhaseReady, "")
+	waitFor(t, "the recorded baseline", func() bool { return slices.Equal(view(t, m2, id).BaselineDatabases, want) })
+}
+
+// Sessions opened before this gateway process knew them (adoption after a
+// restart) may not join an engine while it is reset, nor once a reset
+// detached databases: what they attached may be gone. A clean reset
+// changes nothing for them.
+func TestAdoptionAroundAReset(t *testing.T) {
+	prov := fake.New()
+	m, met := newResetManager(t, resetConfig, prov)
+	id := session(t, m, "lake")
+	srv := prov.Server(id)
+	m.DetachSession(id)
+	waitFor(t, "a clean reset", func() bool { return resets(t, met, "lake", "clean") == 1 })
+	if err := m.AttachAdopted(id, "from-before-1", "alice"); err != nil {
+		t.Fatalf("adoption after a clean reset: %v", err)
+	}
+
+	srv.AttachDatabase("lake")
+	srv.SetPrepareDelay(300 * time.Millisecond)
+	m.DetachSession(id)
+	if err := m.AttachAdopted(id, "from-before-2", "alice"); !errors.Is(err, engine.ErrEngineResetting) {
+		t.Fatalf("adoption during the reset: %v", err)
+	}
+	waitFor(t, "the reset", func() bool { return resets(t, met, "lake", "detached") == 1 })
+	if err := m.AttachAdopted(id, "from-before-3", "alice"); !errors.Is(err, engine.ErrEngineWasReset) {
+		t.Fatalf("adoption after the reset detached databases: %v", err)
+	}
+	if v := view(t, m, id); v.Sessions != 0 {
+		t.Fatalf("refused adoptions count as sessions: %d", v.Sessions)
+	}
+	if again := session(t, m, "lake"); again != id {
+		t.Fatalf("a new session got %s, want %s", again, id)
+	}
+}
+
+// A gateway that loses its leader lease while it lists the databases does
+// not detach them: another replica may serve the engine by now. The engine
+// stays, and the reset follows once the lease is fresh again.
+func TestResetStopsWhenTheLeaseIsLost(t *testing.T) {
+	prov := fake.New()
+	var fresh atomic.Bool
+	fresh.Store(true)
+	m, met := newResetManagerWith(t, resetConfig, prov, func(m *engine.Manager) { m.SetFence(fresh.Load) })
+	id := session(t, m, "lake")
+	srv := prov.Server(id)
+	srv.AttachDatabase("lake")
+	srv.SetPrepareDelay(300 * time.Millisecond)
+	m.DetachSession(id)
+	if !view(t, m, id).Resetting {
+		t.Fatal("the reset did not start")
+	}
+	fresh.Store(false)
+	waitFor(t, "the reset to end", func() bool { return !view(t, m, id).Resetting })
+	if !slices.Contains(srv.Databases(), "lake") {
+		t.Fatal("detached without a fresh lease")
+	}
+	if v := view(t, m, id); v.State != engine.StateReady || resets(t, met, "lake", "failed") != 0 {
+		t.Fatalf("engine after the aborted reset: %+v", v)
+	}
+	fresh.Store(true)
+	m.Reconcile()
+	waitFor(t, "the reset with a fresh lease", func() bool { return resets(t, met, "lake", "detached") == 1 })
 }
 
 // The baseline survives a gateway restart on the instance; an engine
