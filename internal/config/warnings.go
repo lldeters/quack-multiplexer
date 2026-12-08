@@ -18,6 +18,12 @@ func (c *Config) Warnings() []string {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		warnings = append(warnings, profileLimitWarnings(name, c.Profiles[name])...)
+		if c.Provider.Type == "kubernetes" {
+			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
+		}
+	}
+	for _, name := range names {
 		p := c.Profiles[name]
 		ps := p.Persistence
 		if ps == nil {
@@ -42,6 +48,23 @@ func (c *Config) Warnings() []string {
 		}
 	}
 	return append(warnings, c.queryTimeoutWarnings()...)
+}
+
+// profileLimitWarnings warns about engine limits of a profile that its own
+// pools never let it reach or that leave no room for engines of its own.
+func profileLimitWarnings(name string, p Profile) []string {
+	var out []string
+	if p.MaxEngines > 0 && p.WarmPool.Size >= p.MaxEngines {
+		out = append(out, fmt.Sprintf("profiles.%s.warmPool.size (%d) is not below maxEngines (%d): warm engines "+
+			"count towards the limit, so only CONNECTION sessions that claim a warm engine get one", name,
+			p.WarmPool.Size, p.MaxEngines))
+	}
+	if p.MaxEnginesPerUser > 0 && p.Pool.Size > p.MaxEnginesPerUser {
+		out = append(out, fmt.Sprintf("profiles.%s.pool.size (%d) is above maxEnginesPerUser (%d): the sessions "+
+			"of one key spread over %d engines, and those beyond the limit are refused", name, p.Pool.Size,
+			p.MaxEnginesPerUser, p.Pool.Size))
+	}
+	return out
 }
 
 // staticProfileWarnings warns about the fields of a profile that only take

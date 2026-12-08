@@ -538,7 +538,9 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 			}
 		}
 		if key.ShareLevel == ShareConnection && !claimFailed {
-			if err := m.checkUserLimitLocked(user); err != nil {
+			// A claimed warm engine becomes the user's: the user limits
+			// apply, the profile's and the global engine count stay.
+			if err := m.checkUserLimitLocked(key.Profile, user); err != nil {
 				m.mu.Unlock()
 				return nil, err
 			}
@@ -703,42 +705,68 @@ func (m *Manager) specCurrentLocked(e *engine) bool {
 // on behalf of user (empty for warm pool refills).
 func (m *Manager) checkLimitsLocked(key Key, user string) error {
 	l := m.cfg.Limits
-	var total, starting int
+	var total, starting, ofProfile int
 	for _, e := range m.engines {
-		if e.State == StateFailed || e.State == StateTerminating {
+		if !counts(e) {
 			continue
 		}
 		total++
 		if e.State == StateStarting {
 			starting++
 		}
+		if e.ProfileName == key.Profile {
+			ofProfile++
+		}
 	}
 	if l.MaxEngines > 0 && total >= l.MaxEngines {
 		return fmt.Errorf("%w: %d engines running (limits.maxEngines)", ErrLimit, total)
 	}
+	if max := m.cfg.Profiles[key.Profile].MaxEngines; max > 0 && ofProfile >= max {
+		return fmt.Errorf("%w for profile %s: %d engines running (profiles.%s.maxEngines)",
+			ErrLimit, key.Profile, ofProfile, key.Profile)
+	}
 	if l.MaxStartingEngines > 0 && starting >= l.MaxStartingEngines {
 		return fmt.Errorf("%w: %d engines starting (limits.maxStartingEngines), try again shortly", ErrLimit, starting)
 	}
-	return m.checkUserLimitLocked(user)
+	return m.checkUserLimitLocked(key.Profile, user)
 }
 
-// checkUserLimitLocked enforces limits.maxEnginesPerUser: the engines a
-// user caused to be started or claimed, whatever their share level. Shared
-// engines count too: otherwise any user could start engines for arbitrary
-// SERVER or GROUP subdomains until limits.maxEngines locks everybody out.
-func (m *Manager) checkUserLimitLocked(user string) error {
-	max := m.cfg.Limits.MaxEnginesPerUser
-	if max <= 0 || user == "" {
+// counts reports whether e counts towards the engine limits: every engine
+// that holds or will hold resources.
+func counts(e *engine) bool {
+	return e.State != StateFailed && e.State != StateTerminating
+}
+
+// checkUserLimitLocked enforces limits.maxEnginesPerUser and the
+// maxEnginesPerUser of the profile: the engines a user caused to be started
+// or claimed, whatever their share level. Shared engines count too:
+// otherwise any user could start engines for arbitrary SERVER or GROUP
+// subdomains until limits.maxEngines locks everybody out.
+func (m *Manager) checkUserLimitLocked(profile, user string) error {
+	if user == "" {
 		return nil
 	}
-	n := 0
+	maxAll := m.cfg.Limits.MaxEnginesPerUser
+	maxProfile := m.cfg.Profiles[profile].MaxEnginesPerUser
+	if maxAll <= 0 && maxProfile <= 0 {
+		return nil
+	}
+	var all, ofProfile int
 	for _, e := range m.engines {
-		if !e.Warm && e.User == user && e.State != StateFailed && e.State != StateTerminating {
-			n++
+		if e.Warm || e.User != user || !counts(e) {
+			continue
+		}
+		all++
+		if e.ProfileName == profile {
+			ofProfile++
 		}
 	}
-	if n >= max {
-		return fmt.Errorf("%w: user %q already has %d engines (limits.maxEnginesPerUser)", ErrLimit, user, n)
+	if maxAll > 0 && all >= maxAll {
+		return fmt.Errorf("%w: user %q already has %d engines (limits.maxEnginesPerUser)", ErrLimit, user, all)
+	}
+	if maxProfile > 0 && ofProfile >= maxProfile {
+		return fmt.Errorf("%w for profile %s: user %q already has %d engines of it (profiles.%s.maxEnginesPerUser)",
+			ErrLimit, profile, user, ofProfile, profile)
 	}
 	return nil
 }
