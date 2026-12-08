@@ -1,4 +1,4 @@
-# Übergabe: quackmux weiterbauen (Stand 2026-12-08, Release 0.1.1)
+# Übergabe: quackmux weiterbauen (Stand 2026-12-08, Release 0.2.0)
 
 Diese Datei ist der Übergabeprompt für eine neue Claude-Code-Session in der Cloud. Sie ist vollständig und
 braucht keinen weiteren Kontext.
@@ -66,7 +66,7 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 | Engine-Image (tini, FIFO-Entrypoint, quack/httpfs vorinstalliert), Gateway-Image | `images/engine`, `Dockerfile` | gebaut und mit DuckDB v2.0.0 geprüft |
 | Kustomize (base, overlays `dev` und `ha`), Beispielkonfigurationen | `deploy/kubernetes`, `examples` | `dev` und `ha` in kind deployt und getestet; `base` per `kubectl apply --dry-run=server` geprüft |
 | Helm-Chart (gleichwertig zu `base` und `overlays/ha`) | `deploy/helm/quackmux`, `test/helm` | in kind installiert, aktualisiert, auf HA umgestellt und deinstalliert; CI prüft Lint, Schemas und den Abgleich mit Kustomize |
-| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0 und 0.1.1 |
+| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0, 0.1.1 und 0.2.0 |
 | E2E-Tests (Docker Compose, kind, kind-HA) | `test/e2e` | ausgeführt und grün (siehe oben) |
 
 ## Harte Randbedingungen
@@ -246,7 +246,7 @@ Metrik-Label; Tests für den JWT-Authenticator und Fuzz-Tests für alle Decoder;
 Dependabot, `make tidy-check`; gebaut mit Go 1.26.11 und `golang.org/x/net` v0.63.0 (die Binaries von 0.1.0 hatten Go
 1.26.5, Binaries und Image `x/net` v0.59.0, beide mit Schwachstellen).
 
-Nach 0.1.1: fünf Engine-Größen `xs` bis `xl` in der mitgelieferten Konfiguration (Speicher-Request gleich Limit,
+In 0.2.0 ([Release-Notes](releases/0.2.0.md)): fünf Engine-Größen `xs` bis `xl` in der mitgelieferten Konfiguration (Speicher-Request gleich Limit,
 kein CPU-Limit, `l` und `xl` nur für `user` und `connection`), Vererbung zwischen Profilen (`profileDefaults`,
 `extends`, Regeln wie beim Merge der Helm-Werte), Grenzen pro Profil (`profiles.<name>.maxEngines`,
 `maxEnginesPerUser`; erbende Profile wie `large` teilen sich das Budget des Profils, das die Grenze setzt; auslaufende
@@ -297,20 +297,15 @@ Sicherheitsmechanismus: `CLIENT_ID '…'` im `ATTACH` oder `SET quack_default_cl
 Engines brauchen die Variable selbst. Doku in `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“,
 verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
 
-1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären
-   (`defaults.profile` wird `s`, mehr reservierter Speicher, eigene Anpassungen an `default` und `large` wandern
-   nach `profileDefaults` bzw. `s` und `l`; Text in `deploy/kubernetes/README.md`, „Übergang von `default` und
-   `large`“). Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
+1. **Engine-Größen nachziehen:** Den Übergang von `default` und `large` erklären die Release-Notes von 0.2.0
+   und `deploy/kubernetes/README.md`, „Übergang von `default` und `large`“. Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
    wann `default` und `large` aus der mitgelieferten Konfiguration fallen.
 2. **Lazy angehängte Kataloge** ([Issue #15](https://github.com/lldeters/quack-multiplexer/issues/15)): Option B
    ist umgesetzt, getestet mit einer `:memory:`-Datenbank. Gegen einen Test-Katalog gemessen (siehe oben): Eager
    verzögert den Engine-Start nicht, ein eigener `startupTimeout` für Option A ist also unnötig; an fremden
    Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
    Quack-`ATTACH` gegen Glue im Zielcluster, Option D und ob auch Secrets aus Sessions entfernt werden sollen
-   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt. In die Release-Notes gehört: Laufende Engines sind
-   erst nach ihrem Ersatz geschützt; statische Engines müssen `QUACK_CLIENT_ID` selbst setzen; ein `initSQL`, das
-   ein quackmux-Gateway anhängt (etwa eine andere Installation), braucht `CLIENT_ID '…'` im `ATTACH`, sonst startet
-   die Engine nicht mehr; Profile, die `QUACK_CLIENT_ID` selbst setzten, bekommen einmal neue Engines.
+   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt und mit 0.2.0 ausgeliefert.
 3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
    fertig, die Glue-Beispiele folgen der AWS-Doku. Offen und nur mit einem AWS-Konto zu prüfen: eine eingeschränkte
    Identität im Zielcluster (eager `ATTACH`, `information_schema.tables` und ein Quack-`ATTACH` zeigen nur die
@@ -318,14 +313,10 @@ verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
    oder mit 403 ablehnt, je für IAM und Lake Formation (Tabelle in „Filtern oder Fehler?“ danach anpassen). Den
    Feature-Request aus [docs/upstream/duckdb-iceberg-namespace-filter.md](upstream/duckdb-iceberg-namespace-filter.md)
    einreichen und in der Doku verlinken.
-4. **`engine.gatewayTimeout` in den Release-Notes:** Engines, die das neue Gateway startet, stoppen sich nach 2 h
-   ohne Gateway selbst; Engines anderer Images ignorieren die Deadline. Rollback auf ein älteres Gateway: vorher
-   `gatewayTimeout: 0` ausrollen und eine Verlängerungsrunde abwarten (`deploy/kubernetes/README.md`, „Engines
-   ohne Gateway“).
-5. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
+4. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
    [docs/upstream/client-go-leaderelection-release.md](upstream/client-go-leaderelection-release.md) (ein
    Leader, der nach einer Pause aufwacht, gibt die Lease des neuen Leaders frei; quackmux umgeht das schon).
-6. Optional:
+5. Optional:
    * TLS-Zertifikat ohne Neustart neu laden (das Gateway liest `server.tls` nur beim Start). Gepinnte Clients
      (`ssl_fingerprint`) haben 30 s `http_timeout` nur mit geladenem httpfs, sonst 300 s; statt eines Warm-Pools
      hilft `SET GLOBAL http_timeout = 86400` vor dem `ATTACH` ([docs/tls.md](tls.md)).

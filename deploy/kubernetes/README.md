@@ -25,9 +25,9 @@ Alle Konfigurationsoptionen mit ihren Defaults stehen in
 * Ein CNI, das NetworkPolicies durchsetzt (Calico, Cilium …). Sonst wirken die Policies nicht, und Pods im
   Cluster könnten Engines unter Umgehung des Gateways erreichen.
 * Images:
-  * Gateway `ghcr.io/lldeters/quackmux:0.1.1`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
+  * Gateway `ghcr.io/lldeters/quackmux:0.2.0`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
     Deployment übergibt nur die Argumente `serve -config /etc/quackmux/config.yaml`.
-  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
+  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
     aus [images/engine](../../images/engine), in `config.yaml` für alle Größen in `profileDefaults.image`
     eingetragen (`profiles.<name>.image` überschreibt es für eine Größe).
   * Beide Images veröffentlicht der Release-Workflow für amd64 und arm64 auf der GitHub Container Registry
@@ -430,7 +430,7 @@ der Wurzel her, darüber seine eigenen Felder. Zusammengeführt wird wie bei den
 
 ```yaml
 profileDefaults:
-  image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+  image: registry.example.com/duckdb-engine:2.0.0-0.2.0
   serviceAccountName: duckdb-engine
 profiles:
   l-dediziert:                # wie l, aber auf eigenen Nodes
@@ -453,7 +453,7 @@ selbst bleiben dann die aus dem Repository und kommen mit jedem Update mit.
 # meine-werte.yaml (Helm)
 config:
   profileDefaults:
-    image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+    image: registry.example.com/duckdb-engine:2.0.0-0.2.0
     imagePullSecrets: [{name: registry}]
     serviceAccountName: duckdb-engine
     labels: {team: analytics}
@@ -482,7 +482,7 @@ als Profile mit `extends: s` bzw. `extends: l`; `?profile=large` funktioniert al
   wer bei `default` bleiben will, setzt `config.defaults.profile: default`.
 
 Später entfernt: Sobald kein Client mehr `default` oder `large` wählt
-(`quackmux_sessions_opened_total{profile="large"}` steigt nicht mehr), `config.profiles.default: null` und
+(`quackmux_sessions_opened_total{profile=~"default|large"}` steigt nicht mehr), `config.profiles.default: null` und
 `config.profiles.large: null` setzen bzw. die beiden Profile aus der eigenen Datei löschen. Ein Client mit
 `?profile=large` bekommt dann `quackmux: not permitted: unknown profile "large"`. In einer späteren Version fallen
 sie auch aus der mitgelieferten Konfiguration.
@@ -925,7 +925,7 @@ Was zu beachten ist:
 * **Uhren.** Die Deadline ist eine Wall-Clock-Zeit, die der Node der Engine mit seiner Uhr vergleicht. Gateway und
   Nodes brauchen synchrone Uhren (NTP). Das Gateway warnt einmal, wenn seine Uhr mehr als eine Minute von der des
   API-Servers abweicht.
-* **Engine-Image.** Nur Engines aus `duckdb-engine` nach 0.1.1 (oder einem davon abgeleiteten Image) prüfen die
+* **Engine-Image.** Nur Engines aus `duckdb-engine` ab 0.2.0 (oder einem davon abgeleiteten Image) prüfen die
   Datei. Ältere und eigene Images laufen weiter wie bisher. Kommt ein Gateway zurück, behandelt es ihre
   Engines nach Ablauf der Deadline trotzdem als ausgefallen: keine neuen Sessions, Löschen nach
   `engine.failedRetention`.

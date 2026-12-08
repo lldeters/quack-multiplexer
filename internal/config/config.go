@@ -604,7 +604,7 @@ const DefaultProfileName = "default"
 
 // DefaultEngineImage is the published image built from images/engine: DuckDB
 // 2.0.0 for this release (scripts/set-version.sh, docs/releasing.md).
-const DefaultEngineImage = "ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1"
+const DefaultEngineImage = "ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0"
 
 // ApplyDefaults fills unset fields. Zero durations that mean "disabled" are
 // only defaulted where documented.
