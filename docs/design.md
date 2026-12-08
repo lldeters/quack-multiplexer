@@ -568,7 +568,7 @@ Weitere Provider:
 
   ```sql
   -- Variante A: Optionen im Token (funktioniert immer)
-  CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=large',
+  CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=l',
                  SCOPE 'quack:quackmux.example.com:9494');
   -- Variante B: Optionen als HTTP-Header (nicht mit ssl_fingerprint)
   CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com:9494',

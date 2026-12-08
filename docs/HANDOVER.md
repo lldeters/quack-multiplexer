@@ -57,7 +57,7 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 | Engine-Manager (Single-Flight-Start, Pools, Warm-Pool, Drain, Spec-Drift, Recovery-Grace, permanente Static-Engines) | `internal/engine` | fertig |
 | Provider: Kubernetes, process (lokal), static, fake | `internal/engine/*` | fertig; Kubernetes in kind, process mit echter CLI geprüft |
 | Auth: static (SHA-256-Token-Datei, Hot-Reload, SIGHUP, Widerruf beendet offene Sessions), jwt (HS/RS/ES/EdDSA, JWKS, optional Session-Ende bei `exp`), none | `internal/auth` | fertig |
-| Policy (Optionen, Defaults, Overrides, Rechte), Config (YAML-Schema, Defaults, Validierung) | `internal/policy`, `internal/config` | fertig |
+| Policy (Optionen, Defaults, Overrides, Rechte), Config (YAML-Schema, Defaults, Validierung, Vererbung zwischen Profilen mit `profileDefaults` und `extends`, Warnungen zu Größen) | `internal/policy`, `internal/config` | fertig |
 | Admin-API, Metriken, Leader-Election | `internal/admin`, `internal/metrics`, `internal/ha` | fertig; Leader-Election in kind mit Failover geprüft |
 | Binary | `cmd/quackmux` (`serve`, `validate`, `token`, `hash-token`, `version`) | fertig |
 | Engine-Image (tini, FIFO-Entrypoint, quack/httpfs vorinstalliert), Gateway-Image | `images/engine`, `Dockerfile` | gebaut und mit DuckDB v2.0.0 geprüft |
@@ -175,7 +175,7 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
    lesen. Alles in `deploy/kubernetes/README.md`, „Härtung geteilter Engines“.
 5. **Die Schwärzung im Audit-Log ist eine Heuristik** (Schlüsselwörter wie `secret`, `passw`, `token`, URLs mit
    Passwort). Das Audit-Log bleibt vertraulich.
-6. **Spill-Platz:** Die mitgelieferten Profile begrenzen ihn (`settings.max_temp_directory_size` gleich dem Doppelten
+6. **Spill-Platz:** Die mitgelieferten Engine-Größen begrenzen ihn (`settings.max_temp_directory_size` gleich dem Doppelten
    von `limits.memory`, `resources.limits.ephemeral-storage` 2 GiB darüber, kleine Requests). Die Grenze von DuckDB
    hält nur, solange keine Session sie per `SET GLOBAL` verschiebt (dagegen `lock_configuration`); darüber räumt das
    Kubelet die ganze Engine. Die kleinen Requests überbuchen die Platte des Nodes, und ein Node mit weniger freiem
@@ -225,12 +225,23 @@ Metrik-Label; Tests für den JWT-Authenticator und Fuzz-Tests für alle Decoder;
 Dependabot, `make tidy-check`; gebaut mit Go 1.26.11 und `golang.org/x/net` v0.63.0 (die Binaries von 0.1.0 hatten Go
 1.26.5, Binaries und Image `x/net` v0.59.0, beide mit Schwachstellen).
 
-1. **Nach dem ersten Release:** die Pakete `quackmux` und `duckdb-engine` auf GHCR öffentlich stellen
-   ([docs/releasing.md](releasing.md)), sonst brauchen Cluster ein Pull-Secret.
-2. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
+Nach 0.1.1: fünf Engine-Größen `xs` bis `xl` in der mitgelieferten Konfiguration (Speicher-Request gleich Limit,
+kein CPU-Limit, `l` und `xl` nur für `user` und `connection`), Vererbung zwischen Profilen (`profileDefaults`,
+`extends`, Regeln wie beim Merge der Helm-Werte), Grenzen pro Profil (`profiles.<name>.maxEngines`,
+`maxEnginesPerUser`), Warnungen von `validate` zu Größen, die nicht zu ihren Ressourcen passen, und kind-Szenario k9
+([Issue #16](https://github.com/lldeters/quack-multiplexer/issues/16)).
+
+1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären
+   (`defaults.profile` wird `s`, mehr reservierter Speicher, eigene Anpassungen an `default` und `large` wandern
+   nach `profileDefaults` bzw. `s` und `l`; Text in `deploy/kubernetes/README.md`, „Übergang von `default` und
+   `large`“). Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
+   wann `default` und `large` aus der mitgelieferten Konfiguration fallen.
+2. **Lazy angehängte Kataloge zurücksetzen** ([Issue #15](https://github.com/lldeters/quack-multiplexer/issues/15),
+   Option B: `profiles.<name>.resetOnIdle`).
+3. **Upstream-Bug in client-go einreichen:** Der Entwurf liegt in
    [docs/upstream/client-go-leaderelection-release.md](upstream/client-go-leaderelection-release.md) (ein
    Leader, der nach einer Pause aufwacht, gibt die Lease des neuen Leaders frei; quackmux umgeht das schon).
-3. Optional:
+4. Optional:
    * TLS-Zertifikat ohne Neustart neu laden (das Gateway liest `server.tls` nur beim Start). Gepinnte Clients
      (`ssl_fingerprint`) haben 30 s `http_timeout` nur mit geladenem httpfs, sonst 300 s; statt eines Warm-Pools
      hilft `SET GLOBAL http_timeout = 86400` vor dem `ATTACH` ([docs/tls.md](tls.md)).

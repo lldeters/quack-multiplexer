@@ -49,12 +49,19 @@ configYaml: ""
 #   config:
 #     limits:
 #       maxEngines: 80
+#     # Values of every engine size (xs, s, m, l, xl): the cluster's registry,
+#     # service account, labels, node selection.
+#     profileDefaults:
+#       image: registry.example.com/duckdb-engine:2.0.0-1.2.3
+#       imagePullSecrets: [{name: registry}]
 #     profiles:
-#       default:
-#         image: registry.example.com/duckdb-engine:2.0.0-1.2.3
-#       large: null
-# With changes the ConfigMap holds the merged configuration without the
-# comments of the file.
+#       xl: null
+#       l:
+#         maxEngines: 4
+# A null here removes the key from the file before the gateway reads it, so
+# a profile then inherits that value again (from profileDefaults or its
+# extends); it cannot remove an inherited value. With changes the ConfigMap
+# holds the merged configuration without the comments of the file.
 config: {}
 
 # Users of auth.mode static: the users file (users.yaml, auth.static.file)

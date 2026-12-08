@@ -302,7 +302,7 @@ liefert es mit dem nächsten Neustart aus, die Clients brauchen dann den neuen P
 Optionen im Token funktionieren mit jedem Client-Transport:
 
 ```sql
-CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=large',
+CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=l',
                SCOPE 'quack:quackmux.example.com:9494');
 ```
 
@@ -318,13 +318,166 @@ CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com
 |---|---|---|
 | `share_level` | `X-Quackmux-Share-Level` | `connection`, `user`, `group`, `server` |
 | `subdomain` | `X-Quackmux-Subdomain` | `[a-z0-9-]`, max. 32 Zeichen (Default `default`) |
-| `profile` | `X-Quackmux-Profile` | ein Profil aus `config.yaml` (Base: `default`, `large`) |
+| `profile` | `X-Quackmux-Profile` | ein Profil aus `config.yaml` (Base: `xs`, `s`, `m`, `l`, `xl`, siehe [Engine-Größen](#engine-größen); Default `s`) |
 | `group` | `X-Quackmux-Group` | eine Gruppe des Benutzers |
 
 Priorität: Token-Optionen vor Headern, Header vor `overrides[].defaults`, diese vor `defaults`. Was ein
 Benutzer wählen darf, regeln `profiles.<name>.allowedShareLevels`, `allowedUsers`, `allowedGroups`,
-`allowedSubdomains` und `overrides` (in der Base: `large` nur mit `user` oder `connection`). Verstöße meldet der
+`allowedSubdomains` und `overrides` (in der Base: `l` und `xl` nur mit `user` oder `connection`). Verstöße meldet der
 Client als `quackmux: not permitted: …`.
+
+## Engine-Größen
+
+Die Konfiguration von `base` und `overlays/ha` (und damit das Helm-Chart) bringt fünf Größen mit. Ein Client wählt
+eine mit der Option `profile`, z. B. `TOKEN 'mein-token?profile=m'`. Ohne die Option bekommt er `s`
+(`defaults.profile`).
+
+| Größe | CPU (Request) | `threads` | Speicher (Request = Limit) | `memory_limit` | Auslagerung | ephemeral-storage Request / Limit | Share-Levels | Ende ohne Sessions | Grenzen |
+|---|---|---|---|---|---|---|---|---|---|
+| `xs` | 0,5 | 1 | 2 Gi | 1.5GB | 4 GiB | 1 Gi / 6 Gi | alle | nach 30 min | – |
+| `s` (Default) | 1 | 2 | 4 Gi | 3GB | 8 GiB | 1 Gi / 10 Gi | alle | nach 30 min | – |
+| `m` | 2 | 4 | 8 Gi | 6GB | 16 GiB | 1 Gi / 18 Gi | alle | nach 30 min | – |
+| `l` | 4 | 4 | 16 Gi | 12GB | 32 GiB | 1 Gi / 34 Gi | `user`, `connection` | nach 15 min | 8 insgesamt, 2 pro Benutzer |
+| `xl` | 8 | 8 | 32 Gi | 24GB | 64 GiB | 1 Gi / 66 Gi | `user`, `connection` | nach 10 min | 4 insgesamt, 1 pro Benutzer |
+
+Ein CPU-Limit gibt es nicht. „Auslagerung“ ist `settings.max_temp_directory_size`, „Ende ohne Sessions“ die
+Leerlaufzeit von `user`-, `group`- und `server`-Engines (`engine.idleTimeout`, bei `l` und `xl` das kürzere
+`idleTimeout` des Profils); `connection`-Engines enden mit ihrer Session. Dazu kommen die Grenzen für alle Größen
+zusammen: höchstens 40 Engines (`limits.maxEngines`), höchstens 4 pro Benutzer (`limits.maxEnginesPerUser`).
+Die Profile `default` und `large` gibt es noch eine Weile als Kopien von `s` und `l`
+([Übergang](#übergang-von-default-und-large)).
+
+### Welche Größe?
+
+* **`s`** ist der Default und reicht für die meisten interaktiven Abfragen, Dashboards und Dateien bis zu einigen
+  GiB. Mit `s` anfangen und erst wechseln, wenn es nicht reicht.
+* **`xs`** für viele kleine, leichte Sessions: Lookups, kleine CSV- oder Parquet-Dateien, Tests. Ein Thread, halbe
+  CPU; der Cluster bringt doppelt so viele davon unter wie von `s`.
+* **`m`**, wenn Queries auf `s` regelmäßig auslagern oder lange brauchen: Joins, Aggregationen und Sortierungen
+  über mehrere GiB.
+* **`l` und `xl`** für einzelne schwere Jobs (große Joins, Fensterfunktionen, Exporte über Dutzende GiB). Sie
+  reservieren viel vom Cluster, auch während sie auf die nächste Query warten. Deshalb gibt es sie nur als eigene
+  Engine (`user` oder `connection`), in begrenzter Zahl und mit kürzerer Leerlaufzeit. `group` und `server` lehnt
+  das Gateway mit `quackmux: not permitted: profile "xl" does not allow share level GROUP` ab: Eine geteilte große
+  Engine bliebe für alle reserviert, solange irgendwer eine Session darauf hat.
+* **Anzeichen für die nächste Größe:** Eine Query scheitert mit `Out of Memory Error: failed to offload data block
+  … This limit was set by the 'max_temp_directory_size' setting.` (die Auslagerung ist voll), oder sie lagert viel
+  aus und wird dadurch langsam. Mehr `threads` helfen nur, solange der Speicher reicht.
+* **Eine andere Größe ist eine andere Engine.** Das Profil gehört zum Engine-Schlüssel: Tabellen, die eine
+  Session auf ihrer `user`-Engine der Größe `s` angelegt hat, gibt es auf der Engine der Größe `m` nicht.
+  Größe wechseln heißt: mit der anderen Option neu attachen.
+
+### Die Regeln hinter den Werten
+
+Wer eigene Größen anlegt oder die Werte an seine Nodes anpasst, hält sich am besten an dieselben Regeln:
+
+* **Speicher-Request gleich Limit.** Der Scheduler reserviert den ganzen Speicher der Engine; ein Node nimmt nur so
+  viele Engines auf, wie Speicher da ist. Bei Speicherdruck auf dem Node räumt das Kubelet zuerst Pods, die mehr
+  belegen als angefordert; eine Engine gehört nie dazu.
+* **CPU nur als Request, kein Limit.** Der Request sichert der Engine ihren Anteil, freie CPU des Nodes darf sie
+  mitnutzen, und es gibt keine Drosselung durch ein CPU-Limit. `threads` ist bei `xs`, `s` und `m` das Doppelte des
+  Requests, bei `l` und `xl` gleich dem Request. Wer eine harte Grenze braucht (z. B. wegen einer ResourceQuota
+  auf `limits.cpu`), setzt `resources.limits.cpu` im Profil oder in `profileDefaults`; `validate` warnt, wenn
+  `threads` darüber liegt.
+* **`memory_limit` etwa 75 % von `limits.memory`.** Daran hält sich DuckDB mit seinem Puffer, braucht darüber
+  hinaus aber Speicher für Verbindungen, Extensions wie httpfs, Abfragepläne und den Allokator. Erreicht der
+  Container sein Limit, beendet ihn der Kernel (`OOMKilled`), mit allen Sessions darauf. `quackmux validate` und
+  der Start des Gateways warnen ab 90 %. Achtung bei den Einheiten: `GB` ist bei DuckDB 1000³ Byte, `GiB` und `Gi`
+  bei Kubernetes 1024³; `3GB` sind also 70 % von `4Gi`.
+* **Auslagerung das Doppelte von `limits.memory`**, `ephemeral-storage` mit 1 Gi angefordert und mit der
+  Auslagerung plus 2 Gi begrenzt ([Plattenplatz für Auslagerungen](#plattenplatz-für-auslagerungen)). `validate`
+  warnt, wenn `max_temp_directory_size` nicht unter `limits.ephemeral-storage` liegt.
+
+### Grenzen pro Größe
+
+Zwei Felder je Profil begrenzen die Engines einer Größe, zusätzlich zu `limits.maxEngines` und
+`limits.maxEnginesPerUser` (0 oder weggelassen: keine eigene Grenze):
+
+* **`profiles.<name>.maxEngines`** zählt alle Engines des Profils, die starten, laufen oder auslaufen, vorgestartete
+  aus dem Warm-Pool eingeschlossen. Darüber scheitert der Start mit
+  `quackmux: could not provide an engine: engine limit reached for profile xl: 4 engines running
+  (profiles.xl.maxEngines)`. Den Warm-Pool füllt das Gateway nur bis unter die Grenze auf; `validate` warnt, wenn
+  `warmPool.size` nicht darunter liegt.
+* **`profiles.<name>.maxEnginesPerUser`** zählt die Engines des Profils, die Sessions eines Benutzers gestartet
+  oder aus dem Warm-Pool übernommen haben, jedes Share-Levels: Auch eine `server`-Engine für eine neue Subdomain
+  zählt für den, dessen Session sie gestartet hat. Sessions auf einer Engine, die schon läuft, zählen nicht.
+  Meldung: `engine limit reached for profile xl: user "alice" already has 1 engines of it
+  (profiles.xl.maxEnginesPerUser)`.
+
+Abgelehnte Starts zählt `quackmux_connect_failures_total{reason="limit"}`. Welche Engines welcher Größe laufen,
+zeigt `GET /api/v1/engines` (Feld `profile`) oder `kubectl -n quackmux get pods -L quackmux.io/profile`. Die
+Grenzen in `base` sind Startwerte: an die Zahl und Größe der Nodes anpassen.
+
+### Werte erben: `profileDefaults` und `extends`
+
+Damit gemeinsame Werte nicht in jeder Größe stehen müssen, erbt jedes Profil von `profileDefaults` und optional von
+einem anderen Profil (`extends`). Ein Profil ist `profileDefaults`, darüber die Profile seiner `extends`-Kette von
+der Wurzel her, darüber seine eigenen Felder. Zusammengeführt wird wie bei den `config`-Werten des Helm-Charts:
+
+* Maps (`settings`, `labels`, `annotations`, `nodeSelector`, `resources`, `resources.limits` …) werden Schlüssel
+  für Schlüssel zusammengeführt.
+* Jeder andere Wert ersetzt den geerbten, auch Listen (`env`, `tolerations`, `imagePullSecrets`,
+  `allowedShareLevels` …) und leere Werte (`""`, `[]`). Wer erben will, lässt das Feld weg.
+* `null` entfernt den geerbten Wert, z. B. `resources: {limits: {cpu: null}}`.
+
+```yaml
+profileDefaults:
+  image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+  serviceAccountName: duckdb-engine
+profiles:
+  l-dediziert:                # wie l, aber auf eigenen Nodes
+    extends: l
+    nodeSelector: {node-pool: duckdb}
+    tolerations:
+      - {key: dedicated, operator: Equal, value: duckdb, effect: NoSchedule}
+```
+
+`extends` darf auf ein Profil zeigen, das selbst erbt; Zyklen und unbekannte Profile lehnt `validate` ab, ebenso
+`extends` in `profileDefaults` und unbekannte Felder an jeder Stelle. `extends` und `description` ändern die Pods
+nicht: Wer gleiche Werte nur in `profileDefaults` oder ein Elternprofil verschiebt, ersetzt keine laufende Engine.
+
+**Clusterspezifische Werte gehören nicht in die Kopie aus diesem Repository**, sondern in eine eigene Datei im
+eigenen Git: mit Helm eine Werte-Datei mit `config.profileDefaults` (Registry, Pull-Secrets, Service-Account,
+Labels und Annotationen, Node-Auswahl), mit Kustomize die eigene `config.yaml` im eigenen Overlay. Die Größen
+selbst bleiben dann die aus dem Repository und kommen mit jedem Update mit.
+
+```yaml
+# meine-werte.yaml (Helm)
+config:
+  profileDefaults:
+    image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+    imagePullSecrets: [{name: registry}]
+    serviceAccountName: duckdb-engine
+    labels: {team: analytics}
+```
+
+**`null` in Helm-Werten:** Das Chart führt `config` mit seiner Datei zusammen, bevor das Gateway sie liest, und
+entfernt dabei jeden Schlüssel mit `null`. Ein `null` in den Werten löscht also den Schlüssel aus der Datei; ein
+geerbter Wert gilt dann wieder. Einen geerbten Wert entfernt nur ein `null` in der Datei selbst (`configYaml`)
+oder ein eigener Wert in den Helm-Werten. Ganze Profile entfernt `config.profiles.<name>: null` wie bisher.
+
+### Übergang von `default` und `large`
+
+Bis Version 0.1.1 hießen die Größen `default` (heute `s`) und `large` (heute `l`). Beide Namen bleiben vorerst
+als Profile mit `extends: s` bzw. `extends: l`; `?profile=large` funktioniert also weiter. Beim Update:
+
+* **Mehr reservierter Speicher.** `default` fordert jetzt 4 Gi Speicher an (bisher 2 Gi bei 4 Gi Limit), `large`
+  hat kein CPU-Limit mehr. Ein Node nimmt also weniger Engines auf; vorher prüfen, ob Nodes und ResourceQuota
+  reichen ([Voraussetzungen](../../docs/deployment.md#1-voraussetzungen-prüfen)).
+* **Neue Engines.** Sessions ohne Option bekommen jetzt Engines der Größe `s`. Laufende Engines von `default` und
+  `large` haben eine geänderte Spec und laufen aus (`engine.replaceOnSpecChange`): Ihre Sessions bleiben bis
+  `engine.drainTimeout`, neue Sessions mit `profile=default` oder `profile=large` bekommen neue Engines. Daten in
+  `:memory:`-Engines gehen dabei wie bei jedem Engine-Wechsel verloren.
+* **Eigene Anpassungen an `default` oder `large`** (z. B. `config.profiles.default.image` oder `persistence` in
+  den Helm-Werten) gelten nur noch für diese beiden Profile, nicht für `s` und `l` und nicht für Sessions ohne
+  Option. Image und andere gemeinsame Werte nach `config.profileDefaults` verschieben, den Rest nach `s` bzw. `l`;
+  wer bei `default` bleiben will, setzt `config.defaults.profile: default`.
+
+Später entfernt: Sobald kein Client mehr `default` oder `large` wählt
+(`quackmux_sessions_opened_total{profile="large"}` steigt nicht mehr), `config.profiles.default: null` und
+`config.profiles.large: null` setzen bzw. die beiden Profile aus der eigenen Datei löschen. Ein Client mit
+`?profile=large` bekommt dann `quackmux: not permitted: unknown profile "large"`. In einer späteren Version fallen
+sie auch aus der mitgelieferten Konfiguration.
 
 ## Admin-API
 
@@ -575,7 +728,10 @@ Konfiguration ab.
 `auth.mode: none`, Admin-API ohne Token, kleine Ressourcen (Gateway bis 512 MiB, Engines 100m/256 MiB/256 MiB
 Platte angefordert, bis 1 CPU/1 GiB/4 GiB Platte, davon bis 2 GiB Auslagerung), höchstens 8 Engines, Debug-Logs im
 Textformat. Das Profil `persistent` (`TOKEN 'dev?user=alice&profile=persistent'`) gibt jedem Benutzer ein Volume
-von 1 GiB aus der Default-StorageClass von kind. **Nur auf dem eigenen Rechner verwenden:** Jeder Client darf sich
+von 1 GiB aus der Default-StorageClass von kind. Das Profil `sized` erbt von `default` (`extends`), hat kein
+CPU-Limit, zwei Threads und höchstens eine Engine pro Benutzer (`maxEnginesPerUser`); die End-to-End-Tests prüfen
+daran die [Engine-Größen](#engine-größen). Die fünf Größen von `base` gibt es im Dev-Overlay nicht, sie passen
+nicht in einen kind-Cluster auf einem Laptop. **Nur auf dem eigenen Rechner verwenden:** Jeder Client darf sich
 jeden Benutzernamen aussuchen.
 
 Ein kind-Node meldet als ephemeren Speicher die Größe der Platte des Hosts, nicht ihren freien Platz
@@ -916,9 +1072,12 @@ einzige Query kann so den Node füllen. Die mitgelieferten Profile setzen deshal
 
 | Profil | `memory_limit` / `limits.memory` | `settings.max_temp_directory_size` | `ephemeral-storage` Request / Limit |
 |---|---|---|---|
-| `default` (base, ha) | 3GB / 4Gi | 8GiB | 1Gi / 10Gi |
-| `large` (base, ha) | 12GB / 16Gi | 32GiB | 1Gi / 34Gi |
-| `default`, `persistent` (dev) | 700MB / 1Gi | 2GiB | 256Mi / 4Gi |
+| `xs` (base, ha) | 1.5GB / 2Gi | 4GiB | 1Gi / 6Gi |
+| `s`, `default` (base, ha) | 3GB / 4Gi | 8GiB | 1Gi / 10Gi |
+| `m` (base, ha) | 6GB / 8Gi | 16GiB | 1Gi / 18Gi |
+| `l`, `large` (base, ha) | 12GB / 16Gi | 32GiB | 1Gi / 34Gi |
+| `xl` (base, ha) | 24GB / 32Gi | 64GiB | 1Gi / 66Gi |
+| `default`, `persistent`, `sized` (dev) | 700MB bzw. 600MB / 1Gi | 2GiB | 256Mi / 4Gi |
 
 * **`settings.max_temp_directory_size`**, das Doppelte von `limits.memory`: Braucht eine Query mehr, scheitert nur
   sie (`Out of Memory Error: failed to offload data block … This limit was set by the 'max_temp_directory_size'

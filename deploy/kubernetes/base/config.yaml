@@ -40,7 +40,7 @@ auth:
 defaults:
   shareLevel: USER
   subdomain: default
-  profile: default
+  profile: s
 
 # Per user/group defaults and restrictions; the first match wins. Example:
 # overrides:
@@ -105,61 +105,117 @@ provider:
     # Separates several gateways in one namespace (label quackmux.io/instance).
     instance: default
 
+# Engine sizes. A client picks one per connection with the token option
+# profile=<name> (or the header X-Quackmux-Profile), e.g.
+# TOKEN '<token>?profile=m'; without it, it gets defaults.profile (s).
+# Every size is a profile: changing a connection's size starts a second
+# engine for it, and the first ends after its idle timeout. The rules behind
+# the values (README.md, "Engine-Größen"):
+#   - memory: request = limit, so that the node reserves what DuckDB may use;
+#   - CPU: a request only, no limit (DuckDB bounds itself with threads);
+#     xs to m may use idle CPU of their node beyond the request, l and xl
+#     get threads = request;
+#   - memory_limit about 75% of the memory limit: DuckDB also allocates
+#     outside its buffer manager, and a container at its limit is
+#     OOM-killed instead of spilling;
+#   - max_temp_directory_size twice the memory limit: spill space for
+#     intermediate results beyond memory_limit. A query that needs more
+#     fails with an error; without the setting DuckDB may fill 90% of the
+#     node's free disk. The spill files live in the emptyDir at /tmp
+#     (README.md, "Plattenplatz für Auslagerungen");
+#   - ephemeral-storage: request 1Gi (an engine that does not spill needs
+#     hardly any disk), limit = spill + 2Gi for the container log and other
+#     files in /tmp. Beyond it the kubelet evicts the engine.
+# "quackmux validate" warns when settings and resources do not fit.
+#
+# Values every profile inherits. A profile's own values win: maps (settings,
+# labels, resources.limits, ...) are merged key by key, other values replace
+# the inherited ones, and null removes them. Set the engine image, the
+# service account or labels of your cluster here, once for all sizes.
+profileDefaults:
+  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
+  imagePullPolicy: IfNotPresent
+
 profiles:
-  default:
-    description: "Standard engine: 1-2 CPUs, 4 GiB memory"
-    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
-    imagePullPolicy: IfNotPresent
-    # Applied with SET before the Quack server starts. memory_limit stays
-    # below limits.memory to leave room for allocations outside DuckDB's
-    # buffer manager.
+  xs:
+    description: "XS: 0.5 CPU, 2 GiB memory"
+    settings:
+      memory_limit: 1.5GB
+      threads: "1"
+      max_temp_directory_size: 4GiB
+    resources:
+      requests: {cpu: 500m, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 2Gi, ephemeral-storage: 6Gi}
+
+  s:
+    description: "S: 1 CPU, 4 GiB memory (default)"
     settings:
       memory_limit: 3GB
       threads: "2"
-      # Spill space for intermediate results beyond memory_limit, twice
-      # limits.memory. A query that needs more fails with an error; without
-      # the setting DuckDB may fill 90% of the node's free disk. The spill
-      # files live in the emptyDir at /tmp (README.md, "Plattenplatz für
-      # Auslagerungen").
       max_temp_directory_size: 8GiB
     resources:
-      requests:
-        cpu: "1"
-        memory: 2Gi
-        # An engine that does not spill needs hardly any disk.
-        ephemeral-storage: 1Gi
-      limits:
-        cpu: "2"
-        memory: 4Gi
-        # max_temp_directory_size plus 2 GiB for the container log and other
-        # files in /tmp. Beyond it the kubelet evicts the engine.
-        ephemeral-storage: 10Gi
+      requests: {cpu: "1", memory: 4Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 4Gi, ephemeral-storage: 10Gi}
 
-  large:
-    description: "Large engine for heavy queries: 4 CPUs, 16 GiB memory"
-    # A dedicated engine per user or per connection only: nobody shares a
-    # large engine with other users.
+  m:
+    description: "M: 2 CPUs, 8 GiB memory"
+    settings:
+      memory_limit: 6GB
+      threads: "4"
+      max_temp_directory_size: 16GiB
+    resources:
+      requests: {cpu: "2", memory: 8Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 8Gi, ephemeral-storage: 18Gi}
+
+  # l and xl: a dedicated engine per user or per connection only, nobody
+  # shares one with other users. They reserve a lot while they wait for
+  # sessions, hence the shorter idle timeouts, and the profile limits keep
+  # a few users from reserving the cluster (limits.maxEngines counts
+  # engines, whatever their size). Adjust the limits to your nodes.
+  l:
+    description: "L: 4 CPUs, 16 GiB memory, USER and CONNECTION only"
     allowedShareLevels: [USER, CONNECTION]
-    # Spill and disk limits by the rules of the default profile.
+    idleTimeout: 15m
+    maxEngines: 8
+    maxEnginesPerUser: 2
     settings:
       memory_limit: 12GB
       threads: "4"
       max_temp_directory_size: 32GiB
     resources:
-      requests:
-        cpu: "4"
-        memory: 16Gi
-        ephemeral-storage: 1Gi
-      limits:
-        cpu: "4"
-        memory: 16Gi
-        ephemeral-storage: 34Gi
+      requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 16Gi, ephemeral-storage: 34Gi}
     # Pre-started engines for share_level=connection (0 = none). Each warm
     # engine reserves the resources above while it waits.
     # warmPool:
     #   size: 0
     # Large pods may need a new node first (cluster autoscaler):
     # startupTimeout: 10m
+
+  xl:
+    description: "XL: 8 CPUs, 32 GiB memory, USER and CONNECTION only"
+    allowedShareLevels: [USER, CONNECTION]
+    idleTimeout: 10m
+    maxEngines: 4
+    maxEnginesPerUser: 1
+    settings:
+      memory_limit: 24GB
+      threads: "8"
+      max_temp_directory_size: 64GiB
+    resources:
+      requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 32Gi, ephemeral-storage: 66Gi}
+
+  # The profile names of quackmux 0.1, for tokens that still name them.
+  # They are separate profiles: a connection with profile=default gets an
+  # engine of its own next to one with profile=s. Remove them once no
+  # client uses them (Helm: config.profiles.default: null).
+  default:
+    extends: s
+    description: "Former name of s"
+  large:
+    extends: l
+    description: "Former name of l"
 
 audit:
   # Log every query (user, session, engine, truncated SQL) as a JSON line.

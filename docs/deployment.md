@@ -53,17 +53,26 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
   vorbei.
 * **Platz für Engines auf den Nodes:**
 
-  | Profil | Requests | Limits |
-  |---|---|---|
-  | `default` | 1 CPU, 2 Gi RAM, 1 Gi ephemeral-storage | 2 CPU, 4 Gi, 10 Gi |
-  | `large` | 4 CPU, 16 Gi RAM, 1 Gi ephemeral-storage | 4 CPU, 16 Gi, 34 Gi |
+  | Größe | Requests | Limits | Grenzen |
+  |---|---|---|---|
+  | `xs` | 0,5 CPU, 2 Gi RAM, 1 Gi ephemeral-storage | 2 Gi, 6 Gi | |
+  | `s` (Default) | 1 CPU, 4 Gi RAM, 1 Gi ephemeral-storage | 4 Gi, 10 Gi | |
+  | `m` | 2 CPU, 8 Gi RAM, 1 Gi ephemeral-storage | 8 Gi, 18 Gi | |
+  | `l` | 4 CPU, 16 Gi RAM, 1 Gi ephemeral-storage | 16 Gi, 34 Gi | 8 Engines, 2 pro Benutzer |
+  | `xl` | 8 CPU, 32 Gi RAM, 1 Gi ephemeral-storage | 32 Gi, 66 Gi | 4 Engines, 1 pro Benutzer |
 
-  Dazu kommen die Limits der Konfiguration: bis zu 4 Engines pro Benutzer (`limits.maxEnginesPerUser`), insgesamt
-  bis zu 40 (`limits.maxEngines`). Eine ResourceQuota oder LimitRange im Namespace muss das zulassen.
+  Speicher-Request und -Limit sind gleich, ein CPU-Limit gibt es nicht. Die Profile `default` und `large` sind
+  Kopien von `s` und `l` für den Übergang. Wann welche Größe passt und nach welchen Regeln die Werte entstehen:
+  [Engine-Größen](../deploy/kubernetes/README.md#engine-größen). Dazu kommen die Limits der Konfiguration: bis zu 4
+  Engines pro Benutzer (`limits.maxEnginesPerUser`), insgesamt bis zu 40 (`limits.maxEngines`), gleich welcher
+  Größe. Ein Node braucht für eine Engine `xl` 32 Gi freien Speicher und 8 CPU; ohne solche Nodes bleibt sie
+  `Pending`, bis `engine.startupTimeout` abläuft (`config.profiles.xl: null` entfernt die Größe). Eine
+  ResourceQuota oder LimitRange im Namespace muss das zulassen; eine Quota auf `limits.cpu` verlangt ein CPU-Limit
+  je Größe (`config.profiles.<größe>.resources.limits.cpu`).
 
   **Platte:** Der Scheduler reserviert nur den kleinen Request für ephemeral-storage. Eine Engine, die
-  Zwischenergebnisse auslagert, belegt auf der Platte des Nodes aber bis zu `max_temp_directory_size` (`default`
-  8 GiB, `large` 32 GiB). Die Nodes brauchen so viel freien Platz für jede Engine, die gleichzeitig auslagert;
+  Zwischenergebnisse auslagert, belegt auf der Platte des Nodes aber bis zu `max_temp_directory_size` (das Doppelte
+  des Speicher-Limits, bei `s` 8 GiB, bei `xl` 64 GiB). Die Nodes brauchen so viel freien Platz für jede Engine, die gleichzeitig auslagert;
   sonst läuft die Platte voll, und das Kubelet räumt Pods, auch fremde. Wer das ausschließen will, setzt den
   Request auf das Limit
   ([Plattenplatz für Auslagerungen](../deploy/kubernetes/README.md#plattenplatz-für-auslagerungen)).
@@ -298,7 +307,9 @@ config:
     maxEngines: 20               # an die Größe des Clusters anpassen
     maxEnginesPerUser: 4
   profiles:
-    large: null                  # entfernen, wenn eure Nodes keine 16 Gi frei haben
+    xl: null                     # entfernen, wenn eure Nodes keine 32 Gi frei haben
+    l:
+      maxEngines: 4              # höchstens 4 Engines der Größe l
 ```
 
 Eigene Registry statt `ghcr.io`:
@@ -309,14 +320,14 @@ image:
 imagePullSecrets:
   - name: registry
 config:
-  profiles:
-    default:
-      image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # Kopie von ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
-      imagePullSecrets: [{name: registry}]
-    large:
-      image: registry.example.com/duckdb-engine:2.0.0-1.2.3
-      imagePullSecrets: [{name: registry}]
+  profileDefaults:               # gilt für alle Größen
+    image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # Kopie von ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
+    imagePullSecrets: [{name: registry}]
 ```
+
+Weitere Werte eures Clusters für alle Engines (Service-Account, Labels, Annotationen, `nodeSelector`) gehören
+ebenfalls nach `config.profileDefaults`, in eure eigene Werte-Datei im eigenen Git
+([Werte erben](../deploy/kubernetes/README.md#werte-erben-profiledefaults-und-extends)).
 
 Das Gateway-Image bekommt in eurer Registry dasselbe Tag wie in `ghcr.io` (`image.tag` ist per Default die
 Version des Charts).
@@ -427,7 +438,7 @@ ATTACH 'quack:quackmux.example.com:9494' AS lake;
 * Die Datei ersetzt im Client das CA-Bundle des Systems, auch für S3 und `https://`-Dateien. Braucht der Client
   beides, beide Zertifikate in eine Datei:
   `cat /etc/ssl/certs/ca-certificates.crt ca.crt > bundle.crt`.
-* Optionen hängen an das Token, z. B. `'<token>?share_level=connection&profile=large'`.
+* Optionen hängen an das Token, z. B. `'<token>?share_level=connection&profile=l'`.
 * Clients im Cluster verbinden sich unter `quackmux.quackmux.svc.cluster.local:9494`, ohne `DISABLE_SSL`. Der Name
   muss dann im Zertifikat stehen (eigene CA), oder sie pinnen es. Mit einer öffentlichen CA über cert-manager taugt
   der Pin nicht: Jede Erneuerung ändert den Fingerprint, und nach dem nächsten Neustart des Gateways scheitern alle
@@ -543,8 +554,10 @@ Release Notes lesen, `VERSION` und damit `CHART` auf das neue Release setzen, da
 `-f meine-werte.yaml`. **Nie `--reuse-values`:** Neue Defaults des Charts kämen so nicht an. Die Engines ersetzt das
 Gateway schrittweise; bestehende Sessions laufen auf der alten Engine höchstens `engine.drainTimeout` (1 h) weiter.
 
-Wer das Engine-Image selbst setzt (`config.profiles.<name>.image`, etwa mit eigener Registry), hebt es dort vor dem
-Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen Wert nicht.
+Wer das Engine-Image selbst setzt (`config.profileDefaults.image` oder `config.profiles.<name>.image`, etwa mit
+eigener Registry), hebt es dort vor dem Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen
+Wert nicht. Beim Upgrade von 0.1.x auf die fünf Engine-Größen:
+[Übergang von `default` und `large`](../deploy/kubernetes/README.md#übergang-von-default-und-large).
 
 ### Zertifikat erneuert
 
@@ -731,8 +744,9 @@ Danach gelten die Schritte 9 bis 13 sinngemäß, mit diesen Unterschieden:
 * **Admin-Token:** aus eurer Datei `meine-umgebung/secrets/admin-token`; das Secret im Cluster trägt einen
   Hash-Suffix im Namen.
 * **Änderungen** (Benutzer, Konfiguration, neues Release): Dateien anpassen, dann `kubectl apply -k meine-umgebung`
-  statt `helm upgrade`. Für ein neues Release das Repository auf dessen Tag holen und in `config.yaml` die Images der
-  Profile (`profiles.<name>.image`) selbst nachziehen: Die eigene Kopie ändert kein Release.
+  statt `helm upgrade`. Für ein neues Release das Repository auf dessen Tag holen und in `config.yaml` das Image
+  der Engines (`profileDefaults.image`, oder `profiles.<name>.image`, wo ein Profil ein eigenes setzt) selbst
+  nachziehen: Die eigene Kopie ändert kein Release.
 * **Alte ConfigMaps und Secrets** mit Hash-Suffix bleiben für `kubectl rollout undo` stehen. Der Befehl aus
   Schritt 12 passt nicht, das Label `app.kubernetes.io/instance` setzt nur Helm
   ([Konfiguration ändern](../deploy/kubernetes/README.md#konfiguration-ändern)).

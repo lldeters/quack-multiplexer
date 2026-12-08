@@ -121,12 +121,20 @@ Originalen abweichen. Zwei Wege, sie zu ändern:
   config:
     limits:
       maxEngines: 80
+    profileDefaults:                                          # gilt für alle Engine-Größen
+      image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # eigene Registry
+      imagePullSecrets: [{name: registry}]
     profiles:
-      default:
-        image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # eigene Registry
-        imagePullSecrets: [{name: registry}]
-      large: null                                             # Profil entfernen
+      xl: null                                                # Größe entfernen
+      l:
+        maxEngines: 4                                         # höchstens 4 Engines der Größe l
   ```
+
+  Werte für alle Engines eures Clusters (Registry, Pull-Secrets, Service-Account, Labels, Annotationen,
+  Node-Auswahl) gehören nach `config.profileDefaults`, die Größen selbst (`xs` bis `xl`) bleiben die des Charts
+  ([Engine-Größen](../../kubernetes/README.md#engine-größen)). Ein `null` in `config` entfernt den Schlüssel aus der
+  Datei, bevor das Gateway sie liest: Ein Profil erbt den Wert dann wieder von `profileDefaults` oder seinem
+  `extends`. Einen geerbten Wert entfernt nur ein `null` in einer eigenen Datei (`configYaml`).
 
 * **`configYaml`: eine eigene, vollständige Datei** (wie `configMapGenerator` mit `behavior: replace`), auf die
   `config` dann noch angewendet wird:

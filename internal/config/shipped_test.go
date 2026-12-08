@@ -104,9 +104,9 @@ func TestShippedProfilesBoundTheirSpill(t *testing.T) {
 }
 
 // TestExampleShowsTheBaseValues checks the commented block of the reference
-// configuration that claims to show the settings of base's default profile.
+// configuration that claims to show the settings of base's size s.
 func TestExampleShowsTheBaseValues(t *testing.T) {
-	const marker = "# The values of the default profile in deploy/kubernetes/base:"
+	const marker = "# The values of the size s in deploy/kubernetes/base:"
 	data, err := os.ReadFile(exampleConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestExampleShowsTheBaseValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := base.Profiles["default"].Settings; !maps.Equal(shown.Settings, want) {
+	if want := base.Profiles["s"].Settings; !maps.Equal(shown.Settings, want) {
 		t.Errorf("%s shows the settings %v as base's, but %s has %v", exampleConfig, shown.Settings, baseConfig, want)
 	}
 }

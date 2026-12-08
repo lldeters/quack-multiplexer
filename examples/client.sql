@@ -8,7 +8,8 @@
 --       kubectl -n quackmux port-forward svc/quackmux 9494:9494
 --   * Konfiguration wie in deploy/kubernetes/base: Benutzer alice (Gruppe
 --     analytics) mit dem öffentlichen Beispiel-Token
---     'change-me-example-token-0000', Profile default und large.
+--     'change-me-example-token-0000', Engine-Größen xs, s (Default), m, l
+--     und xl.
 --   * Lokal mit examples/config.local.yaml (auth.mode=none) ist jedes Token
 --     gültig, der Benutzer kommt aus der Option user (siehe Abschnitt 7).
 --     Dort gibt es nur das Profil default und die Gruppe dev.
@@ -74,11 +75,11 @@ ATTACH 'quack:localhost:9494' AS privat;
 FROM privat.query('SELECT current_setting(''threads'') AS threads');
 DETACH privat;
 
--- 2b. Profil large (4 CPUs, 16 GiB; nur mit USER oder CONNECTION erlaubt).
+-- 2b. Größe l (4 CPUs, 16 GiB; nur mit USER oder CONNECTION erlaubt).
 --     Auskommentiert, weil der Pod einen entsprechend großen Node braucht.
 -- CREATE OR REPLACE SECRET quackmux (
 --     TYPE quack,
---     TOKEN 'change-me-example-token-0000?share_level=connection&profile=large',
+--     TOKEN 'change-me-example-token-0000?share_level=connection&profile=l',
 --     SCOPE 'quack:localhost:9494'
 -- );
 -- ATTACH 'quack:localhost:9494' AS gross;

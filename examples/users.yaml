@@ -6,7 +6,7 @@
 # Hash an existing token:        quackmux hash-token < FILE   (or: hash-token TOKEN)
 #
 # Clients send the token itself, optionally followed by options:
-#   change-me-example-token-0000?share_level=connection&profile=large
+#   change-me-example-token-0000?share_level=connection&profile=l
 # The file stores only the sha256 of the part before '?', so tokens must not
 # contain '?'. Every token may appear only once in the whole file.
 #

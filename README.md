@@ -30,7 +30,7 @@ eigenen Volume pro Benutzer, Gruppe oder Subdomain (`profiles.<name>.persistence
 Option über den Token. Das funktioniert mit jedem Client-Transport:
 
 ```sql
-CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=large',
+CREATE SECRET (TYPE quack, TOKEN 'mein-token?share_level=connection&profile=l',
                SCOPE 'quack:quackmux.example.com:9494');
 ```
 
@@ -46,11 +46,27 @@ CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com
 |---|---|---|
 | `share_level` | `X-Quackmux-Share-Level` | `connection`, `user`, `group`, `server` |
 | `subdomain` | `X-Quackmux-Subdomain` | `[a-z0-9-]`, max. 32 Zeichen (Default `default`) |
-| `profile` | `X-Quackmux-Profile` | ein in der Konfiguration definiertes Engine-Profil |
+| `profile` | `X-Quackmux-Profile` | ein in der Konfiguration definiertes Engine-Profil; in Kubernetes die Größen `xs`, `s` (Default), `m`, `l`, `xl` |
 | `group` | `X-Quackmux-Group` | Gruppe für `GROUP` (Default: erste Gruppe des Benutzers) |
 
 Welche Kombinationen ein Benutzer wählen darf, regeln Profile (`allowedShareLevels`, `allowedUsers`,
-`allowedGroups`) und `overrides` in der Konfiguration.
+`allowedGroups`, Grenzen wie `maxEnginesPerUser`) und `overrides` in der Konfiguration.
+
+### Engine-Größen
+
+Die Kubernetes-Konfiguration bringt fünf Größen als Profile mit; ohne Option gilt `s`:
+
+| Größe | CPU | Speicher | `memory_limit` | Auslagerung | Share-Levels |
+|---|---|---|---|---|---|
+| `xs` | 0,5 | 2 Gi | 1.5GB | 4 GiB | alle |
+| `s` | 1 | 4 Gi | 3GB | 8 GiB | alle |
+| `m` | 2 | 8 Gi | 6GB | 16 GiB | alle |
+| `l` | 4 | 16 Gi | 12GB | 32 GiB | `user`, `connection`; höchstens 2 pro Benutzer |
+| `xl` | 8 | 32 Gi | 24GB | 64 GiB | `user`, `connection`; höchstens 1 pro Benutzer |
+
+Mit `s` anfangen; die nächste Größe lohnt sich, wenn Queries viel auslagern oder an der Grenze der Auslagerung
+scheitern. Jede Größe ist eine eigene Engine. Werte, Regeln, Grenzen pro Größe und die Vererbung zwischen Profilen
+(`profileDefaults`, `extends`): [deploy/kubernetes/README.md](deploy/kubernetes/README.md#engine-größen).
 
 ## Session-Management
 
