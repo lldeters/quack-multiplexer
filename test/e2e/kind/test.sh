@@ -999,6 +999,42 @@ scenario_gateway_deadline() {
 	terminate_engine "$e" || return 1
 }
 
+# k12: loop protection. A session makes its USER engine attach the gateway
+# with the same token, which would route the engine to itself. The engine pod
+# carries QUACK_CLIENT_ID (set at launch, outside the spec hash), so the
+# gateway refuses the connection before it authenticates it: the engine holds
+# no session to itself and lists its tables once.
+scenario_loop() {
+	local user=e2e-kate-$RUN_ID e id before after uri=quack:$SVC.$NS.svc:$SVC_PORT log=$E2E_WORK/k12.log
+	before=$(metric_sum "$ADMIN_URL" quackmux_connect_failures_total 'reason="loop"')
+	open_client k12 "$user" user || return 1
+	e=$(engine_of "$user")
+	[ -n "$e" ] || {
+		bad "no engine for $user"
+		return 1
+	}
+	id=$(kctl -n "$NS" get pod "$e" -o jsonpath='{.spec.containers[?(@.name=="engine")].env[?(@.name=="QUACK_CLIENT_ID")].value}')
+	expect_eq "$id" "quackmux-engine:$e" "engine pod $e carries QUACK_CLIENT_ID" || return 1
+	session_send k12 "CREATE TABLE remote.e2e_loop AS SELECT 1 AS x;
+FROM remote.query('CREATE SECRET e2e_loop (TYPE quack, TOKEN ''e2e?user=$user&share_level=user'', SCOPE ''$uri'')');
+FROM remote.query('ATTACH ''$uri'' AS gw (DISABLE_SSL true)');
+SELECT 'k12-inner=done' AS result;" || return 1
+	session_wait k12 'k12-inner=done' 120 '' || return 1
+	expect_output "$log" 'connections from quackmux engines are refused' "the gateway refuses the ATTACH of the engine with the loop message" || return 1
+	after=$(metric_sum "$ADMIN_URL" quackmux_connect_failures_total 'reason="loop"')
+	expect_ge "$after" $((before + 1)) "quackmux_connect_failures_total{reason=\"loop\"} counted it ($before -> $after)" || return 1
+	expect_sessions "$ADMIN_URL" "$user" 1 "the engine holds no session to itself (only the client's)" || return 1
+	session_send k12 "FROM remote.query('DROP SECRET e2e_loop');
+SELECT 'k12-tables=' || CAST(count(*) AS VARCHAR) AS result FROM remote.query('SELECT * FROM duckdb_tables() WHERE table_name = ''e2e_loop''');" || return 1
+	session_wait k12 'k12-tables=' 60 || return 1
+	expect_output "$log" 'k12-tables=1' "the engine lists its table once" || return 1
+	# The refused ATTACH failed, so the client exits with status 1.
+	close_client k12 errors-expected || return 1
+	wait_for 30 "the session of $user to close" session_count_is "$ADMIN_URL" "$user" 0 || return 1
+	ok "no session of $user is left"
+	terminate_engine "$e" || return 1
+}
+
 # cleanup_volumes deletes the claims of this run's users (their keys contain
 # the run id; a long name may be cut short); claims of engines that still stop
 # are deleted once they are gone.
@@ -1052,5 +1088,6 @@ run_scenario k8 "persistence: the admin API lists and deletes data volumes" scen
 run_scenario k9 "engine sizes: settings, inherited resources and profile limits" scenario_sizes
 run_scenario k10 "resetOnIdle: an idle engine detaches what sessions attached, also after a gateway restart" scenario_reset
 run_scenario k11 "gateway deadline: renewed while the gateway runs, the engine stops itself without one" scenario_gateway_deadline
+run_scenario k12 "loop protection: an engine that attaches the gateway is refused" scenario_loop
 
 summary "kind e2e" || exit 1

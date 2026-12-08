@@ -82,6 +82,7 @@ func TestEngineEnv(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin", "=C:=C:\\work", "QUACKMUX_SESSION_KEY=secret", "quackmux_admin_token=x",
 		"QUACK_TOKEN=gateway-token", "Quack_Token=other", "HOME=/home/dev", "QUACKMUXER=keep",
+		"QUACK_CLIENT_ID=gateway-client",
 	}
 	req := engine.LaunchRequest{
 		ID:          "proc-user-alice-abcde",
@@ -92,6 +93,7 @@ func TestEngineEnv(t *testing.T) {
 			{Name: "AWS_REGION", Value: "eu-central-1"},
 			{Name: "FROM_SECRET", ValueFrom: &corev1.EnvVarSource{}},
 			{Name: "QUACK_TOKEN", Value: "override"},
+			{Name: "quack_client_id", Value: "override"},
 			{Name: "Quackmux_Port", Value: "1"},
 			{Name: "", Value: "nameless"},
 			{Name: "A=B", Value: "x"},
@@ -104,11 +106,12 @@ func TestEngineEnv(t *testing.T) {
 		"QUACK_TOKEN=engine-token", "QUACKMUX_DATABASE=lake.db", "QUACKMUX_PORT=19501",
 		"QUACKMUX_ENGINE_ID=proc-user-alice-abcde", "QUACKMUX_SHARE_LEVEL=USER", "QUACKMUX_OWNER=alice",
 		"QUACKMUX_SUBDOMAIN=etl", "QUACKMUX_PROFILE=large",
+		"QUACK_CLIENT_ID=quackmux-engine:proc-user-alice-abcde",
 	}
 	if !slices.Equal(env, want) {
 		t.Fatalf("env:\n%q\nwant:\n%q", env, want)
 	}
-	if !slices.Equal(skipped, []string{"FROM_SECRET", "QUACK_TOKEN", "Quackmux_Port", "", "A=B"}) {
+	if !slices.Equal(skipped, []string{"FROM_SECRET", "QUACK_TOKEN", "quack_client_id", "Quackmux_Port", "", "A=B"}) {
 		t.Fatalf("skipped %q", skipped)
 	}
 	// Without a base the gateway's environment is used.
@@ -122,6 +125,9 @@ func TestEngineEnv(t *testing.T) {
 	}
 	if _, ok := envValue(env, "PATH"); !ok {
 		t.Fatal("PATH must be inherited")
+	}
+	if id, ok := envValue(env, engine.EnvQuackClientID); !ok || id != engine.ClientID(req.ID) {
+		t.Fatalf("client id %q, %v", id, ok)
 	}
 }
 

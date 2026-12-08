@@ -23,6 +23,12 @@
 # (images/engine/README.md):
 #   QUACKMUX_INIT_SQL=".read /usr/local/share/quackmux/authorize.sql"
 #   QUACKMUX_POST_START_SQL="SET enable_external_access = false; SET lock_configuration = true;"
+# Loop protection: give every engine QUACK_CLIENT_ID=quackmux-engine:<name>
+# in its environment (the name below; DuckDB reads it when it loads the quack
+# extension). The gateway then refuses the connections the engine makes: a
+# session that attaches the gateway from its engine would otherwise be routed
+# back to an engine, often to itself (deploy/kubernetes/README.md, "Engines,
+# die ein Gateway anhängen").
 
 server:
   listen: ":9494"

@@ -81,7 +81,7 @@ func databaseArg(db string) string {
 // harm.
 func reservedEnv(name string) bool {
 	upper := strings.ToUpper(name)
-	return upper == engine.EnvToken || strings.HasPrefix(upper, "QUACKMUX_")
+	return upper == engine.EnvToken || upper == engine.EnvQuackClientID || strings.HasPrefix(upper, "QUACKMUX_")
 }
 
 // engineEnv returns the environment of an engine process: base (the
@@ -117,6 +117,8 @@ func engineEnv(base []string, req engine.LaunchRequest, database string, port in
 		engine.EnvOwner+"="+req.Key.Owner,
 		engine.EnvSubdomain+"="+req.Key.Subdomain,
 		engine.EnvProfile+"="+req.ProfileName,
+		// Marks connections from the engine (loop protection).
+		engine.EnvQuackClientID+"="+engine.ClientID(req.ID),
 	)
 	return env, skipped
 }

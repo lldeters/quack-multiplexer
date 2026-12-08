@@ -304,7 +304,7 @@ var contractEnvNames = map[string]bool{
 	engine.EnvToken: true, engine.EnvDatabase: true, engine.EnvInitSQL: true, engine.EnvPort: true,
 	engine.EnvEngineID: true, engine.EnvShareLevel: true, engine.EnvOwner: true, engine.EnvSubdomain: true,
 	engine.EnvProfile: true, engine.EnvStopTimeout: true, engine.EnvPostStartSQL: true, homeEnv: true,
-	engine.EnvGatewayDeadlineFile: true,
+	engine.EnvGatewayDeadlineFile: true, engine.EnvQuackClientID: true,
 }
 
 // stopGraceReserve is the part of the pod's grace period left to the
@@ -368,6 +368,15 @@ func (r *renderer) env(base []corev1.EnvVar, in podInput) []corev1.EnvVar {
 		}
 	}
 	return out
+}
+
+// setClientID gives the engine container of a pod about to be launched the
+// client_id that marks connections from the engine (engine.ClientIDPrefix,
+// loop protection). It is outside the spec hash, like the gateway deadline:
+// a gateway that introduces it replaces no running engines.
+func setClientID(pod *corev1.Pod, id string) {
+	c := &pod.Spec.Containers[engineContainer(&pod.Spec)]
+	c.Env = append(c.Env, literalEnv(engine.EnvQuackClientID, engine.ClientID(id)))
 }
 
 // literalEnv is an environment variable with a literal value, escaped

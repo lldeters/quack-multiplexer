@@ -472,8 +472,9 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 		ProfileName: req.ProfileName, Profile: req.Profile, SpecHash: hash,
 	})
 	// Outside the spec hash: changing engine.gatewayTimeout never replaces
-	// engines (deadline.go).
+	// engines (deadline.go), and neither does the client_id.
 	p.armDeadline(pod, req.ProfileName, p.now())
+	setClientID(pod, req.ID)
 	secret := p.secret(req.ID, req.Token, req.Profile)
 	secrets := p.client.CoreV1().Secrets(p.namespace)
 	if req.Profile.Persistence != nil {
@@ -998,9 +999,13 @@ func (p *Provider) watchError(_ context.Context, _ *cache.Reflector, err error) 
 	}
 }
 
-// stripManagedFields drops managed fields from cached pods (memory).
+// stripManagedFields drops managed fields from cached pods (memory). It only
+// writes when there is something to drop: the fake clientset of the tests
+// hands its stored objects to new watches without copying them (client-go
+// v0.37 testing.tracker.Watch), and an unconditional write races with its
+// Get.
 func stripManagedFields(obj any) (any, error) {
-	if pod, ok := obj.(*corev1.Pod); ok {
+	if pod, ok := obj.(*corev1.Pod); ok && pod.ManagedFields != nil {
 		pod.ManagedFields = nil
 	}
 	return obj, nil
