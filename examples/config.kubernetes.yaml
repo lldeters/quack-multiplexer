@@ -553,6 +553,15 @@ profiles:
     # shape the pod: changing it does not replace running engines.
     queryTimeout: null
     # queryTimeout: 30m
+    # Once the last session of a USER, GROUP or SERVER engine ended, detach
+    # the databases that sessions attached (a lazily attached Iceberg
+    # catalog breaks every later Quack ATTACH; see deploy/kubernetes/
+    # README.md, "Kataloge, die Sessions anhängen"). The gateway lists the
+    # databases of each new engine (pod annotation
+    # quackmux.io/baseline-databases) and terminates an engine whose reset
+    # fails. Providers kubernetes and process. A gateway policy that does
+    # not shape the pod.
+    resetOnIdle: false
 
     # Kubernetes pod shaping (provider kubernetes only).
     # Resources of the engine container. Keep settings.memory_limit below

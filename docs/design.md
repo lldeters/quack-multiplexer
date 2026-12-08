@@ -223,6 +223,21 @@ höchstens ~140 Zeichen und lehnt alles ab, was länger würde.
   dafür sofort. Starten, dafür beenden und warten darf nur ein Gateway mit frischer Lease (Abschnitt 6). All das
   gilt für Engines, die das Volume nutzen; Engines des Profils ohne Volume (vor dem Einschalten von
   `persistence` gestartet) nehmen keine Sessions an und werden gedrained wie veraltete Engines anderer Profile.
+* `profiles.<name>.resetOnIdle` (Default aus; Provider `kubernetes` und `process`): Ein `ATTACH` gilt für die ganze
+  Engine, und ein lazy angehängter Iceberg-Katalog lässt jedes spätere Quack-`ATTACH` scheitern
+  (`Type with name UNKNOWN does not exist`). Mit `resetOnIdle` listet das Gateway die Datenbanken einer USER-,
+  GROUP- oder SERVER-Engine, sobald der Provider sie bereit meldet (`SELECT database_name FROM duckdb_databases()`
+  über eine eigene Verbindung mit dem Engine-Token, drei Versuche, sonst FAILED), schreibt die Liste als
+  Pod-Annotation `quackmux.io/baseline-databases` und setzt die Engine erst dann auf READY. Sinkt die Zahl der
+  Sessions auf 0, ohne Reservierung und laufende Requests, und hatte die Engine seit dem letzten Zurücksetzen eine
+  Session, löst das Gateway jede Datenbank, die nicht im Ausgangsstand steht (`DETACH DATABASE IF EXISTS`), und
+  prüft mit einem zweiten Listing (höchstens 1 min). Neue Sessions der Engine warten so lange. Scheitert das, oder
+  fehlt eine Datenbank des Ausgangsstands, wird die Engine beendet. Wiedergefundene Engines (Abschnitt 6) setzt
+  das Gateway frühestens nach `recoveryGrace` zurück; ohne Annotation beendet es sie nach ihrer letzten Session.
+  Das Zurücksetzen startet `DetachSession`, also bevor das `DISCONNECT` der letzten Session an die Engine geht;
+  das `DETACH` stört diese Verbindung nicht. Parallele Sessions, Secrets, Einstellungen und Tabellen in der
+  Engine-Datenbank deckt es nicht ab (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge, die Sessions
+  anhängen“).
 * Pod-Ereignisse kommen über einen Informer: Ready, Failed, gelöscht, `ImagePullBackOff` usw. Wird ein Pod extern
   gelöscht oder stürzt er ab, gehen seine Sessions auf CLOSED („engine terminated“). Folge-Requests bekommen
   `must_invalidate`.
@@ -636,13 +651,16 @@ Weitere Provider:
 * Das Gateway prüft kein SQL. Autorisierung innerhalb geteilter Engines bleibt Sache der Engine (Init-SQL,
   Rechte der angehängten Daten) oder der Wahl des Share-Levels. Das Engine-Image bringt dafür ein Makro für
   `quack_authorization_function` mit, eine Sperrliste über den SQL-Text. Das Gateway selbst sendet außer
-  Handshake, Heartbeats, `DISCONNECT` und `CANCEL` nur eine Anfrage: das Listing der Verbindungen einer Engine
-  nach einer Übernahme (Abschnitt 6).
+  Handshake, Heartbeats, `DISCONNECT` und `CANCEL` nur wenige feste Anfragen: das Listing der Verbindungen einer
+  Engine nach einer Übernahme (Abschnitt 6) und, mit `resetOnIdle` (5.2), das Listing ihrer Datenbanken und
+  `DETACH DATABASE IF EXISTS "…"`.
 * Das Makro gehärteter Engines kann das Gateway nicht von Clients unterscheiden: Es bekommt nur Verbindungs-ID
   und SQL-Text, die IDs vergibt der Server, und das Gateway meldet sich mit demselben Engine-Token an wie die
   Sessions, die es weiterreicht. Einen Kanal, den das Makro prüfen und den kein Client nachspielen kann, bietet
   das Protokoll nicht; jede Ausnahme im Makro gilt für alle Sessions. Das Makro `quackmux_authorize` lehnt das
-  Listing deshalb ab, und gehärtete Engines räumt das Gateway nicht auf. Die Variante `quackmux_authorize_listing`
+  Listing der Verbindungen deshalb ab, und gehärtete Engines räumt das Gateway nicht auf. Das Listing der
+  Datenbanken (`resetOnIdle`) lässt es durch, denn die Namen der Datenbanken sieht jede Session ohnehin; `DETACH`
+  lehnt es ab wie `ATTACH`, so dass Sessions dort nichts anhängen, was das Gateway lösen müsste. Die Variante `quackmux_authorize_listing`
   (ein `SET` im Init-SQL) lässt genau einen festen Text durch, der nur die IDs liest
   (`SELECT connection_id FROM quack_active_connections()`, nie die Spalte `query` mit dem SQL anderer Sessions),
   als Vergleich des ganzen Texts Byte für Byte (`COLLATE c`, auch unter einer anderen `default_collation`). Jede

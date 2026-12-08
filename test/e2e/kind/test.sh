@@ -2,8 +2,9 @@
 #
 # End-to-end scenarios against the kind cluster prepared by setup.sh: engine
 # pods per share level, the loss of an engine pod, a gateway restart, engines
-# with a data volume per key (persistent profile) and an engine size with its
-# limits (profile sized), all with real DuckDB 2.0 clients (see ../README.md).
+# with a data volume per key (persistent profile), an engine size with its
+# limits (profile sized) and an engine that is reset when idle (profile
+# resettable), all with real DuckDB 2.0 clients (see ../README.md).
 #
 #   bash test/e2e/kind/test.sh
 #
@@ -24,6 +25,8 @@
 #                      engine pod (default 180)
 #   POD_GONE_TIMEOUT   seconds a CONNECTION engine pod may need to disappear
 #                      after DETACH (default 30)
+#   RECOVERY_GRACE     engine.recoveryGrace of the gateway in seconds (default
+#                      180, as in the dev overlay; k10 waits for it)
 #   KEEP_CLIENT=1      keep the client pod after the run
 set -euo pipefail
 # shellcheck source=env.sh
@@ -297,7 +300,7 @@ $(probe_sql k3_l1-reattached)" || return 1
 # the meantime, which the DuckDB client tolerates.)
 scenario_gateway_restart() {
 	local user=e2e-dave-$RUN_ID info=$E2E_WORK/k4_info.json list=$E2E_WORK/k4_sessions.json
-	local log=$E2E_WORK/k4_r1.log before=$E2E_WORK/k4.before started_before started_after old_pods p engine_pod attempt=1
+	local log=$E2E_WORK/k4_r1.log before=$E2E_WORK/k4.before started_before started_after engine_pod attempt=1
 	engine_pods >"$before" || {
 		bad "cannot list the engine pods"
 		return 1
@@ -308,18 +311,7 @@ scenario_gateway_restart() {
 	expect_sessions "$ADMIN_URL" "$user" 1 "the gateway lists the session" || return 1
 	api GET "$ADMIN_URL" /api/v1/info "$info"
 	started_before=$(json_value "$info" startedAt)
-	old_pods=$(gateway_pods) || {
-		bad "cannot list the gateway pods"
-		return 1
-	}
-	# shellcheck disable=SC2086 # one pod name per word
-	say "  kubectl rollout restart deployment/$DEPLOY (pods: $(printf '%s ' $old_pods))"
-	kctl -n "$NS" rollout restart "deployment/$DEPLOY" >/dev/null || return 1
-	kctl -n "$NS" rollout status "deployment/$DEPLOY" --timeout=180s || return 1
-	for p in $old_pods; do
-		wait_for 120 "old gateway pod $p to terminate" pod_gone "$p" || return 1
-	done
-	pf_start || return 1
+	restart_gateway || return 1
 	api GET "$ADMIN_URL" /api/v1/info "$info"
 	started_after=$(json_value "$info" startedAt)
 	if [ -z "$started_after" ] || [ "$started_after" = "$started_before" ]; then
@@ -385,6 +377,24 @@ engine_of() {
 engine_message_has() {
 	api GET "$ADMIN_URL" "/api/v1/engines/$1" "$E2E_WORK/engine-message.json"
 	grep -qF -- "$2" "$E2E_WORK/engine-message.json"
+}
+
+# restart_gateway runs "kubectl rollout restart" on the gateway, waits until
+# the old pods are gone and restarts the port-forward.
+restart_gateway() {
+	local old_pods p
+	old_pods=$(gateway_pods) || {
+		bad "cannot list the gateway pods"
+		return 1
+	}
+	# shellcheck disable=SC2086 # one pod name per word
+	say "  kubectl rollout restart deployment/$DEPLOY (pods: $(printf '%s ' $old_pods))"
+	kctl -n "$NS" rollout restart "deployment/$DEPLOY" >/dev/null || return 1
+	kctl -n "$NS" rollout status "deployment/$DEPLOY" --timeout=180s || return 1
+	for p in $old_pods; do
+		wait_for 120 "old gateway pod $p to terminate" pod_gone "$p" || return 1
+	done
+	pf_start
 }
 
 # set_gateway_config NAME points the gateway at ConfigMap NAME, waits for the
@@ -753,6 +763,119 @@ SELECT 'k9_c-done' AS result;" || return 1
 	terminate_engine "$e" || return 1
 }
 
+# databases_sql ID prints a query that lists the databases of the engine,
+# sorted, as ID-databases=a,b,c.
+databases_sql() {
+	printf "SELECT '%s-databases=' || string_agg(database_name, ',' ORDER BY database_name) AS result FROM remote.query('SELECT database_name FROM duckdb_databases()');\n" "$1"
+}
+
+# expect_databases ID LIST DESCRIPTION: the engine of session ID has exactly
+# the databases LIST (sorted, comma separated).
+expect_databases() {
+	local out
+	session_send "$1" "$(databases_sql "$1")" || return 1
+	session_wait "$1" "$1-databases=" 60 || return 1
+	out=$(session_output "$1")
+	case $out in
+	*"$1-databases=$2"$'\n'* | *"$1-databases=$2") ok "$3" ;;
+	*)
+		bad "$3: the engine lists other databases than $2:"
+		printf '%s\n' "$out" | indent
+		return 1
+		;;
+	esac
+}
+
+# attach_extra_sql ID NAME prints a query that attaches the in-memory database
+# NAME on the engine (remote.query runs both statements there) and prints
+# ID-attached=ok.
+attach_extra_sql() {
+	printf "SELECT '%s-attached=' || x AS result FROM remote.query('ATTACH '':memory:'' AS %s; SELECT ''ok'' AS x');\n" "$1" "$2"
+}
+
+# resets_at_least N RESULT succeeds once quackmux_engine_resets_total of the
+# profile resettable with RESULT is at least N.
+resets_at_least() {
+	local n
+	n=$(metric_sum "$ADMIN_URL" quackmux_engine_resets_total 'profile="resettable"' "result=\"$2\"") || return 1
+	[ "$n" -ge "$1" ]
+}
+
+# k10: an engine of profile resettable (resetOnIdle; its init SQL attaches
+# e2e_init) records the databases it starts with in the pod annotation
+# quackmux.io/baseline-databases. While a session is open, nothing is
+# detached; once the last session ends, the gateway detaches what sessions
+# attached, and the next session uses the same engine without it. After a
+# gateway restart the new gateway reads the baseline from the annotation and,
+# once engine.recoveryGrace has passed, resets the engine again.
+scenario_reset() {
+	local user=e2e-judy-$RUN_ID e base detached unknown started view=$E2E_WORK/k10_engine.json
+	local grace=${RECOVERY_GRACE:-180}
+	open_client k10_a "$user" user profile=resettable || return 1
+	e=$(engine_of "$user")
+	[ -n "$e" ] || {
+		bad "no engine for $user"
+		return 1
+	}
+	base=$(kctl -n "$NS" get pod "$e" -o jsonpath='{.metadata.annotations.quackmux\.io/baseline-databases}')
+	case $base in
+	*'"e2e_init"'*) ok "engine $e records the databases it started with: $base" ;;
+	*)
+		bad "engine $e has the baseline annotation '$base', want one with e2e_init"
+		return 1
+		;;
+	esac
+	session_send k10_a "$(attach_extra_sql k10_a e2e_extra)" || return 1
+	session_wait k10_a 'k10_a-attached=ok' 60 || return 1
+	detached=$(metric_sum "$ADMIN_URL" quackmux_engine_resets_total 'profile="resettable"' 'result="detached"')
+	open_client k10_b "$user" user profile=resettable || return 1
+	expect_eq "$(engine_of "$user")" "$e" "a second session of $user uses engine $e" || return 1
+	expect_databases k10_b e2e_extra,e2e_init,memory,system,temp \
+		"the second session sees e2e_extra, which the first one attached" || return 1
+	close_client k10_b || return 1
+	sleep 6 # a check interval of the dev overlay (engine.checkInterval 5s)
+	expect_databases k10_a e2e_extra,e2e_init,memory,system,temp \
+		"nothing is detached while a session of the engine is open" || return 1
+	close_client k10_a || return 1
+	wait_for 60 "the reset of engine $e (quackmux_engine_resets_total result detached)" \
+		resets_at_least $((detached + 1)) detached || return 1
+	ok "the gateway reset engine $e after its last session ended"
+	open_client k10_c "$user" user profile=resettable || return 1
+	expect_eq "$(engine_of "$user")" "$e" "the next session uses the same engine $e" || return 1
+	expect_databases k10_c e2e_init,memory,system,temp \
+		"e2e_extra is gone, e2e_init of the init SQL and the engine's own databases stay" || return 1
+	close_client k10_c || return 1
+
+	# The baseline survives a gateway restart.
+	restart_gateway || return 1
+	started=$(now)
+	api GET "$ADMIN_URL" "/api/v1/engines/$e" "$view"
+	if [ "$HTTP_STATUS" != 200 ] || ! grep -qF '"e2e_init"' "$view"; then
+		bad "the new gateway does not show the baseline of engine $e (HTTP $HTTP_STATUS)"
+		indent "$view"
+		return 1
+	fi
+	ok "the new gateway read the baseline of engine $e from its annotation"
+	open_client k10_d "$user" user profile=resettable || return 1
+	expect_eq "$(engine_of "$user")" "$e" "after the restart, $user uses engine $e again" || return 1
+	session_send k10_d "$(attach_extra_sql k10_d e2e_extra2)" || return 1
+	session_wait k10_d 'k10_d-attached=ok' 60 || return 1
+	close_client k10_d || return 1
+	# The new gateway resets the engines it found only after the recovery
+	# grace (180s in the dev overlay), measured from its start.
+	wait_for $((grace - ($(now) - started) + 60)) \
+		"the reset of engine $e by the new gateway (after engine.recoveryGrace)" \
+		resets_at_least 1 detached || return 1
+	unknown=$(metric_sum "$ADMIN_URL" quackmux_engine_resets_total 'profile="resettable"' 'result="unknown_baseline"')
+	expect_eq "$unknown" 0 "the new gateway knew the baseline (no reset with result unknown_baseline)" || return 1
+	open_client k10_e "$user" user profile=resettable || return 1
+	expect_eq "$(engine_of "$user")" "$e" "the next session still uses engine $e" || return 1
+	expect_databases k10_e e2e_init,memory,system,temp \
+		"after the restart, the new gateway detached e2e_extra2 and kept e2e_init" || return 1
+	close_client k10_e || return 1
+	terminate_engine "$e" || return 1
+}
+
 # cleanup_volumes deletes the claims of this run's users (their keys contain
 # the run id; a long name may be cut short); claims of engines that still stop
 # are deleted once they are gone.
@@ -804,5 +927,6 @@ run_scenario k6 "persistence: two users get two claims" scenario_persistent_user
 run_scenario k7 "persistence: a profile change replaces the engine without overlap" scenario_persistent_replace
 run_scenario k8 "persistence: the admin API lists and deletes data volumes" scenario_volume_admin
 run_scenario k9 "engine sizes: settings, inherited resources and profile limits" scenario_sizes
+run_scenario k10 "resetOnIdle: an idle engine detaches what sessions attached, also after a gateway restart" scenario_reset
 
 summary "kind e2e" || exit 1

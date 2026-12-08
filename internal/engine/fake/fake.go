@@ -6,6 +6,7 @@ package fake
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,11 @@ type Provider struct {
 	// Permanent makes the provider behave like the static provider: it
 	// cannot launch, and Terminate keeps the engine.
 	Permanent bool
+	// FailRecord makes RecordBaseline fail with this error.
+	FailRecord error
+	// OnLaunch, if set, prepares the server of every launched engine before
+	// it becomes ready (databases of its init SQL, scripted failures).
+	OnLaunch func(id string, srv *quacktest.Server)
 
 	mu        sync.Mutex
 	instances map[string]*entry
@@ -135,6 +141,9 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 	}
 	p.launches.Add(1)
 	srv := quacktest.NewServer(req.Token)
+	if p.OnLaunch != nil {
+		p.OnLaunch(req.ID, srv)
+	}
 	inst := engine.Instance{
 		ID: req.ID, Key: req.Key, Warm: req.Warm, ProfileName: req.ProfileName, SpecHash: req.SpecHash,
 		Phase: engine.PhaseStarting, Token: req.Token, User: req.User, CreatedAt: time.Now(),
@@ -246,6 +255,24 @@ func (p *Provider) Crash(id string) {
 	gone := e.inst
 	gone.Phase, gone.Message = engine.PhaseGone, "crashed"
 	p.events <- gone
+}
+
+var _ engine.BaselineRecorder = (*Provider)(nil)
+
+// RecordBaseline implements engine.BaselineRecorder: the instance carries
+// the databases from now on, also to a provider that adopts it.
+func (p *Provider) RecordBaseline(_ context.Context, id string, databases []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.FailRecord != nil {
+		return p.FailRecord
+	}
+	e := p.instances[id]
+	if e == nil {
+		return fmt.Errorf("fake: no engine %s", id)
+	}
+	e.inst.Baseline = slices.Clone(databases)
+	return nil
 }
 
 // Adopt hands an existing instance (as if found at start-up) to the provider.

@@ -121,7 +121,7 @@ HTTP).
 
 ```bash
 bash test/e2e/kind/setup.sh      # Cluster "quackmux", Images bauen und laden, Overlay dev ausrollen
-bash test/e2e/kind/test.sh       # Szenarien k1–k9 (beliebig oft wiederholbar, etwa 6 min)
+bash test/e2e/kind/test.sh       # Szenarien k1–k10 (beliebig oft wiederholbar, etwa 10 min)
 bash test/e2e/kind/ha.sh         # Hochverfügbarkeit: Szenarien h1–h6 mit overlays/ha
 bash test/e2e/kind/helm.sh       # Helm-Chart: Szenarien i–d im Namespace quackmux-helm (etwa 2 min)
 bash test/e2e/kind/teardown.sh   # Cluster löschen
@@ -154,6 +154,7 @@ neue Benutzernamen mit der Run-ID und beendet die Engines, die er gestartet hat,
 | k7 | Das Profil `persistent` wird geändert (eine neue ConfigMap mit zusätzlichem Label, Rollout des Gateways). Eine zweite Session kommt hinzu, danach enden beide; dann attacht eine dritte. | Die veraltete Engine nimmt weiter Sessions an (`replacement pending`, zwei Sessions), statt neben einer Nachfolgerin zu laufen. Sie endet, sobald sie idle ist (nach `engine.recoveryGrace` des neu gestarteten Gateways, daher dauert k7 etwa fünf Minuten); erst dann startet die Nachfolgerin, mit demselben Claim und denselben Daten. Der Watch sieht nie zwei Pods des Schlüssels. Danach stellt das Skript die Konfiguration wieder her. |
 | k8 | `GET /api/v1/volumes?owner=…`, `DELETE /api/v1/volumes/{name}` mit laufender Engine, mit einem Debug-Pod, der den Claim mountet, und ohne beides | Die Admin-API listet den Claim mit seiner Engine. Sie lehnt das Löschen ab (409), solange die Engine existiert und solange ein anderer Pod den Claim mountet (das Gateway fragt dafür die Kubernetes-API, nicht seine Registry), und löscht ihn danach (202). |
 | k9 | Eine Session mit `profile=sized` fragt `threads` und `memory_limit` ihrer Engine ab. Eine zweite Session desselben Benutzers wählt `profile=sized&subdomain=other`, eine dritte `profile=sized` mit `share_level=group`. | Die Engine einer Größe läuft mit deren Einstellungen (`threads` 2, `memory_limit` 572.2 MiB für `600MB`), trägt das Label `quackmux.io/profile=sized` und erbt `limits.memory` 1Gi über `extends`, ohne das CPU-Limit, das die Größe mit `null` entfernt. Eine zweite Engine desselben Benutzers lehnt das Gateway ab („engine limit reached for profile sized“, `profiles.sized.maxEnginesPerUser`), ebenso das Share-Level `GROUP` („does not allow share level GROUP“). |
+| k10 | Eine Session mit `profile=resettable` (`resetOnIdle`, das `initSQL` hängt `e2e_init` an) hängt über `remote.query` `e2e_extra` an; eine zweite Session desselben Benutzers kommt hinzu und geht; dann enden alle, und eine dritte attacht. Danach `kubectl rollout restart` des Gateways, eine Session hängt `e2e_extra2` an und endet. | Die Engine trägt ihren Ausgangsstand in der Annotation `quackmux.io/baseline-databases` (mit `e2e_init`). Die zweite Session sieht `e2e_extra`, und solange die erste offen ist, bleibt es. Nach der letzten Session zählt `quackmux_engine_resets_total{result="detached"}` hoch, die dritte Session landet auf derselben Engine und sieht nur `e2e_init`, `memory`, `system` und `temp`. Das neue Gateway zeigt den Ausgangsstand in der Admin-API, setzt die Engine nach `engine.recoveryGrace` zurück (daher dauert k10 etwa vier Minuten) und beendet sie nicht (`unknown_baseline` bleibt 0). |
 
 Anforderungen an das Overlay (das Dev-Overlay erfüllt sie): `auth.mode: none`, ein gemeinsamer Session-Key
 (`server.sessionKeyFile` oder `QUACKMUX_SESSION_KEY`, sonst scheitert k4 mit „Invalid connection id“), ein Service mit
@@ -164,7 +165,9 @@ Gateway-Konfiguration im Volume `config` des Deployments (k7 tauscht sie aus) un
 `ReadWriteOncePod` kann (in kind: `standard`, local-path). Ohne Default-StorageClass bricht `test.sh` gleich zu Beginn
 ab. Für k9 ein Profil `sized`, das von einem Profil mit `resources.limits.memory: 1Gi` erbt (`extends`) und
 `resources.limits.cpu: null`, `threads: "2"`, `memory_limit: 600MB`, `maxEnginesPerUser: 1` und
-`allowedShareLevels: [USER, CONNECTION]` setzt.
+`allowedShareLevels: [USER, CONNECTION]` setzt. Für k10 ein Profil `resettable` mit `resetOnIdle: true`, dem
+Share-Level `USER` und `ATTACH ':memory:' AS e2e_init` im `initSQL`; `RECOVERY_GRACE` nennt `engine.recoveryGrace` in
+Sekunden, wenn es nicht 180 ist.
 
 | Variable | Default | Bedeutung |
 |---|---|---|

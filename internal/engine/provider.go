@@ -54,6 +54,9 @@ type Instance struct {
 	// profile fell due, as recorded on the instance (see
 	// ReplacementRecorder); zero if it did not.
 	ReplaceDue time.Time
+	// Baseline lists the databases the engine had when it became ready, as
+	// recorded on the instance (see BaselineRecorder); nil if none was.
+	Baseline []string
 }
 
 // LaunchRequest asks a provider to start an engine.

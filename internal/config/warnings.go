@@ -19,6 +19,11 @@ func (c *Config) Warnings() []string {
 	sort.Strings(names)
 	for _, name := range names {
 		warnings = append(warnings, profileLimitWarnings(name, c.Profiles[name])...)
+		if p := c.Profiles[name]; p.ResetOnIdle && len(p.AllowedShareLevels) > 0 &&
+			!slices.ContainsFunc(p.AllowedShareLevels, func(l string) bool { return !strings.EqualFold(l, "CONNECTION") }) {
+			warnings = append(warnings, fmt.Sprintf("profiles.%s.resetOnIdle has no effect: the profile allows only "+
+				"CONNECTION engines, which end with their session", name))
+		}
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 		}

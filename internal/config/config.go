@@ -423,6 +423,12 @@ type Profile struct {
 	// QueryTimeout replaces limits.queryTimeout for sessions on this profile
 	// (nil keeps it, 0 disables the limit).
 	QueryTimeout *Duration `json:"queryTimeout,omitempty"`
+	// ResetOnIdle detaches the databases that sessions attached to a USER,
+	// GROUP or SERVER engine of the profile once its last session ended,
+	// against the list of databases the engine had when it became ready
+	// (package engine, reset.go). A gateway policy that does not shape the
+	// pod: changing it does not replace running engines.
+	ResetOnIdle bool `json:"resetOnIdle,omitempty"`
 	// Kubernetes pod shaping.
 	Resources          corev1.ResourceRequirements   `json:"resources,omitempty"`
 	Env                []corev1.EnvVar               `json:"env,omitempty"`
@@ -898,6 +904,10 @@ func (c *Config) Validate() error {
 		}
 		if p.Persistence != nil {
 			errs = append(errs, validatePersistence(name, p, c.Provider.Type)...)
+		}
+		if p.ResetOnIdle && c.Provider.Type == "static" {
+			add("profiles.%s.resetOnIdle needs a provider that launches engines (kubernetes or process): the gateway "+
+				"stops an engine whose reset fails", name)
 		}
 		for k := range p.Settings {
 			if !isIdentifier(k) {

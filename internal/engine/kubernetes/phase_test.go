@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -142,7 +143,7 @@ func TestInstanceFromPod(t *testing.T) {
 		SpecHash: e.p.SpecHash("default", e.p.cfg.Profiles["default"]), Phase: engine.PhaseReady,
 		Endpoint: "http://10.0.0.7:9494", User: "alice", CreatedAt: created,
 	}
-	if inst != want {
+	if !reflect.DeepEqual(inst, want) {
 		t.Fatalf("instance\n got %+v\nwant %+v", inst, want)
 	}
 

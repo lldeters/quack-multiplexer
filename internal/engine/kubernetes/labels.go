@@ -36,6 +36,10 @@ const (
 	// its replacement fell due (RFC 3339), so that the deadline survives a
 	// gateway restart (engine.ReplacementRecorder).
 	AnnotationReplaceDue = "quackmux.io/replace-due"
+	// AnnotationBaseline on the pod of an engine of a profile with
+	// resetOnIdle lists, as a JSON array, the databases the engine had when
+	// it became ready (engine.BaselineRecorder).
+	AnnotationBaseline = "quackmux.io/baseline-databases"
 
 	// annotationDefaultContainer makes kubectl logs/exec pick the engine
 	// container when a pod template adds sidecars.

@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,11 +104,17 @@ type Server struct {
 	http *httptest.Server
 
 	listingError string // see SetListingError
+
+	// Databases of the engine (see databases.go).
+	dbs            []string
+	databasesError string
+	detachError    string
+	detachIgnored  bool
 }
 
 // NewServer starts a fake engine that accepts the given token.
 func NewServer(token string) *Server {
-	s := &Server{Token: token, Now: time.Now, conns: map[string]*conn{}}
+	s := &Server{Token: token, Now: time.Now, conns: map[string]*conn{}, dbs: slices.Clone(DefaultDatabases)}
 	s.http = httptest.NewServer(s)
 	return s
 }
@@ -254,6 +261,9 @@ func (s *Server) handle(body []byte, headers http.Header) (resp []byte, trailer 
 	s.mu.Unlock()
 	defer s.requestDone(c)
 	if resp, ok := s.listConnections(h, body[n:], &rec); ok {
+		return resp, 0
+	}
+	if resp, ok := s.databases(h, body[n:], &rec); ok {
 		return resp, 0
 	}
 

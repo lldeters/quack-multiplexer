@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -308,5 +309,43 @@ profiles:
 	_, err = Parse([]byte("auth: {mode: none}\nprofileDefaults: {maxEngines: 4}\n"))
 	if err == nil || !strings.Contains(err.Error(), "profileDefaults.maxEngines and maxEnginesPerUser are not allowed") {
 		t.Errorf("maxEngines in profileDefaults: got %v", err)
+	}
+}
+
+func TestResetOnIdleValidation(t *testing.T) {
+	base := `
+auth: {mode: none}
+provider:
+  type: %s
+  static:
+    engines:
+      - {name: e, url: "http://e:9494", token: t, shareLevel: USER}
+defaults: {profile: lake}
+profiles:
+  lake:
+    resetOnIdle: true
+    allowedShareLevels: [%s]
+`
+	c, err := Parse([]byte(fmt.Sprintf(base, "kubernetes", "USER, CONNECTION")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Profiles["lake"].ResetOnIdle {
+		t.Fatal("resetOnIdle not read")
+	}
+	for _, w := range c.Warnings() {
+		if strings.Contains(w, "resetOnIdle") {
+			t.Fatalf("unexpected warning: %s", w)
+		}
+	}
+	if c, err = Parse([]byte(fmt.Sprintf(base, "kubernetes", "CONNECTION"))); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(c.Warnings(), func(w string) bool { return strings.Contains(w, "profiles.lake.resetOnIdle has no effect") }) {
+		t.Fatalf("no warning for a CONNECTION-only profile: %q", c.Warnings())
+	}
+	if _, err := Parse([]byte(fmt.Sprintf(base, "static", "USER"))); err == nil ||
+		!strings.Contains(err.Error(), "profiles.lake.resetOnIdle needs a provider that launches engines") {
+		t.Fatalf("static provider: %v", err)
 	}
 }

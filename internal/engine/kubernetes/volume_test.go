@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -688,6 +689,43 @@ func TestRecordReplacementDue(t *testing.T) {
 		t.Errorf("instance deadline %v after clearing", inst.ReplaceDue)
 	}
 	if err := e.p.RecordReplacementDue(ctx, "quack-user-nobody-x", due); err == nil {
+		t.Error("recording on a missing pod succeeded")
+	}
+}
+
+// The databases of an engine with resetOnIdle are an annotation of its pod;
+// instances read them back after a restart. An unreadable value counts as
+// none (the engine is terminated when idle instead of being reset).
+func TestRecordBaseline(t *testing.T) {
+	e := newTestEnv(t, testConfig(t, persistentYAML))
+	pod, _ := e.enginePod("quack-user-alice-abcde", personalKey, false, "tok")
+	e.add(t, pod)
+	ctx := context.Background()
+	dbs := []string{"init_db", "memory", `odd"name`, "system", "temp"}
+	if err := e.p.RecordBaseline(ctx, pod.Name, dbs); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.client.CoreV1().Pods(testNamespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if v := got.Annotations[AnnotationBaseline]; v != `["init_db","memory","odd\"name","system","temp"]` {
+		t.Fatalf("annotation %q", v)
+	}
+	if got.Annotations[AnnotationKey] != personalKey.String() {
+		t.Error("recording the databases touched other annotations")
+	}
+	if inst, err := instanceFromPod(got); err != nil || !slices.Equal(inst.Baseline, dbs) {
+		t.Fatalf("instance: %v %v", inst.Baseline, err)
+	}
+	for _, bad := range []string{"", "not json", `{"a":1}`, "null", `[1]`} {
+		got.Annotations[AnnotationBaseline] = bad
+		if inst, err := instanceFromPod(got); err != nil || inst.Baseline != nil {
+			t.Errorf("annotation %q: baseline %v, err %v", bad, inst.Baseline, err)
+		}
+	}
+	delete(got.Annotations, AnnotationBaseline)
+	if inst, _ := instanceFromPod(got); inst.Baseline != nil {
+		t.Errorf("baseline %v without annotation", inst.Baseline)
+	}
+	if err := e.p.RecordBaseline(ctx, "quack-user-nobody-x", dbs); err == nil {
 		t.Error("recording on a missing pod succeeded")
 	}
 }
