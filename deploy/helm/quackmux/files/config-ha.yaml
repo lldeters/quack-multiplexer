@@ -53,6 +53,8 @@ engine:
   checkInterval: 5s
   replaceOnSpecChange: true
   failedRetention: 10m
+  # Engines stop themselves when no leader renewed their deadline for 2h.
+  gatewayTimeout: 2h
 
 limits:
   maxSessions: 2000

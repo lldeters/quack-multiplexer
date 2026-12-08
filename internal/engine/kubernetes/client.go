@@ -77,6 +77,21 @@ func NewClientForConfig(rc *rest.Config) (kclient.Interface, error) {
 	return client, nil
 }
 
+// NewDeadlineClient creates the client that renews the gateway deadlines of
+// engine pods (Provider.SetDeadlineClient) from the rest.Config returned by
+// NewClient: a rate limiter of its own with a low rate, so that a round over
+// many engines paces itself and never holds back launches, and the HA fence
+// like the engine client.
+func NewDeadlineClient(rc *rest.Config) (kclient.Interface, error) {
+	c := rest.CopyConfig(rc)
+	c.QPS, c.Burst = deadlineRenewQPS, deadlineRenewBurst
+	client, err := kclient.NewForConfig(fencedConfig(c))
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: create client: %w", err)
+	}
+	return client, nil
+}
+
 // expandHome resolves a leading "~/" (kubeconfig paths are often written so).
 func expandHome(path string) (string, error) {
 	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, `~\`) {

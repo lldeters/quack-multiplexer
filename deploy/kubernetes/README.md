@@ -585,13 +585,15 @@ spec:
 | `quackmux_sessions_closed_total{reason}` | geschlossene Sessions, z. B. `client disconnect`, `idle timeout`, `heartbeat lease expired`, `engine` |
 | `quackmux_engines{state,share_level,profile}` | Engines je Zustand (`STARTING`, `READY`, `DRAINING`, `FAILED`, `TERMINATING`, Warm-Pool: `WARM_…`) |
 | `quackmux_engine_starts_total{profile,result}`, `quackmux_engine_start_seconds{profile}` | Engine-Starts und ihre Dauer |
-| `quackmux_engines_terminated_total{reason}` | beendete Engines (`idle`, `drained`, `failed`, `admin` …) |
+| `quackmux_engines_terminated_total{reason}` | beendete Engines (`idle`, `drained`, `failed`, `expired`: Gateway-Deadline abgelaufen, `admin` …) |
 | `quackmux_orphan_sweeps_total{result}`, `quackmux_orphaned_connections_closed_total` | nach einem Neustart oder einer Übernahme geprüfte Engines (`ok`; `failed`: Listing oder Heartbeat gescheitert; `skipped`: Engine beendet, Listing vom Autorisierungs-Makro abgelehnt oder Lease nicht frisch) und die verwaisten Verbindungen, die die Engines dabei entfernt haben ([Neustarts und verwaiste Verbindungen](#neustarts-und-verwaiste-verbindungen)) |
 | `quackmux_requests_total{type,outcome}`, `quackmux_request_seconds{type}` | Quack-Requests nach Nachrichtentyp |
 | `quackmux_bytes_total{direction}` | durchgereichte Bytes (`in`: Client→Engine, `out`: Engine→Client) |
 | `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes, fehlgeschlagene Authentifizierungen |
 | `quackmux_query_timeouts_total{profile,result}` | Queries, die das Query-Zeitlimit abgebrochen hat (`limits.queryTimeout`, siehe Fehlersuche). `result="failed"`: Das Gateway konnte die Query nicht auf der Engine abbrechen, sie kann dort weiterlaufen; jeder Anstieg verdient einen Alarm. Requests, die das Gateway deshalb beantwortet, zählt `quackmux_requests_total` mit `outcome="query_timeout"`. |
 | `quackmux_engine_resets_total{profile,result}` | Zurücksetzen von Engines mit `resetOnIdle` nach ihrer letzten Session: `clean` (nichts zu lösen), `detached` (Datenbanken gelöst), `failed` (gescheitert, Engine beendet), `unknown_baseline` (Ausgangsstand unbekannt, Engine beendet); siehe [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle) |
+| `quackmux_engine_deadline_renewals_total{result}` | Verlängerungen der Gateway-Deadline von Engines ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout)): `ok`; `failed` (API-Fehler, nächste Runde versucht es wieder); `not_found` (Pod schon weg); `expired` (Deadline vorbei, nicht mehr verlängert); `disarmed` (Deadline abgeschaltet, Annotation entfernt) |
+| `quackmux_engine_deadline_min_remaining_seconds` | kürzeste Restzeit einer Engine vor ihrer Verlängerung in der letzten Runde (NaN ohne Engines mit Deadline und auf Followern). Normal ist `gatewayTimeout` minus Rundenabstand (Default 6600). Alarm, wenn der Wert unter die Hälfte des kürzesten `gatewayTimeout` fällt, mit dem Default `min(quackmux_engine_deadline_min_remaining_seconds > 0) < 3600`: Dann scheitern die Verlängerungen seit knapp der halben Frist (Default etwa 1 h), und die Engines stoppen sich, wenn das so bleibt. Auf Followern und ohne Leader ist der Wert NaN, der Ausdruck schlägt dann nicht an; ein Gateway ohne Leader melden die Alarme zu `quackmux_leader_label` (HA) bzw. `up`. Engines, die sich gestoppt haben oder gleich stoppen, zählt `increase(quackmux_engine_deadline_renewals_total{result="expired"}[1h]) > 0` (einmal pro Engine), ein zweiter Alarm. |
 | `quackmux_requests_in_flight`, `quackmux_is_leader` | laufende Requests; 1 auf der Replika, die bedient |
 | `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}` | nur mit HA: 1, solange der eigene Pod das Label `quackmux.io/leader` trägt (von der API bestätigt); Patches des Labels (`set`, `remove`, `remove_stale`) nach Ergebnis. Alarm (über den `PodMonitor`), wenn `max(quackmux_leader_label)` länger als eine Minute 0 ist oder fehlt: Dann bedient keine Replika, und der Service hat keinen Endpunkt. Ist dabei `max(quackmux_is_leader)` 1, findet der Leader nicht in den Dienst (Label, Engine-Registry, siehe Fehlersuche); ist es 0, führt keine Replika (Lease nicht nutzbar). Quack-Requests, die bei einem Follower ankommen, zählt `quackmux_requests_total` mit `outcome="not_leader"`. |
 
@@ -864,6 +866,83 @@ Grenzen:
 Das Log zeigt je Engine `closed orphaned connections` mit `closed` (von der Engine entfernt), `kept` (Lease lief
 noch) und `adopted` (Verbindungen offener Sessions, nicht angefasst); die Metriken stehen unter
 [Metriken](#metriken).
+
+## Engines ohne Gateway (`engine.gatewayTimeout`)
+
+Engines gehören dem Gateway: Es startet sie, verteilt die Sessions und beendet sie im Leerlauf. Ist kein Gateway
+mehr da, beendet sie niemand. Das passiert nach `helm uninstall` oder `kubectl delete -k`, bei 0 Replikas und in
+einer Crash-Schleife. `engine.maxLifetime` ist per Default aus, und nach einer Deinstallation laufen die Engines
+sogar ohne die NetworkPolicies weiter. Deshalb stoppen sich Engines selbst, wenn kein Gateway sie mehr verlängert:
+
+1. Beim Start einer Engine schreibt das Gateway eine Deadline (jetzt + `engine.gatewayTimeout`, Unix-Sekunden) in
+   die Annotation `quackmux.io/gateway-deadline` des Pods. Ein Downward-API-Volume zeigt sie der Engine als Datei
+   `/var/run/quackmux/gateway/deadline` (Variable `QUACKMUX_GATEWAY_DEADLINE_FILE`).
+2. Das Gateway verlängert die Deadline aller seiner Engines in Runden, gleich nach dem Start und dann alle
+   `gatewayTimeout / 12` (mindestens 1 min, höchstens 10 min; mit dem Default alle 10 min). Mit HA tut das nur der
+   Leader mit frischer Lease. Die Runden laufen über einen eigenen API-Client mit 5 Requests/s, damit sie keine
+   Engine-Starts aufhalten; 1000 Engines brauchen also gut 3 min. Dauert eine Runde länger als der Rundenabstand,
+   beginnt die nächste sofort, und das Gateway warnt im Log. Bei kurzen Fristen begrenzt das die Zahl der Engines:
+   In `gatewayTimeout` − 2 min muss eine Runde alle schaffen, bei 5 min also höchstens etwa 900 Engines.
+3. Der Entrypoint des Engine-Images prüft die Datei alle 30 s. Ist die Deadline vorbei, stoppt er DuckDB wie bei
+   `SIGTERM` (`quack_stop`, Checkpoint einer Datenbankdatei, Exit-Code 0). Der Pod endet als `Succeeded` mit der
+   Meldung `gateway deadline passed at …` ([images/engine/README.md](../../images/engine/README.md),
+   „Gateway-Deadline“).
+
+Ohne Gateway endet eine Engine also zwischen `gatewayTimeout` minus Rundenabstand und `gatewayTimeout`, nachdem
+das letzte Gateway weg ist, plus bis zu 1,5 min, bis Kubelet und Prüfintervall nachziehen. Mit den Defaults sind das 1 h
+50 min bis 2 h.
+
+**Default:** 2 h, mindestens das Doppelte von `session.backendHeartbeatTimeout`. Sessions überstehen einen Ausfall
+des Gateways nur, solange die Engine-Lease ihrer Verbindung läuft (`session.backendHeartbeatTimeout`, Default 1 h,
+siehe [Neustarts und verwaiste Verbindungen](#neustarts-und-verwaiste-verbindungen)). Danach lehnt die Engine
+ihre Verbindungen ohnehin ab, und ein zurückkehrendes Gateway beendet sie nach `engine.idleTimeout`. Eine
+Engine, die sich später stoppt, nimmt also niemandem etwas weg. Der Faktor 2 lässt Luft für den Rundenabstand,
+den Kubelet und einen langsamen API-Server. Kürzere Werte ab 5 min sind erlaubt. Das Gateway warnt beim Start,
+wenn eine Engine stoppen könnte, während ihre Sessions noch zurückkommen könnten: `gatewayTimeout` −
+Rundenabstand − 2 min ≤ `session.backendHeartbeatTimeout` + `session.heartbeatGrace`.
+
+```yaml
+engine:
+  gatewayTimeout: 2h      # 0 schaltet ab
+profiles:
+  batch:
+    gatewayTimeout: 6h    # eigener Wert für ein Profil; 0 schaltet für dieses Profil ab
+```
+
+Die Deadline gehört nicht zum Spec-Hash: Eine Änderung ersetzt keine Engines, die nächste Runde verwendet den neuen
+Wert. Mit `0` entfernt das Gateway die Annotation laufender Engines in der nächsten Runde (Log
+`disarmed the gateway deadline of an engine`); sie laufen dann ohne Deadline weiter. Engines aus einem Profil, das
+schon beim Start keine Deadline hatte, bekommen auch später keine.
+
+Was zu beachten ist:
+
+* **Verlängerungen, die scheitern, beenden Engines.** Erreicht das Gateway den API-Server länger als
+  `gatewayTimeout` minus Rundenabstand nicht, oder fehlt ihm das Recht `patch` auf Pods (`base/rbac.yaml` hat es),
+  dann stoppen sich die Engines samt Sessions, obwohl das Gateway läuft. Ohne API-Server startet es allerdings
+  ohnehin keine Engines mehr. Jeder gescheiterte Versuch steht als Warnung im Log. Ist bei einer Engine mehr als
+  die halbe Frist verstrichen, schreibt das Gateway ab seiner zweiten Runde als Leader einen Error. Die [Metriken](#metriken) eignen sich für einen
+  Alarm.
+* **Uhren.** Die Deadline ist eine Wall-Clock-Zeit, die der Node der Engine mit seiner Uhr vergleicht. Gateway und
+  Nodes brauchen synchrone Uhren (NTP). Das Gateway warnt einmal, wenn seine Uhr mehr als eine Minute von der des
+  API-Servers abweicht.
+* **Engine-Image.** Nur Engines aus `duckdb-engine` nach 0.1.1 (oder einem davon abgeleiteten Image) prüfen die
+  Datei. Ältere und eigene Images laufen weiter wie bisher. Kommt ein Gateway zurück, behandelt es ihre
+  Engines nach Ablauf der Deadline trotzdem als ausgefallen: keine neuen Sessions, Löschen nach
+  `engine.failedRetention`.
+* **Sidecars** im `podTemplate` enden nicht mit der Engine, und der Pod läuft weiter, bis alle Container enden.
+  Native Sidecars (`initContainers` mit `restartPolicy: Always`) beendet Kubernetes mit der Engine.
+* **Eigene Mounts.** Ein `podTemplate`, das selbst etwas auf `/var/run/quackmux/gateway` (oder darunter) mountet,
+  lehnt das Gateway ab, solange das Profil eine Deadline hat.
+* **Kein Ersatz fürs Aufräumen.** Nach einer Deinstallation laufen Engines noch bis zu `gatewayTimeout` weiter,
+  ohne NetworkPolicies. Löschen Sie sie bei der Deinstallation selbst (Helm: [Deinstallieren](../helm/quackmux/README.md#deinstallieren)).
+  Pods, die sich selbst beendet haben, bleiben als `Succeeded` stehen, bis ein Gateway sie nach
+  `engine.failedRetention` löscht oder Sie es tun. Ihre Token-Secrets gehen mit den Pods, Daten-Volumes
+  (`persistence`) bleiben wie sonst auch.
+* **Rollback.** Ältere Gateways kennen `engine.gatewayTimeout` nicht: Sie lehnen eine Konfiguration damit ab und
+  verlängern keine Deadlines. Engines, die das neue Gateway gestartet hat, stoppten unter einem alten Gateway nach
+  spätestens `gatewayTimeout`. Vor einem Rollback deshalb mit dem neuen Gateway `engine.gatewayTimeout: 0` (und `0`
+  in Profilen mit eigenem Wert) ausrollen und eine Runde abwarten, höchstens 10 min (Log `disarmed …`, Metrik
+  `result="disarmed"`). Dann das Feld entfernen und zurückrollen.
 
 ## Persistente Daten
 
@@ -1145,13 +1224,14 @@ Detail von DuckDB.
 
 | Option | Deckt ab | Kosten und Grenzen |
 |---|---|---|
-| **A. eager im Profil:** `ATTACH … (TYPE iceberg, …, TABLE_RESOLUTION 'eager')` im `initSQL` | (a), (b) | Jeder Engine-Start dauert so lange wie das eager `ATTACH`; das Profil braucht einen passenden `startupTimeout`. Jedes Quack-`ATTACH` überträgt danach die Spalten aller Tabellen. Lassen sich die Metadaten einer einzigen Tabelle nicht laden (möglicherweise bei fremden Glue-Datenbanken), scheitert das ganze `ATTACH` und mit ihm der Engine-Start. Ein lazy `ATTACH` einer Session zur Laufzeit macht es wieder kaputt. |
+| **A. eager im Profil:** `ATTACH … (TYPE iceberg, …, TABLE_RESOLUTION 'eager')` im `initSQL` | (a), (b) | Das `ATTACH` beim Start holt nur die Konfiguration des Katalogs; die Metadaten aller Tabellen lädt DuckDB beim ersten Auflisten, meist beim ersten Quack-`ATTACH` eines Clients, das entsprechend dauert. Jedes Quack-`ATTACH` überträgt die Spalten aller Tabellen. Lässt sich eine Tabelle nicht laden (fremde oder Nicht-Iceberg-Tabellen, etwa in Glue), bekommt sie trotzdem den Platzhalter `UNKNOWN`, und jedes Quack-`ATTACH` scheitert wieder: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). Ein lazy `ATTACH` einer Session zur Laufzeit macht es ebenfalls kaputt. |
 | **B. `resetOnIdle: true` im Profil** (unten) | (b) | lazy bleibt schnell. Parallele Sessions (a) deckt es nicht ab. |
 | **C. CONNECTION-Engines:** `allowedShareLevels: [CONNECTION]` im Profil (Token `share_level=connection`) | (a), (b) | Jede Session startet eine Engine (ein Warm-Pool verbirgt das, `warmPool`), kein geteilter Zustand, mehr Pods, `maxEnginesPerUser` ist schneller erreicht. |
 | **D. lazy `ATTACH` ablehnen** | verhindert das Fehlerbild | Nicht eingebaut: Das Gateway müsste den SQL-Text prüfen, ein Hinweis für Benutzer, keine Grenze. Gehärtete Engines lehnen jedes `ATTACH` einer Session ohnehin ab ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)). |
 
-Welche Option passt, hängt davon ab, wie lange ein eager `ATTACH` des Katalogs dauert: Sekunden sprechen für A,
-Minuten für B (Benutzer arbeiten nacheinander) oder C (parallele Sessions). B und C lassen sich kombinieren:
+Welche Option passt, hängt davon ab, wie lange das erste Auflisten des Katalogs mit eager dauert (das erste
+Quack-`ATTACH` auf eine neue Engine): Sekunden sprechen für A, Minuten für B (Benutzer arbeiten nacheinander) oder C
+(parallele Sessions). B und C lassen sich kombinieren:
 CONNECTION-Engines eines Profils mit `resetOnIdle` enden ohnehin mit ihrer Session.
 
 ### Zurücksetzen im Leerlauf (`resetOnIdle`)
@@ -1220,6 +1300,331 @@ Grenzen:
 `GET /api/v1/engines/{id}` zeigt den Ausgangsstand (`baselineDatabases`) und, während das Gateway zurücksetzt,
 `"resetting": true`; die Metrik `quackmux_engine_resets_total{profile,result}` zählt die Ergebnisse
 ([Metriken](#metriken)).
+
+## Kataloge pro Profil einschränken
+
+Ein geteilter Iceberg-Katalog wie AWS Glue enthält oft Namespaces anderer Werkzeuge im selben Konto, etwa die
+CUR-Tabellen für Athena. DuckDB zählt den ganzen Katalog auf, sobald ihn jemand auflistet: beim Quack-`ATTACH` eines
+Clients, bei `information_schema`, `duckdb_tables()` und `duckdb_columns()` und im Navigator eines SQL-Editors.
+Filtern können das weder DuckDB noch das Gateway. Die Iceberg-Extension kennt beim `ATTACH` keine Auswahl von
+Namespaces (eine Option `NAMESPACES` lehnt sie mit `Unhandled options found: namespaces` ab), `DEFAULT_SCHEMA` legt
+nur den Default fest, und `DETACH` löst nur den ganzen Katalog. Das Gateway reicht die Nachrichten byte-genau durch
+([oben](#fehlerbild-lazy-angehängte-iceberg-kataloge)). Die Einschränkung gehört in den Katalog: Er listet, was die
+aufrufende Identität sehen darf, und mit `serviceAccountName` bekommt jedes Profil eine eigene Identität.
+
+### Was fremde Tabellen auslösen
+
+Gemessen mit DuckDB 2.0.0 (Iceberg-Extension `4c0c087`) gegen einen Test-Katalog mit Iceberg-REST-API, der Katalog
+im `initSQL` mit `TABLE_RESOLUTION 'eager'`:
+
+* **Engine-Start:** Das `ATTACH` holt nur die Konfiguration des Katalogs; die Engine startet, ohne Tabellen zu
+  laden. Die Metadaten jeder Tabelle lädt DuckDB beim ersten Auflisten, meist beim ersten Quack-`ATTACH` eines
+  Clients, das entsprechend dauert. Jedes weitere Auflisten fragt die Namespaces und die Tabellenlisten erneut ab
+  (eine Anfrage pro Namespace), die Metadaten der Tabellen nicht.
+* **Tabellen, deren Metadaten sich nicht laden lassen:** Glue liefert für Nicht-Iceberg-Tabellen wie CUR 404
+  (`NoSuchIcebergTableException`), ohne Recht 403 (laut AWS-Dokumentation; im Test nachgestellt). Das Auflisten scheitert daran nicht: DuckDB listet die Tabelle
+  mit der Platzhalterspalte `__` vom Typ `UNKNOWN`. Jedes Quack-`ATTACH` auf die Engine scheitert dann:
+
+  ```
+  Binder Error: Failed to bind remote table lake.cur.cur_report while attaching quack catalog "remote": Catalog Error: Type with name UNKNOWN does not exist!
+  …
+  SQL: CREATE TABLE cur.cur_report(__ UNKNOWN);
+  ```
+
+  Der Hinweis in der Meldung empfiehlt `TABLE_RESOLUTION 'eager'`; der Katalog ist aber schon eager.
+* **403 auf die Tabellenliste eines Namespaces:** Der Namespace erscheint leer. **403 auf die Liste der
+  Namespaces:** Der ganze Katalog erscheint leer, auch die eigenen Namespaces. Beides ohne Fehler; voll
+  qualifizierte Namen (`lake.analytics.orders`) schlägt DuckDB trotzdem nach.
+* **Warnungen:** DuckDB warnt in allen drei Fällen, etwa `Could not resolve the columns of Iceberg table
+  'cur.cur_report' while listing: GetTableInformation endpoint returned response code NotFound_404 …` oder
+  `GET …/v1/namespaces returned Forbidden_403`. Im Log der Engine erscheint das nicht, nur in einer interaktiven
+  DuckDB-CLI. Prüfen lässt es sich mit SQL ([unten](#prüfen-vor-dem-rollout)).
+
+Die Identität eines Profils muss also die Namespaces auflisten dürfen und darin nur Iceberg-Tabellen sehen, die sie
+laden darf. Ob der Katalog fremde Namespaces aus der Liste filtert oder ihre Tabellen mit 403 ablehnt, ist für
+DuckDB gleich; stören nur gelistete Tabellen, die sich nicht laden lassen.
+
+### Das Muster
+
+1. **Ein ServiceAccount pro Profil,** gebunden an eine Cloud-Rolle, die nur die Namespaces des Profils lesen darf.
+   Kein geteilter Account mit breiten Rechten: Jeder SQL-Benutzer der Engine kann die Rechte der Rolle nutzen, nicht
+   nur über den Katalog (ein eigenes `CREATE SECRET` mit `credential_chain`, `read_parquet('s3://…')`). In einer
+   ungehärteten Engine liest er mit `read_text()` auch die Token-Datei von IRSA und nutzt die Rolle damit außerhalb
+   der Engine.
+2. **Die Rolle muss auflisten dürfen:** die Namespaces (sonst ist der Katalog leer) und die Tabellen der eigenen
+   Namespaces. Jede gelistete Tabelle muss sie auch laden dürfen. Fremde Namespaces dürfen fehlen oder leer sein.
+3. **Den Katalog im `initSQL` anhängen,** mit `TABLE_RESOLUTION 'eager'` (Option A
+   [oben](#fehlerbild-lazy-angehängte-iceberg-kataloge)). `quackmux validate` warnt bei einem Iceberg-`ATTACH` ohne
+   eager.
+4. **Ein Engine-Image mit den Extensions** `iceberg`, `avro` und `aws`. Das Default-Image enthält nur `quack` und
+   `httpfs`, und Engines installieren nichts nach:
+   `docker build --build-arg DUCKDB_EXTENSIONS="quack httpfs iceberg avro aws" …`
+   ([Weitere Extensions](../../images/engine/README.md#weitere-extensions)).
+
+### Beispiel: AWS Glue auf EKS
+
+ServiceAccount im Namespace der Engines, mit IRSA:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: duckdb-engine-analytics
+  namespace: quackmux
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/duckdb-engine-analytics
+automountServiceAccountToken: false
+```
+
+Mit EKS Pod Identity entfällt die Annotation, stattdessen:
+
+```sh
+aws eks create-pod-identity-association --cluster-name <cluster> --namespace quackmux \
+  --service-account duckdb-engine-analytics --role-arn arn:aws:iam::111122223333:role/duckdb-engine-analytics
+```
+
+Ein Token der Kubernetes-API bekommen Engines nicht; das Token für AWS hängt der EKS-Webhook als eigenes Volume ein.
+Das Profil:
+
+```yaml
+profiles:
+  lake-analytics:
+    extends: m
+    description: "Glue-Namespace analytics, nur lesen"
+    image: registry.example.com/duckdb-engine:2.0.0-iceberg
+    serviceAccountName: duckdb-engine-analytics
+    env:
+      - {name: AWS_REGION, value: eu-central-1}
+      # Lieber scheitern als die Rolle des Nodes nutzen.
+      - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+    initSQL: |
+      LOAD httpfs; LOAD aws; LOAD avro; LOAD iceberg;
+      -- IRSA. Mit EKS Pod Identity: CHAIN 'container', REFRESH auto
+      CREATE SECRET glue (TYPE s3, PROVIDER credential_chain, CHAIN 'web_identity',
+          REGION 'eu-central-1');
+      ATTACH '111122223333' AS lake (TYPE iceberg, ENDPOINT_TYPE 'glue', SECRET glue,
+          TABLE_RESOLUTION 'eager', READ_ONLY);
+```
+
+* **`CHAIN 'web_identity'`** liest `AWS_ROLE_ARN` und `AWS_WEB_IDENTITY_TOKEN_FILE`, die der EKS-Webhook setzt, und
+  erneuert die Credentials selbst. Eine ausdrückliche Kette scheitert, wenn Annotation oder Zuordnung fehlen, statt
+  auf die Rolle des Nodes (Metadaten-Dienst) auszuweichen; `AWS_EC2_METADATA_DISABLED` sperrt diesen Weg zusätzlich.
+  Ohne `CHAIN` probiert DuckDB die ganze Kette des AWS-SDK durch und erneuert nur mit `REFRESH auto`.
+* **`CREATE SECRET` holt die Credentials sofort.** Erreicht die Engine STS nicht (IRSA:
+  `sts.<region>.amazonaws.com:443`, dafür braucht der Pod `AWS_REGION`) oder den Pod-Identity-Agent
+  (`169.254.170.23:80`), scheitert ihr Start ([Fehlersuche](#fehlersuche)).
+* **`ENDPOINT_TYPE 'glue'`** nimmt Region und Signatur aus dem Secret. Die Engine braucht dazu
+  `glue.<region>.amazonaws.com` und `s3.<region>.amazonaws.com`.
+
+IAM-Policy der Rolle, nur für die Glue-Datenbank `analytics` (Konto, Region und Bucket anpassen):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GlueIcebergRestReadOneNamespace",
+      "Effect": "Allow",
+      "Action": ["glue:GetCatalog", "glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables"],
+      "Resource": [
+        "arn:aws:glue:eu-central-1:111122223333:catalog",
+        "arn:aws:glue:eu-central-1:111122223333:database/analytics",
+        "arn:aws:glue:eu-central-1:111122223333:table/analytics/*"
+      ]
+    },
+    {
+      "Sid": "ListTablePrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::example-lake-bucket",
+      "Condition": {"StringLike": {"s3:prefix": ["analytics/", "analytics/*"]}}
+    },
+    {
+      "Sid": "ReadTableMetadataAndData",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::example-lake-bucket/analytics/*"
+    },
+    {
+      "Sid": "LakeFormationCredentialVending",
+      "Effect": "Allow",
+      "Action": "lakeformation:GetDataAccess",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+* **Glue-Rechte:** `GetCatalog` braucht die Konfiguration, `GetDatabase(s)` die Namespaces, `GetTable(s)` die
+  Tabellen. Rechte auf eine Datenbank brauchen auch das Recht auf den Katalog, Rechte auf eine Tabelle auch die auf
+  Datenbank und Katalog.
+* **S3:** DuckDB liest Metadaten, Manifeste und Daten mit dem Secret der Engine, solange der Katalog keine
+  Credentials ausgibt. Bei SSE-KMS kommt `kms:Decrypt` auf den Schlüssel hinzu.
+* **`lakeformation:GetDataAccess`** braucht nur, wer Lake Formation Credentials ausgeben lässt (DuckDB fragt
+  standardmäßig danach).
+* **IAM-Erlaubnisse addieren sich.** Hängt an der Rolle noch eine Policy mit breiteren Glue-Rechten (etwa
+  `AWSGlueConsoleFullAccess` oder `glue:*` auf `*`), sieht sie wieder alles.
+
+Verwaltet Lake Formation den Katalog, gehören die Rechte dorthin:
+
+```sh
+ROLE_ARN=arn:aws:iam::111122223333:role/duckdb-engine-analytics
+
+# Namespace sichtbar (Namespaces auflisten und laden)
+aws lakeformation grant-permissions \
+  --principal DataLakePrincipalIdentifier=$ROLE_ARN \
+  --permissions DESCRIBE \
+  --resource '{"Database":{"CatalogId":"111122223333","Name":"analytics"}}'
+
+# Alle Tabellen des Namespaces auflisten und laden. SELECT und DESCRIBE zusammen: Eine Tabelle, die die Rolle
+# sieht, aber nicht laden darf, wird zum UNKNOWN-Platzhalter.
+aws lakeformation grant-permissions \
+  --principal DataLakePrincipalIdentifier=$ROLE_ARN \
+  --permissions SELECT DESCRIBE \
+  --resource '{"Table":{"CatalogId":"111122223333","DatabaseName":"analytics","TableWildcard":{}}}'
+
+aws lakeformation list-permissions --principal DataLakePrincipalIdentifier=$ROLE_ARN
+```
+
+Credentials gibt Lake Formation nur für registrierte Orte aus (`aws lakeformation register-resource`) und nur, wenn
+in den Einstellungen des Data Lake der volle Tabellenzugriff für externe Engines erlaubt ist
+(`AllowFullTableExternalDataAccess`; `put-data-lake-settings` ersetzt alle Einstellungen, also vorher
+`get-data-lake-settings`). **Lake Formation filtert nur, was es verwaltet:** Datenbanken, die noch die
+Default-Berechtigung `IAMAllowedPrincipals` tragen, regelt allein IAM, also die Policy oben. Wer sie entfernt, ändert
+den Zugriff bestehender Athena-Nutzer; das mit den Eigentümern des Katalogs abstimmen.
+
+Beide Ausschnitte folgen der AWS-Dokumentation; gegen ein echtes Konto sind sie nicht getestet.
+
+### Filtern oder Fehler? (Glue)
+
+| Aufruf (Iceberg-REST) | IAM-Policy wie oben | Lake Formation | Ergebnis in DuckDB (gemessen) |
+|---|---|---|---|
+| Namespaces auflisten | nicht dokumentiert: gefiltert oder `AccessDenied` | gefiltert (nur verwaltete Datenbanken) | gefiltert: nur `analytics`; 403: Katalog leer |
+| Tabellen eines fremden Namespaces | `AccessDenied`, denn der Datenbank-ARN fehlt | gefiltert: keine Tabellen | Namespace leer, kein Fehler |
+| Tabellen von `analytics` | gefiltert auf die erlaubten Tabellen-ARNs | gefiltert | gelistet |
+| Tabelle laden | erlaubt (`GetTable` plus S3) | mit `SELECT` und `DESCRIBE` | Nicht-Iceberg-Tabelle oder ohne Recht: `UNKNOWN`, Quack-`ATTACH` scheitert |
+
+Die IAM-Spalte gilt laut AWS-Doku für die Glue-API (`GetTables`); dass der Iceberg-REST-Endpoint dieselben Regeln
+anwendet, ist naheliegend, aber nicht dokumentiert. Lehnt Glue das Auflisten der Namespaces ab, braucht die Rolle
+`glue:GetDatabase` und `glue:GetDatabases` auch auf `database/*` ([Prüfen](#prüfen-vor-dem-rollout)). Folgerung: IAM allein genügt, solange `analytics` nur
+Iceberg-Tabellen enthält. Liegen Nicht-Iceberg-Tabellen in derselben Glue-Datenbank, nennt die Policy die
+Iceberg-Tabellen einzeln (`table/analytics/orders` statt `table/analytics/*`; mit Lake Formation entsprechend Rechte
+pro Tabelle), oder sie ziehen in eine eigene Datenbank.
+
+### Beispiel: anderer REST-Katalog
+
+Etwa Apache Polaris, Lakekeeper oder Unity Catalog, mit einem OAuth2-Client pro Profil:
+
+```yaml
+profiles:
+  lake-rest:
+    extends: m
+    image: registry.example.com/duckdb-engine:2.0.0-iceberg
+    env:
+      - name: LAKE_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef: {name: lake-analytics-oauth, key: client-secret}
+    initSQL: |
+      LOAD httpfs; LOAD avro; LOAD iceberg;
+      CREATE SECRET lake_oauth (TYPE iceberg, CLIENT_ID 'quackmux-analytics',
+          CLIENT_SECRET getenv('LAKE_CLIENT_SECRET'),
+          OAUTH2_SERVER_URI 'https://catalog.example.com/api/catalog/v1/oauth/tokens',
+          OAUTH2_SCOPE 'PRINCIPAL_ROLE:analytics_reader');
+      ATTACH 'analytics_warehouse' AS lake (TYPE iceberg, URI 'https://catalog.example.com/api/catalog',
+          SECRET lake_oauth, TABLE_RESOLUTION 'eager', READ_ONLY);
+```
+
+* **Ein Client pro Profil,** mit Leserechten nur auf dessen Namespaces. Die Rechtemodelle unterscheiden sich
+  (Polaris: Principal- und Katalog-Rollen, Unity Catalog: `USE SCHEMA` und `SELECT`); ob ein Katalog fremde
+  Einträge filtert oder mit 403 ablehnt, zeigt die [Prüfung](#prüfen-vor-dem-rollout).
+* **Das Client-Secret** kommt per `getenv()` aus einem Kubernetes-Secret statt als Klartext in die
+  Gateway-Konfiguration. Vor den Sessions verbirgt das nichts: In einer ungehärteten Engine liest jede Session das
+  Secret mit `getenv('LAKE_CLIENT_SECRET')`. Geteilte Engines solcher Profile gehören gehärtet
+  ([unten](#gehärtete-geteilte-engines)), mit der URL des Katalogs in `allowed_directories`:
+
+  ```yaml
+      postStartSQL: |
+        SET allowed_directories = ['https://catalog.example.com/api/catalog/'];
+        SET allowed_paths = ['/etc/ssl/certs/ca-certificates.crt'];
+        SET enable_external_access = false;
+        SET lock_configuration = true;
+  ```
+
+  Das `initSQL` läuft vor der Härtung, `getenv()` geht dort also noch. Gemessen gegen einen Test-Katalog: Auflisten
+  und das Erneuern des Tokens gehen danach weiter (der Token-Endpoint liegt unter dem Präfix), `getenv()` und
+  andere URLs sind gesperrt. Ohne den Eintrag scheitert jedes Auflisten, auch ein Quack-`ATTACH`:
+  `Permission Error: Cannot access "https://catalog.example.com/api/catalog/v1/namespaces" - file system operations
+  are disabled by configuration`. Liest die Engine Daten selbst (`s3://…`), gehören auch deren Präfixe in die
+  Liste.
+* **`CREATE SECRET` holt das Token sofort;** ist der Token-Endpoint nicht erreichbar, scheitert der Engine-Start.
+* Gibt der Katalog Speicher-Credentials aus, braucht die Engine kein eigenes S3-Secret; sonst eines mit Rechten nur
+  auf die Daten des Profils.
+
+### Prüfen vor dem Rollout
+
+Mit den Credentials der Rolle (etwa aus einem Pod mit dem ServiceAccount) zeigt die Glue-API, was die Rolle sieht:
+
+```sh
+aws glue get-databases --query 'DatabaseList[].Name'          # nur analytics (AccessDenied: siehe unten)
+aws glue get-tables --database-name analytics \
+  --query 'TableList[].[Name,Parameters.table_type]'           # nur ICEBERG
+aws glue get-tables --database-name <fremde-datenbank>         # AccessDenied oder leer
+```
+
+Lehnt Glue `get-databases` mit `AccessDenied` ab, erscheint der Katalog in DuckDB leer. Dann erlaubt die Policy
+`glue:GetDatabase` und `glue:GetDatabases` zusätzlich auf `database/*`; fremde Namespaces erscheinen danach gelistet,
+aber leer.
+
+Maßgeblich ist, was die Engine über den Iceberg-REST-Endpoint sieht. Weil ein Quack-`ATTACH` an einem Platzhalter
+scheitern würde, fragt `quack_query()` die Engine direkt (Port-Forward wie unter [Verbinden](#verbinden), Token mit
+`?profile=lake-analytics`):
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN '…?profile=lake-analytics', SCOPE 'quack:localhost:9494');
+-- Nur die freigegebenen Namespaces, jeweils mit Tabellen:
+FROM quack_query('quack:localhost:9494',
+    'SELECT schema_name, count(*) AS tables FROM duckdb_tables() WHERE database_name = ''lake'' GROUP BY ALL');
+-- Muss leer sein:
+FROM quack_query('quack:localhost:9494',
+    'SELECT schema_name, table_name FROM duckdb_columns() WHERE database_name = ''lake'' AND data_type = ''UNKNOWN''');
+```
+
+Danach muss ein Quack-`ATTACH` fehlerfrei durchlaufen, und `information_schema.tables` des angehängten Katalogs zeigt
+nur die freigegebenen Namespaces. Die Warnungen von DuckDB zu 403 und nicht ladbaren Tabellen zeigt eine
+interaktive DuckDB-CLI mit denselben Credentials und demselben `initSQL`, gefolgt von
+`SELECT * FROM duckdb_tables()`.
+
+### Stolpersteine
+
+* **Gehärtete Engines** ([unten](#gehärtete-geteilte-engines)): Nach `SET enable_external_access = false` lehnt
+  DuckDB den Provider `credential_chain` ab (`Permission Error: The credential_chain provider cannot be used when
+  external access is disabled (enable_external_access)`). Laut Quelltext der Extensions erneuert DuckDB abgelaufene
+  Credentials über eben diesen Provider; danach antworten Glue und S3 mit 403, bei IRSA also nach der Sitzungsdauer
+  der Rolle (Default eine Stunde). `quackmux validate` warnt bei dieser Kombination. Abhilfe: solche Profile nicht
+  härten und Benutzern eigene Engines geben. Eine kurze `maxLifetime` hilft kaum: Eine Engine läuft danach noch bis
+  zu `engine.drainTimeout` (Default 1 h) weiter, `maxLifetime` + `drainTimeout` müsste also unter der Laufzeit der
+  Credentials bleiben.
+* **REST-Kataloge in gehärteten Engines:** Anders als andere Datenbanken aus dem `initSQL` erlaubt DuckDB einen
+  Iceberg-Katalog nach der Härtung nicht von selbst. Seine URL gehört in `allowed_directories`
+  ([Beispiel](#beispiel-anderer-rest-katalog)).
+* **NetworkPolicy:** Die mitgelieferte Policy lässt Engines überallhin außer zum Metadaten-Dienst
+  `169.254.169.254`. Das genügt für IRSA (STS), Pod Identity (`169.254.170.23:80`), Glue und S3; wer Egress enger
+  fasst, gibt diese Ziele frei. GKE Workload Identity braucht dagegen `169.254.169.252:988`, mit Dataplane V2 auch
+  `169.254.169.254:80`, das die mitgelieferte Policy sperrt. Eine zusätzliche Policy für die Engines des Profils (Label `quackmux.io/profile`) darf das
+  nur öffnen, wenn der Node-Pool Workload Identity nutzt: Dann gibt der Metadaten-Server nur die Identität des
+  ServiceAccounts heraus.
+* **Rolle des Nodes:** Ohne ausdrückliche `CHAIN` und ohne Annotation fällt das AWS-SDK auf den Metadaten-Dienst des
+  Nodes zurück; die NetworkPolicy sperrt ihn nur mit einem CNI, das sie durchsetzt. Also `CHAIN` angeben,
+  `AWS_EC2_METADATA_DISABLED=true` setzen und auf den Nodes IMDSv2 mit Hop-Limit 1 verlangen.
+* **Kataloge von Sessions:** Die Identität begrenzt, was das Profil anhängt. Eine Session kann mit eigenen
+  Credentials weitere Kataloge anhängen ([Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle)).
+* **Versionen:** Das Gemessene gilt für DuckDB 2.0.0 mit der Iceberg-Extension `4c0c087`. Extensions ändern ihr
+  Verhalten zwischen Releases; das Image legt sie beim Build fest.
+
+Abhilfe in DuckDB selbst, etwa eine `ATTACH`-Option mit erlaubten Namespaces oder eager ohne nicht ladbare Tabellen,
+gibt es nicht; verwandt sind [duckdb-iceberg#605](https://github.com/duckdb/duckdb-iceberg/issues/605) und
+[#1290](https://github.com/duckdb/duckdb-iceberg/issues/1290). Ein Feature-Request liegt als
+[Entwurf](../../docs/upstream/duckdb-iceberg-namespace-filter.md) bereit (noch nicht eingereicht).
 
 ## Härtung geteilter Engines
 
@@ -1321,7 +1726,8 @@ Die Teile brauchen einander:
    ```
 
    Ohne solche Einträge scheitern alle Tabellenfunktionen und Views über Dateien und URLs, auch Views aus dem
-   `initSQL`; Datenbanken, die das `initSQL` per `ATTACH` anhängt, erlaubt DuckDB von selbst. Verzeichnisse in
+   `initSQL`; Datenbanken, die das `initSQL` per `ATTACH` anhängt, erlaubt DuckDB von selbst, Iceberg-Kataloge aber
+   nicht ([REST-Katalog](#beispiel-anderer-rest-katalog)). Verzeichnisse in
    `allowed_directories` sollten für den Engine-Benutzer nur lesbar sein (etwa ein read-only Mount). Extensions
    lädt DuckDB nicht mehr, auch nicht per Autoload: Was Sessions brauchen, lädt das `initSQL` (`LOAD spatial;`).
    Im Image sind `quack` und `httpfs` bis dahin schon geladen. `duckdb_extensions()` scheitert.
@@ -1472,6 +1878,10 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | Engine-Pod bleibt `Pending`; Client: `quackmux: could not provide an engine: engine did not become ready in time (3m0s)` | Zu wenig CPU, Speicher oder ephemerer Speicher für die Requests des Profils (Events: `Insufficient cpu`, `Insufficient memory`, `Insufficient ephemeral-storage`), ResourceQuota, NodeSelector oder Taints passen nicht. `kubectl describe pod` zeigt den Grund in den Events. Requests verkleinern, Nodes ergänzen oder `startupTimeout` erhöhen (etwa wenn der Cluster-Autoscaler erst einen Node startet). |
 | `Out of Memory Error: failed to offload data block … This limit was set by the 'max_temp_directory_size' setting.` | Die Query braucht mehr Platz zum Auslagern, als `settings.max_temp_directory_size` des Profils erlaubt. Nur sie scheitert, Session und Engine bleiben; auf einer geteilten Engine zählen die Auslagerungen aller Sessions zusammen. Mehr Speicher (`memory_limit` und `limits.memory`) oder die Grenze zusammen mit `limits.ephemeral-storage` anheben ([Plattenplatz für Auslagerungen](#plattenplatz-für-auslagerungen)). |
 | `quackmux: session closed: engine failed: engine container terminated: Completed (exit code 0)` oder `… engine failed: pod failed: Evicted: …`; Event `Evicted` am Engine-Pod: `Pod ephemeral local storage usage exceeds the total limit of containers …` | Das Kubelet hat die Engine geräumt: Der Pod belegte mehr als `limits.ephemeral-storage` (Auslagerungen und andere Dateien in `/tmp`, Container-Log). Die Engine beendet sich dabei sauber; in Kubernetes 1.37 endet der Pod deshalb als `Succeeded` ohne Grund, und nur sein Event nennt die Räumung (`kubectl -n quackmux get events --field-selector involvedObject.name=<pod>`). Setzt Kubernetes den Grund am Pod, steht er in der Meldung (`pod failed: Evicted: …`). Alle Sessions der Engine enden, das nächste `ATTACH` startet eine neue. Meist hat auf einer Engine ohne `lock_configuration` eine Session die Grenze per `SET GLOBAL max_temp_directory_size` angehoben oder selbst Dateien nach `/tmp` geschrieben; sonst liegt `max_temp_directory_size` zu nah am Limit. Mit `The node was low on resource: ephemeral-storage` war stattdessen die Platte des Nodes voll: Die kleinen Requests überbuchen sie, und das Kubelet räumt zuerst Pods, die mehr als ihren Request belegen ([Plattenplatz für Auslagerungen](#plattenplatz-für-auslagerungen)). Der geräumte Pod bleibt `engine.failedRetention` lang stehen. |
+| `quackmux: session closed: engine failed: … gateway deadline passed at …: no gateway renewed it, the engine stops itself`; Engine-Pod `Succeeded`, Log der Engine: `gateway deadline passed at …` | Kein Gateway hat die Deadline der Engine `engine.gatewayTimeout` lang verlängert, also hat sie sich selbst gestoppt ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout)). Die üblichen Gründe: Das Gateway war so lange weg (0 Replikas, Crash-Schleife), die Verlängerungen sind gescheitert (Gateway-Log `renewing the gateway deadline of an engine failed`: API-Server, RBAC `patch` auf Pods), oder die Uhren von Gateway und Node gehen auseinander (Gateway-Log `the gateway's clock differs …`). Das nächste `ATTACH` startet eine neue Engine. |
+| Gateway-Log (Error): `engine deadlines were not renewed for more than half of engine.gatewayTimeout …` | Bei diesen Engines ist mehr als die halbe Frist ohne Verlängerung verstrichen. Das kommt einmal nach einem langen Ausfall des Gateways vor (die erste Runde verlängert sie wieder) oder während die Verlängerungen scheitern (Warnungen `renewing the gateway deadline … failed` davor). Scheitern sie weiter, stoppen sich die Engines nach Ablauf der Frist. API-Zugang und RBAC prüfen. Läuft gerade ein Rollback auf ein Gateway ohne Deadline, die Deadline vorher abschalten ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout), „Rollback“). |
+| Gateway startet nicht: `profiles.<name>: the engine container mounts /var/run/quackmux/gateway, which the gateway deadline (engine.gatewayTimeout) uses` | Das `podTemplate` des Profils mountet etwas auf das Verzeichnis der Gateway-Deadline oder darunter. Den Mount verlegen, oder `profiles.<name>.gatewayTimeout: 0` setzen (dann ohne Deadline). |
+| Gateway-Log: `the gateway's clock differs from the API server's …` | Die Uhr des Gateway-Nodes weicht mehr als eine Minute von der des API-Servers ab. Engines vergleichen ihre Deadline mit der Uhr ihres Nodes und könnten zu früh oder zu spät stoppen. Uhren per NTP synchronisieren. |
 | `ImagePullBackOff` / `ErrImagePull` | Image-Name oder Tag falsch, Registry nicht erreichbar, private Registry ohne `imagePullSecrets`. Gateway: Deployment patchen; Engines: `profileDefaults.image` und `profileDefaults.imagePullSecrets` (oder dieselben Felder in `profiles.<name>`, wenn eine Größe sie überschreibt). kind: Images mit `kind load docker-image` laden. Fehlgeschlagene Engine-Pods bleiben `engine.failedRetention` (10 min) zur Analyse stehen. |
 | Gateway-Log: `launch failed: … violates PodSecurity "restricted…"` | Ein Pod-Template des Profils enthält einen Container ohne gehärteten Security-Context (z. B. einen Sidecar). Template anpassen oder den Namespace bewusst auf `enforce: baseline` stellen. |
 | Gateway-Pod in `CrashLoopBackOff` | `kubectl -n quackmux logs deployment/quackmux --previous` (mit `overlays/ha`: `kubectl -n quackmux logs <pod> --previous`, sonst wählt kubectl einen bereiten Pod): Konfigurationsfehler (unbekanntes Feld), fehlende oder ungültige `users.yaml`, Session-Key kürzer als 16 Bytes. |
@@ -1490,7 +1900,12 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | HA: Leader bleibt `0/1 READY` mit `starting up`, Service ohne Endpunkt, Log: `not allowed to list/watch engine pods …` | Der Leader kann seine Engine-Registry nicht synchronisieren, und solange er die Lease verlängert, übernimmt niemand. Rechte im Engine-Namespace ergänzen (`base/rbac.yaml`); danach bedient er ohne Neustart. |
 | HA: Gateway startet nicht, Log: `ha: leader election needs the gateway to run as a Kubernetes pod …`, `ha: the gateway pod … does not exist`, `ha: the gateway may not label its pod …` oder `ha: this replica could never lead …` | `POD_NAME` und `POD_NAMESPACE` fehlen oder nennen nicht diesen Pod (Downward-API wie in `base/deployment.yaml`), der Role fehlt `patch` auf Pods im Namespace des Gateways, oder im Namespace der Lease oder der Engines fehlen Role und RoleBinding (`base/rbac.yaml`; die Meldung nennt die fehlenden Rechte). |
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
-| `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog mit `TABLE_RESOLUTION 'lazy'`, den eine Session angehängt hat. `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). |
+| `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). |
+| Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |
+| Gehärtete Engine: `Permission Error: Cannot access "https://…/v1/namespaces" - file system operations are disabled by configuration` | Die URL des Iceberg-REST-Katalogs fehlt in `allowed_directories` ([Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog)). |
+| Engine startet nicht, Log: ``Invalid Configuration Error: Secret Validation Failure: during `generate` using the following: … Credential Chain: 'web_identity'`` oder `Chain value 'container' requires container credentials to be available …` | `CREATE SECRET … PROVIDER credential_chain` im `initSQL` bekommt keine Credentials. IRSA: Annotation `eks.amazonaws.com/role-arn` am ServiceAccount des Profils (`serviceAccountName`), Vertrauensrichtlinie der Rolle, `AWS_REGION` im Pod, Egress zu `sts.<region>.amazonaws.com:443`. Pod Identity: Zuordnung zum ServiceAccount, Agent unter `169.254.170.23:80` erreichbar. |
+| Engine gehärtet; Glue- oder S3-Zugriffe gehen anfangs und scheitern nach etwa einer Stunde mit 403 | Das `initSQL` nutzt `PROVIDER credential_chain`, und die Härtung (`enable_external_access = false`) verhindert, dass DuckDB die abgelaufenen Credentials erneuert (`quackmux validate` warnt). Profil nicht härten ([Stolpersteine](#stolpersteine)). |
+| `Permission Error: The credential_chain provider cannot be used when external access is disabled (enable_external_access)` | Ein `CREATE SECRET … PROVIDER credential_chain` lief nach `SET enable_external_access = false`, etwa im `postStartSQL` hinter der Härtung oder in einer Session einer gehärteten Engine. Das Secret gehört ins `initSQL`, und das Profil sollte nicht gehärtet sein, sonst scheitern Zugriffe, sobald die Credentials ablaufen ([Stolpersteine](#stolpersteine)). |
 | Gateway-Log: `engine reset failed, terminating it` | Das Zurücksetzen einer Engine mit `resetOnIdle` ist gescheitert; `err` nennt den Grund (Engine nicht erreichbar, `detach "…": …` etwa vom Autorisierungs-Makro abgelehnt, `databases the engine started with are gone: …`, `still attached after DETACH: …`). Die Engine endet, das nächste `ATTACH` bekommt eine neue. Metrik `quackmux_engine_resets_total{result="failed"}`. |
 | Gateway-Log: `terminating idle engine: the databases it started with are unknown` | Die Engine hat keine Annotation `quackmux.io/baseline-databases`, meist weil sie vor dem Einschalten von `resetOnIdle` startete. Sie endet, sobald sie nach `engine.recoveryGrace` ohne Session ist; neue Engines haben die Annotation. |
 | Client-Fehler `the engine was reset since the session was opened (resetOnIdle)` nach einem Gateway-Neustart | Der Client kam erst zurück, nachdem das neue Gateway seine Engine zurückgesetzt hatte (nach `engine.recoveryGrace`); was die Session angehängt hatte, kann fehlen. `DETACH` und erneutes `ATTACH` im Client. Bei `engine … is being reset, try again shortly` genügt ein neuer Versuch. |

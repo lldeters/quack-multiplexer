@@ -36,6 +36,18 @@ const (
 	// Providers whose platform kills the engine after a grace period set
 	// it below that period.
 	EnvStopTimeout = "QUACKMUX_STOP_TIMEOUT"
+	// EnvGatewayDeadlineFile names a file that holds the gateway deadline:
+	// the Unix time (seconds) by which a gateway promises to have renewed
+	// it. An engine whose deadline passed stops itself; it is gone with its
+	// gateway. An empty or missing file means no deadline (provider
+	// kubernetes: a downward API file of the pod annotation
+	// quackmux.io/gateway-deadline, see engine.gatewayTimeout).
+	EnvGatewayDeadlineFile = "QUACKMUX_GATEWAY_DEADLINE_FILE"
+
+	// GatewayDeadlinePassed starts the message of an engine that stopped
+	// because no gateway renewed its deadline (images/engine writes it to
+	// the termination log); the manager counts such engines as "expired".
+	GatewayDeadlinePassed = "gateway deadline passed"
 
 	// EnginePort is the Quack port inside engine containers.
 	EnginePort = 9494

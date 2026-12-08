@@ -49,6 +49,7 @@ import (
 
 	"quackmux/internal/config"
 	"quackmux/internal/engine"
+	"quackmux/internal/metrics"
 )
 
 const (
@@ -127,15 +128,33 @@ type Provider struct {
 	replayIDs map[string]struct{}
 	replayCh  chan struct{}
 
+	// fence is the HA fence of the provider's own background writes
+	// (deadline renewals); nil without HA. See SetFence.
+	fence func() bool
+	// deadlineClient renews the gateway deadlines (deadline.go): by default
+	// client, in the gateway a client with a rate limiter of its own.
+	deadlineClient kclient.Interface
+	// metrics is optional (SetMetrics).
+	metrics *metrics.Metrics
+	// clockWarned makes checkClock warn only once.
+	clockWarned sync.Once
+	// deadlineRounds counts the deadline rounds this replica completed as
+	// leader since it last was a follower; expiredPods holds the pods whose
+	// deadline had passed in the last round. Both belong to the deadline
+	// loop (deadline.go).
+	deadlineRounds int
+	expiredPods    map[types.UID]bool
+
 	// Tunables, replaced by tests.
-	now          func() time.Time
-	newSuffix    func() string
-	sendTimeout  time.Duration
-	resync       time.Duration
-	replayDelay  time.Duration
-	gcInterval   time.Duration
-	gcFirstDelay time.Duration
-	orphanMinAge time.Duration
+	now                func() time.Time
+	newSuffix          func() string
+	sendTimeout        time.Duration
+	resync             time.Duration
+	replayDelay        time.Duration
+	gcInterval         time.Duration
+	gcFirstDelay       time.Duration
+	deadlineFirstDelay time.Duration
+	orphanMinAge       time.Duration
 }
 
 type tokenEntry struct {
@@ -166,27 +185,30 @@ func New(cfg *config.Config, client kclient.Interface, log *slog.Logger) (*Provi
 	}
 	instance := r.instance
 	p := &Provider{
-		renderer:     r,
-		client:       client,
-		log:          log.With("component", "kubernetes", "namespace", ns, "instance", instance),
-		prefix:       namePrefix(cfg.Provider.Kubernetes.NamePrefix),
-		selector:     instanceSelector(instance),
-		identity:     processIdentity(),
-		events:       make(chan engine.Instance, eventBufferSize),
-		synced:       make(chan struct{}),
-		stopped:      make(chan struct{}),
-		tokens:       map[string]tokenEntry{},
-		warned:       map[string]bool{},
-		replayIDs:    map[string]struct{}{},
-		replayCh:     make(chan struct{}, 1),
-		now:          time.Now,
-		newSuffix:    randomSuffix,
-		sendTimeout:  defaultSendTimeout,
-		resync:       defaultResync,
-		replayDelay:  defaultReplayDelay,
-		gcInterval:   defaultGCInterval,
-		gcFirstDelay: defaultGCFirstDelay,
-		orphanMinAge: defaultOrphanMinAge,
+		renderer:       r,
+		client:         client,
+		deadlineClient: client,
+		log:            log.With("component", "kubernetes", "namespace", ns, "instance", instance),
+		prefix:         namePrefix(cfg.Provider.Kubernetes.NamePrefix),
+		selector:       instanceSelector(instance),
+		identity:       processIdentity(),
+		events:         make(chan engine.Instance, eventBufferSize),
+		synced:         make(chan struct{}),
+		stopped:        make(chan struct{}),
+		tokens:         map[string]tokenEntry{},
+		warned:         map[string]bool{},
+		replayIDs:      map[string]struct{}{},
+		replayCh:       make(chan struct{}, 1),
+		now:            time.Now,
+		newSuffix:      randomSuffix,
+		sendTimeout:    defaultSendTimeout,
+		resync:         defaultResync,
+		replayDelay:    defaultReplayDelay,
+		gcInterval:     defaultGCInterval,
+		gcFirstDelay:   defaultGCFirstDelay,
+		orphanMinAge:   defaultOrphanMinAge,
+		// deadlineFirstDelay is 0: a gateway renews the deadlines as soon as
+		// its pod cache is synced, also after a long outage.
 	}
 	return p, nil
 }
@@ -348,10 +370,15 @@ func (p *Provider) Run(ctx context.Context) error {
 	p.log.Info("engine pod cache synced", "pods", len(inf.GetStore().ListKeys()))
 
 	wg.Go(func() { p.gcLoop(ctx) })
+	wg.Go(func() { p.deadlineLoop(ctx) })
 	wg.Go(func() { p.replayLoop(ctx) })
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+// SetMetrics sets the metrics the provider updates (deadline renewals).
+// Call it before Run.
+func (p *Provider) SetMetrics(m *metrics.Metrics) { p.metrics = m }
 
 // WaitSynced implements engine.Provider.
 func (p *Provider) WaitSynced(ctx context.Context) error {
@@ -444,6 +471,9 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 		Name: req.ID, Key: req.Key, Warm: req.Warm, User: req.User,
 		ProfileName: req.ProfileName, Profile: req.Profile, SpecHash: hash,
 	})
+	// Outside the spec hash: changing engine.gatewayTimeout never replaces
+	// engines (deadline.go).
+	p.armDeadline(pod, req.ProfileName, p.now())
 	secret := p.secret(req.ID, req.Token, req.Profile)
 	secrets := p.client.CoreV1().Secrets(p.namespace)
 	if req.Profile.Persistence != nil {
@@ -481,6 +511,7 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 	}
 	p.log.Debug("engine pod created", "engine", created.Name, "key", req.Key.String(), "profile", req.ProfileName,
 		"warm", req.Warm, "user", req.User)
+	p.checkClock(created)
 
 	inst, err := instanceFromPod(created)
 	if err != nil { // cannot happen: the annotations were rendered above
@@ -715,6 +746,11 @@ func (p *Provider) resolve(ctx context.Context, pod *corev1.Pod, secrets map[str
 	if err != nil {
 		p.warnOnce(pod.Name, "ignoring an engine pod with an invalid key annotation", "engine", pod.Name, "err", err)
 		return engine.Instance{}, false
+	}
+	if deadline, _, ok := podDeadline(pod); ok && inst.Phase != engine.PhaseFailed && !deadline.After(p.now()) {
+		// No gateway renewed it in time: the engine stops itself (or, with
+		// an image without the deadline check, should): no new sessions.
+		inst.Phase, inst.Endpoint, inst.Message = engine.PhaseFailed, "", expiredMessage(deadline)
 	}
 	if tok, ok := p.cachedToken(pod.Name); ok {
 		inst.Token = tok

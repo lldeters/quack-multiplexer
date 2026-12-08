@@ -18,6 +18,10 @@
 # directory, the paths that DuckDB keeps writable. Finally it opens the
 # database files and checks that all four scripts ran, the post-start SQL
 # while the server ran, and that the hardened engine's data is intact.
+# Last, an engine with a gateway deadline file (QUACKMUX_GATEWAY_DEADLINE_FILE)
+# must keep serving while the file is missing, empty, garbage or renewed, stop
+# itself gracefully (status 0, not killed by a TERM that follows) once the
+# deadline has passed, and not start at all when it passed before the start.
 #
 # The image build runs it (build argument ENGINE_SELFTEST=true). It also works
 # in derived images:
@@ -149,16 +153,10 @@ check_duckdb_env() {
 	done
 }
 
-# run_scenario NAME PORT CHECK [VAR=VALUE...] starts the engine with the given
-# environment, probes it on PORT, runs the function CHECK (unless it is "-")
-# with NAME, PORT and the engine's log and stops the engine again.
-run_scenario() {
-	local name=$1 port=$2 check=$3 out pid response rc=0 deadline
-	shift 3
-	out=$dir/$name.log
-	say "scenario '$name': starting the engine"
-	env "$@" "$entrypoint" >"$out" 2>&1 &
-	pid=$!
+# wait_serving NAME PORT PID LOG waits until the engine PID serves on PORT
+# and has reported it in LOG.
+wait_serving() {
+	local name=$1 port=$2 pid=$3 out=$4 response deadline
 	deadline=$((SECONDS + timeout))
 	# Wait for the server and for the entrypoint to report it, so that the
 	# SIGTERM below hits a serving engine.
@@ -180,6 +178,19 @@ run_scenario() {
 		fail "scenario '$name': unexpected answer to GET /: $response"
 	fi
 	say "scenario '$name': GET / answered"
+}
+
+# run_scenario NAME PORT CHECK [VAR=VALUE...] starts the engine with the given
+# environment, probes it on PORT, runs the function CHECK (unless it is "-")
+# with NAME, PORT and the engine's log and stops the engine again.
+run_scenario() {
+	local name=$1 port=$2 check=$3 out pid rc=0
+	shift 3
+	out=$dir/$name.log
+	say "scenario '$name': starting the engine"
+	env "$@" "$entrypoint" >"$out" 2>&1 &
+	pid=$!
+	wait_serving "$name" "$port" "$pid" "$out"
 
 	if grep -lsF -f "$dir/token" /proc/[0-9]*/cmdline; then
 		kill -KILL "$pid" 2>/dev/null || true
@@ -267,4 +278,96 @@ if [[ $(grep -c "it's after the start: 1" <<<"$result") != 2 ]]; then
 fi
 say "init SQL from QUACKMUX_INIT_SQL and QUACKMUX_INIT_SQL_FILE ran"
 say "post-start SQL from QUACKMUX_POST_START_SQL and QUACKMUX_POST_START_SQL_FILE ran while the server was running"
+
+# set_deadline OFFSET replaces the deadline file atomically, like the kubelet
+# updates a downward API file, with the time OFFSET seconds from now and no
+# trailing newline (like the annotation).
+set_deadline() {
+	printf '%s' "$(($(date +%s) + $1))" >"$deadline_file.new"
+	mv -f -- "$deadline_file.new" "$deadline_file"
+}
+
+# expect_serving NAME PID WHAT fails if the engine PID has exited.
+expect_serving() {
+	if ! kill -0 "$2" 2>/dev/null; then
+		show_log "$dir/$1.log" >&2
+		fail "scenario '$1': the engine stopped $3"
+	fi
+}
+
+deadline_file=$dir/gateway/deadline
+mkdir -p -- "$dir/gateway"
+name=gateway-deadline
+say "scenario '$name': starting the engine without a deadline file yet"
+env QUACKMUX_PORT=19497 QUACKMUX_GATEWAY_DEADLINE_FILE="$deadline_file" QUACKMUX_GATEWAY_DEADLINE_INTERVAL=1 \
+	"$entrypoint" >"$dir/$name.log" 2>&1 &
+pid=$!
+wait_serving "$name" 19497 "$pid" "$dir/$name.log"
+sleep 2.5
+expect_serving "$name" "$pid" "without a deadline file"
+: >"$deadline_file"
+sleep 2.5
+expect_serving "$name" "$pid" "with an empty deadline file"
+printf 'not a time\n' >"$deadline_file"
+sleep 2.5
+expect_serving "$name" "$pid" "with garbage in the deadline file"
+printf '1 2' >"$deadline_file"
+sleep 2.5
+expect_serving "$name" "$pid" "with spaces inside the number in the deadline file"
+# Renewed well before it passes, also on slow (emulated) builds.
+set_deadline 6
+sleep 1
+set_deadline 3600
+sleep 4.5
+expect_serving "$name" "$pid" "although its deadline was renewed"
+say "scenario '$name': serves without a deadline and with a renewed one"
+set_deadline -1
+deadline_wait=$((SECONDS + 30))
+until grep -q 'gateway deadline passed at' "$dir/$name.log"; do
+	if ! kill -0 "$pid" 2>/dev/null; then
+		break
+	fi
+	if ((SECONDS >= deadline_wait)); then
+		kill -KILL "$pid" 2>/dev/null || true
+		show_log "$dir/$name.log" >&2
+		fail "scenario '$name': the engine did not notice the passed deadline"
+	fi
+	sleep 0.1
+done
+# The pod being deleted meanwhile: one TERM must not kill DuckDB.
+kill -TERM "$pid" 2>/dev/null || true
+rc=0
+wait "$pid" || rc=$?
+show_log "$dir/$name.log"
+if ((rc != 0)) || grep -q 'killing DuckDB' "$dir/$name.log"; then
+	fail "scenario '$name': the engine did not stop gracefully after its deadline passed (status $rc)"
+fi
+if grep -qF -f "$dir/token" "$dir/$name.log"; then
+	fail "scenario '$name': the token appeared in the output"
+fi
+say "scenario '$name': stopped itself gracefully once the deadline had passed"
+
+rc=0
+QUACKMUX_GATEWAY_DEADLINE_FILE=$deadline_file "$entrypoint" >"$dir/$name-late.log" 2>&1 || rc=$?
+show_log "$dir/$name-late.log"
+if ((rc != 0)) || ! grep -q 'gateway deadline passed at' "$dir/$name-late.log" ||
+	grep -q 'starting DuckDB' "$dir/$name-late.log"; then
+	fail "scenario '$name': an engine whose deadline passed before the start started (status $rc)"
+fi
+say "scenario '$name': an engine whose deadline passed before the start does not start DuckDB"
+
+# The deadline passes while the init SQL still runs: the stop interrupts it
+# and is a planned one (exit status 0).
+printf 'SELECT count(*) FROM range(1000000000000);\n' >"$dir/slow-init.sql"
+set_deadline 3
+rc=0
+QUACKMUX_PORT=19498 QUACKMUX_GATEWAY_DEADLINE_FILE=$deadline_file QUACKMUX_GATEWAY_DEADLINE_INTERVAL=1 \
+	QUACKMUX_INIT_SQL_FILE="$dir/slow-init.sql" QUACKMUX_STOP_TIMEOUT=10 \
+	timeout 60 "$entrypoint" >"$dir/$name-init.log" 2>&1 || rc=$?
+show_log "$dir/$name-init.log"
+if ((rc != 0)) || ! grep -q 'gateway deadline passed at' "$dir/$name-init.log" ||
+	! grep -q 'starting DuckDB' "$dir/$name-init.log"; then
+	fail "scenario '$name': an engine whose deadline passed during the init SQL did not stop with status 0 (status $rc)"
+fi
+say "scenario '$name': a deadline that passes during the init SQL stops the engine with status 0"
 say "OK"

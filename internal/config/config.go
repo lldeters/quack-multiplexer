@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -274,6 +275,12 @@ type EngineConfig struct {
 	// FailedRetention keeps failed engines (pods) this long for debugging
 	// before deleting them.
 	FailedRetention Duration `json:"failedRetention"`
+	// GatewayTimeout lets engine pods (provider kubernetes) stop themselves
+	// once no gateway has renewed their deadline for this long: the gateway
+	// is gone (uninstalled, scaled to zero, crash-looping). 0 disables it and
+	// disarms running engines. Default max(2h, 2 *
+	// session.backendHeartbeatTimeout); see EngineGatewayTimeout.
+	GatewayTimeout Duration `json:"gatewayTimeout"`
 }
 
 // LimitsConfig protects the cluster. 0 means unlimited.
@@ -420,6 +427,9 @@ type Profile struct {
 	StartupTimeout *Duration `json:"startupTimeout,omitempty"`
 	IdleTimeout    *Duration `json:"idleTimeout,omitempty"`
 	MaxLifetime    *Duration `json:"maxLifetime,omitempty"`
+	// GatewayTimeout replaces engine.gatewayTimeout for the engines of this
+	// profile (nil keeps it, 0 disables the deadline for them).
+	GatewayTimeout *Duration `json:"gatewayTimeout,omitempty"`
 	// QueryTimeout replaces limits.queryTimeout for sessions on this profile
 	// (nil keeps it, 0 disables the limit).
 	QueryTimeout *Duration `json:"queryTimeout,omitempty"`
@@ -697,6 +707,10 @@ func (c *Config) ApplyDefaults() {
 		e.ReplaceOnSpecChange = &t
 	}
 	setDur(&e.FailedRetention, 10*time.Minute)
+	// Sessions survive a gateway outage only as long as their engine lease
+	// (session.backendHeartbeatTimeout); an engine that stops itself later
+	// loses nothing a returning gateway could still adopt.
+	setDur(&e.GatewayTimeout, max(DefaultGatewayTimeout, 2*ss.BackendHeartbeatTimeout.Duration))
 
 	l := &c.Limits
 	setInt(&l.MaxStartingEngines, 20)
@@ -839,6 +853,9 @@ func (c *Config) Validate() error {
 	if c.Engine.RecoveryGrace.Duration < ss.MaxHeartbeatTimeout.Duration*2/5 {
 		add("engine.recoveryGrace (%s) must cover at least one heartbeat interval (>= 0.4 * session.maxHeartbeatTimeout)", c.Engine.RecoveryGrace.Duration)
 	}
+	if d := c.Engine.GatewayTimeout.Duration; d < 0 || (d > 0 && d < MinGatewayTimeout) {
+		add("engine.gatewayTimeout (%s) must be 0 (off) or at least %s", d, MinGatewayTimeout)
+	}
 
 	switch c.Provider.Type {
 	case "kubernetes":
@@ -893,6 +910,9 @@ func (c *Config) Validate() error {
 		}
 		if p.MaxEngines < 0 || p.MaxEnginesPerUser < 0 {
 			add("profiles.%s.maxEngines and maxEnginesPerUser must not be negative", name)
+		}
+		if g := p.GatewayTimeout; g != nil && (g.Duration < 0 || (g.Duration > 0 && g.Duration < MinGatewayTimeout)) {
+			add("profiles.%s.gatewayTimeout (%s) must be 0 (off) or at least %s", name, g.Duration, MinGatewayTimeout)
 		}
 		for _, l := range p.AllowedShareLevels {
 			checkLevel(fmt.Sprintf("profiles.%s.allowedShareLevels", name), l)
@@ -1028,6 +1048,48 @@ func (c *Config) EngineStartupTimeout(profile string) time.Duration {
 		return p.StartupTimeout.Duration
 	}
 	return c.Engine.StartupTimeout.Duration
+}
+
+// DefaultGatewayTimeout is the lower bound of engine.gatewayTimeout's
+// default, MinGatewayTimeout the smallest value accepted (0 aside): an
+// engine sees a renewal only after the kubelet has updated its downward API
+// file (up to about a minute) and its next check (30s), on top of the
+// renewal interval (1 min for short deadlines).
+const (
+	DefaultGatewayTimeout = 2 * time.Hour
+	MinGatewayTimeout     = 5 * time.Minute
+)
+
+// EngineGatewayTimeout resolves the gateway deadline of a profile's engines
+// (0: none).
+func (c *Config) EngineGatewayTimeout(profile string) time.Duration {
+	if p, ok := c.Profiles[profile]; ok && p.GatewayTimeout != nil {
+		return p.GatewayTimeout.Duration
+	}
+	return c.Engine.GatewayTimeout.Duration
+}
+
+// GatewayTimeouts returns the distinct gateway deadlines in use above 0
+// (engine.gatewayTimeout and the profile overrides), sorted.
+func (c *Config) GatewayTimeouts() []time.Duration {
+	var out []time.Duration
+	if d := c.Engine.GatewayTimeout.Duration; d > 0 {
+		out = append(out, d)
+	}
+	for _, p := range c.Profiles {
+		if p.GatewayTimeout != nil && p.GatewayTimeout.Duration > 0 {
+			out = append(out, p.GatewayTimeout.Duration)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// GatewayRenewInterval is how often the gateway renews a deadline of
+// timeout: a twelfth of it, from 1 min to 10 min. An engine therefore stops
+// between timeout - interval and timeout after the last gateway is gone.
+func GatewayRenewInterval(timeout time.Duration) time.Duration {
+	return min(max(timeout/12, time.Minute), 10*time.Minute)
 }
 
 // EngineMaxLifetime resolves the max lifetime for a profile.

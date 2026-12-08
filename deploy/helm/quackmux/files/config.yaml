@@ -86,6 +86,11 @@ engine:
   replaceOnSpecChange: true
   # Failed engine pods are kept this long for "kubectl describe/logs".
   failedRetention: 10m
+  # Engines stop themselves once no gateway has renewed their deadline for
+  # this long: after an uninstall, with 0 replicas, while the gateway crash-
+  # loops (needs the engine image's deadline check). Above the engine lease
+  # of sessions (session.backendHeartbeatTimeout); 0 switches it off.
+  gatewayTimeout: 2h
 
 limits:
   # Protect the cluster (0 = unlimited).
