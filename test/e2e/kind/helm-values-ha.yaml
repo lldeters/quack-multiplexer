@@ -21,16 +21,23 @@ config:
       bufferBudgetBytes: 268435456
   limits:
     maxEngines: 8
+  # The default size s, small enough for kind; the other sizes and the
+  # former names are not needed here (default extends s, so it goes too).
   profiles:
-    default:
+    s:
       settings:
         memory_limit: 700MB
         threads: "1"
       resources:
+        # Below the limit, unlike the shipped sizes: kind has little memory.
         requests:
           cpu: 100m
           memory: 256Mi
         limits:
-          cpu: "1"
           memory: 1Gi
+    xs: null
+    m: null
+    l: null
+    xl: null
+    default: null
     large: null

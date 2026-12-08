@@ -14,7 +14,7 @@ beschreibt [deploy/kubernetes/README.md](../../kubernetes/README.md); hier steht
 * Ein CNI, das NetworkPolicies durchsetzt, und die Images `ghcr.io/lldeters/quackmux` und
   `ghcr.io/lldeters/duckdb-engine` wie bei Kustomize ([Voraussetzungen](../../kubernetes/README.md#voraussetzungen)).
   Die Chart-Version ist das quackmux-Release; das Gateway-Image hat dessen Tag, das Engine-Image steht in der
-  Konfiguration (`profiles.<name>.image`).
+  Konfiguration (`profileDefaults.image`, für alle Größen).
 * **Ein Gateway pro Namespace**, also ein eigener Namespace pro Release. Die Gateway-Pods aller Releases tragen
   dieselben Labels, und die mitgelieferte Konfiguration nennt dieselbe `provider.kubernetes.instance`: Zwei
   Releases oder ein Release neben einer Kustomize-Installation teilten sich Service-Endpunkte,
@@ -81,7 +81,7 @@ zurück.
 | Wert | Default | Bedeutung |
 |---|---|---|
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/lldeters/quackmux`, `appVersion` des Charts, `IfNotPresent` | Gateway-Image |
-| `imagePullSecrets` | `[]` | Pull-Secrets für das Gateway-Image; Engines: `profiles.<name>.imagePullSecrets` |
+| `imagePullSecrets` | `[]` | Pull-Secrets für das Gateway-Image; Engines: `config.profileDefaults.imagePullSecrets` |
 | `replicas` | 1, mit `ha.enabled` 2 | mehr als eine Replika nur mit `ha.enabled` |
 | `ha.enabled` | `false` | Leader-Election wie `overlays/ha` ([Hochverfügbarkeit](#hochverfügbarkeit)) |
 | `ha.rollingUpdate.maxSurge`, `…maxUnavailable` | 1, 0 | Rollout mit `ha.enabled` |
@@ -121,12 +121,24 @@ Originalen abweichen. Zwei Wege, sie zu ändern:
   config:
     limits:
       maxEngines: 80
+    profileDefaults:                                          # gilt für alle Engine-Größen
+      image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # eigene Registry
+      imagePullSecrets: [{name: registry}]
     profiles:
-      default:
-        image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # eigene Registry
-        imagePullSecrets: [{name: registry}]
-      large: null                                             # Profil entfernen
+      xl: null                                                # Größe entfernen
+      l:
+        maxEngines: 4                                         # höchstens 4 Engines der Größe l
   ```
+
+  Werte für alle Engines eures Clusters (Registry, Pull-Secrets, Service-Account, Labels, Annotationen,
+  Node-Auswahl) gehören nach `config.profileDefaults`, die Größen selbst (`xs` bis `xl`) bleiben die des Charts
+  ([Engine-Größen](../../kubernetes/README.md#engine-größen)). Ein `null` in `config` entfernt den Schlüssel aus der
+  Datei, bevor das Gateway sie liest: Ein Profil erbt den Wert dann wieder von `profileDefaults` oder seinem
+  `extends`. Einen geerbten Wert entfernt nur ein `null` in einer eigenen Datei (`configYaml`).
+
+  Eine Größe, von der ein anderes Profil erbt, nur zusammen mit diesem entfernen: `l: null` braucht
+  `large: null`, `s: null` braucht `default: null` (und `defaults.profile` auf einer verbliebenen Größe). Sonst
+  bricht das Chart beim Rendern ab (`profiles.large extends l, which the configuration does not define`).
 
 * **`configYaml`: eine eigene, vollständige Datei** (wie `configMapGenerator` mit `behavior: replace`), auf die
   `config` dann noch angewendet wird:

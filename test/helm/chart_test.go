@@ -188,7 +188,8 @@ func TestChartConfigs(t *testing.T) {
 			"--set", "config.audit.enabled=false",
 			"--set", "config.limits.maxSessionsPerUser=0",
 			"--set", "config.profiles.large=null",
-			"--set", "config.profiles.default.image=registry.example.com/duckdb-engine:custom"))
+			"--set", "config.profileDefaults.image=registry.example.com/duckdb-engine:custom",
+			"--set", "config.profiles.xs.image=registry.example.com/duckdb-engine:xs"))
 		cfg := validateConfig(t, text)
 		if cfg.Limits.MaxEngines != 80 || cfg.Limits.MaxSessionsPerUser != 0 || cfg.Audit.Enabled {
 			t.Errorf("limits %+v, audit %+v: the values were not merged in", cfg.Limits, cfg.Audit)
@@ -196,9 +197,18 @@ func TestChartConfigs(t *testing.T) {
 		if _, ok := cfg.Profiles["large"]; ok {
 			t.Error("profile large was not removed")
 		}
-		def := cfg.Profiles["default"]
-		if def.Image != "registry.example.com/duckdb-engine:custom" || def.Settings["memory_limit"] != "3GB" {
-			t.Errorf("profile default %+v: want the shipped profile with the new image", def)
+		// profileDefaults reaches every size and the former names, which
+		// extend the sizes; a profile's own image wins.
+		for _, name := range []string{"s", "m", "l", "xl", "default"} {
+			if p := cfg.Profiles[name]; p.Image != "registry.example.com/duckdb-engine:custom" {
+				t.Errorf("profile %s has the image %q, want the one of profileDefaults", name, p.Image)
+			}
+		}
+		if xs := cfg.Profiles["xs"]; xs.Image != "registry.example.com/duckdb-engine:xs" {
+			t.Errorf("profile xs has the image %q, want its own", xs.Image)
+		}
+		if def := cfg.Profiles["default"]; def.Settings["memory_limit"] != "3GB" || def.Extends != "s" {
+			t.Errorf("profile default %+v: want the shipped profile s", def)
 		}
 		if cfg.Limits.MaxSessions != 2000 {
 			t.Errorf("limits.maxSessions is %d: values that were not set must keep the shipped value", cfg.Limits.MaxSessions)
@@ -230,6 +240,9 @@ func TestChartRefuses(t *testing.T) {
 		{"own configuration with another engine namespace", "analytics", []string{"--set-file", "configYaml=" + base}, "release namespace"},
 		{"engine namespace by values", "quackmux", []string{"--set", "config.provider.kubernetes.namespace=other"}, "release namespace"},
 		{"configuration that is no map", "quackmux", []string{"--set", "configYaml=- a"}, "not a YAML map"},
+		// large extends l: removing l alone would stop the gateway at start-up.
+		{"size removed that another profile extends", "quackmux", []string{"--set", "config.profiles.l=null"}, "profiles.large extends l, which the configuration does not define"},
+		{"profile that extends an unknown one", "quackmux", []string{"--set", "config.profiles.mine.extends=nope"}, "profiles.mine extends nope"},
 		{"service account without a name", "quackmux", []string{"--set", "serviceAccount.create=false"}, "serviceAccount.name is required"},
 		{"unknown value", "quackmux", []string{"--set", "ha.enable=true"}, "enable"},
 		// The chart stops rendering a Secret it generates once it is named as

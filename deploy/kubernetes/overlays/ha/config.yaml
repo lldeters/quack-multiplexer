@@ -26,7 +26,7 @@ auth:
 defaults:
   shareLevel: USER
   subdomain: default
-  profile: default
+  profile: s
 
 session:
   idleTimeout: 6h
@@ -68,46 +68,93 @@ provider:
     namespace: quackmux
     instance: default
 
+# Engine sizes as in ../../base/config.yaml (the rules behind the values are
+# explained there). Values every profile inherits; a profile's own values
+# win, maps are merged, null removes a value.
+profileDefaults:
+  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
+  imagePullPolicy: IfNotPresent
+
 profiles:
-  default:
-    description: "Standard engine: 1-2 CPUs, 4 GiB memory"
-    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
-    imagePullPolicy: IfNotPresent
-    # Spill space twice limits.memory; the disk limit adds 2 GiB for the log
-    # and other files in /tmp (see ../../base/config.yaml).
+  xs:
+    description: "XS: 0.5 CPU, 2 GiB memory"
+    settings:
+      memory_limit: 1.5GB
+      threads: "1"
+      max_temp_directory_size: 4GiB
+    resources:
+      requests: {cpu: 500m, memory: 2Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 2Gi, ephemeral-storage: 6Gi}
+
+  s:
+    description: "S: 1 CPU, 4 GiB memory (default)"
     settings:
       memory_limit: 3GB
       threads: "2"
       max_temp_directory_size: 8GiB
     resources:
-      requests:
-        cpu: "1"
-        memory: 2Gi
-        ephemeral-storage: 1Gi
-      limits:
-        cpu: "2"
-        memory: 4Gi
-        ephemeral-storage: 10Gi
+      requests: {cpu: "1", memory: 4Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 4Gi, ephemeral-storage: 10Gi}
 
-  large:
-    description: "Large engine for heavy queries: 4 CPUs, 16 GiB memory"
+  m:
+    description: "M: 2 CPUs, 8 GiB memory"
+    settings:
+      memory_limit: 6GB
+      threads: "4"
+      max_temp_directory_size: 16GiB
+    resources:
+      requests: {cpu: "2", memory: 8Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 8Gi, ephemeral-storage: 18Gi}
+
+  # l and xl: a dedicated engine per user or per connection only, nobody
+  # shares one with other users. They reserve a lot while they wait for
+  # sessions, hence the shorter idle timeouts, and the profile limits keep
+  # a few users from reserving the cluster (limits.maxEngines counts
+  # engines, whatever their size). Adjust the limits to your nodes.
+  l:
+    description: "L: 4 CPUs, 16 GiB memory, USER and CONNECTION only"
     allowedShareLevels: [USER, CONNECTION]
+    idleTimeout: 15m
+    maxEngines: 8
+    maxEnginesPerUser: 2
     settings:
       memory_limit: 12GB
       threads: "4"
       max_temp_directory_size: 32GiB
     resources:
-      requests:
-        cpu: "4"
-        memory: 16Gi
-        ephemeral-storage: 1Gi
-      limits:
-        cpu: "4"
-        memory: 16Gi
-        ephemeral-storage: 34Gi
+      requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 16Gi, ephemeral-storage: 34Gi}
+    # Pre-started engines for share_level=connection (0 = none). Each warm
+    # engine reserves the resources above while it waits.
     # warmPool:
     #   size: 0
+    # Large pods may need a new node first (cluster autoscaler):
     # startupTimeout: 10m
+
+  xl:
+    description: "XL: 8 CPUs, 32 GiB memory, USER and CONNECTION only"
+    allowedShareLevels: [USER, CONNECTION]
+    idleTimeout: 10m
+    maxEngines: 4
+    maxEnginesPerUser: 1
+    settings:
+      memory_limit: 24GB
+      threads: "8"
+      max_temp_directory_size: 64GiB
+    resources:
+      requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 1Gi}
+      limits: {memory: 32Gi, ephemeral-storage: 66Gi}
+
+  # The profile names of quackmux 0.1, for tokens that still name them.
+  # They are separate profiles: a connection with profile=default gets an
+  # engine of its own next to one with profile=s. Remove them once no
+  # client uses them (Helm: config.profiles.default: null).
+  default:
+    extends: s
+    description: "Former name of s"
+  large:
+    extends: l
+    description: "Former name of l"
 
 audit:
   enabled: true

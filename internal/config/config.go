@@ -25,15 +25,20 @@ type Config struct {
 	Defaults SessionOptions `json:"defaults"`
 	// Overrides adjust defaults and permissions for matching users/groups.
 	// The first matching entry wins.
-	Overrides []Override         `json:"overrides,omitempty"`
-	Session   SessionConfig      `json:"session"`
-	Engine    EngineConfig       `json:"engine"`
-	Limits    LimitsConfig       `json:"limits"`
-	Provider  ProviderConfig     `json:"provider"`
-	Profiles  map[string]Profile `json:"profiles"`
-	Audit     AuditConfig        `json:"audit"`
-	HA        HAConfig           `json:"ha"`
-	Log       LogConfig          `json:"log"`
+	Overrides []Override     `json:"overrides,omitempty"`
+	Session   SessionConfig  `json:"session"`
+	Engine    EngineConfig   `json:"engine"`
+	Limits    LimitsConfig   `json:"limits"`
+	Provider  ProviderConfig `json:"provider"`
+	// ProfileDefaults holds values that every profile inherits (image,
+	// serviceAccountName, labels, ...). A profile's own values win: maps are
+	// merged key by key, other values replace the inherited ones, and null
+	// removes them (see resolveProfiles).
+	ProfileDefaults Profile            `json:"profileDefaults,omitempty"`
+	Profiles        map[string]Profile `json:"profiles"`
+	Audit           AuditConfig        `json:"audit"`
+	HA              HAConfig           `json:"ha"`
+	Log             LogConfig          `json:"log"`
 }
 
 // ServerConfig configures the Quack-facing listener.
@@ -356,6 +361,11 @@ type StaticEngine struct {
 // Profile describes one kind of engine.
 type Profile struct {
 	Description string `json:"description,omitempty"`
+	// Extends names a profile whose values this one inherits, with the
+	// merge rules of profileDefaults; chains are allowed, cycles are not.
+	// The parent's values come after profileDefaults and before the
+	// profile's own.
+	Extends string `json:"extends,omitempty"`
 	// Image is the engine container image (DuckDB 2.0 with quack). It
 	// replaces the image of the podTemplate's engine container; without
 	// both, DefaultEngineImage applies.
@@ -391,7 +401,22 @@ type Profile struct {
 	// Persistence gives every engine key of the profile its own
 	// PersistentVolumeClaim (Kubernetes provider only).
 	Persistence *PersistenceConfig `json:"persistence,omitempty"`
-	// Lifecycle overrides (nil = engine.* defaults).
+	// MaxEngines bounds the engines of this profile, warm ones included,
+	// and MaxEnginesPerUser the engines of this profile that one user
+	// started or claimed (0 = no bound beyond limits.*). limits.maxEngines
+	// and limits.maxEnginesPerUser count engines whatever their size; these
+	// keep a few users from reserving the cluster with large engines. A
+	// profile that inherits a limit through extends shares it with the
+	// profile that sets it (Config.ProfileLimitScope).
+	MaxEngines        int `json:"maxEngines,omitempty"`
+	MaxEnginesPerUser int `json:"maxEnginesPerUser,omitempty"`
+	// maxEnginesScope and maxEnginesPerUserScope name the profile that sets
+	// MaxEngines and MaxEnginesPerUser: this one or one it extends. Empty
+	// means this one.
+	maxEnginesScope, maxEnginesPerUserScope string
+	// Lifecycle overrides (nil = engine.* defaults). IdleTimeout covers
+	// USER, GROUP and SERVER engines; CONNECTION engines keep
+	// engine.idleTimeout.CONNECTION (see EngineIdleTimeout).
 	StartupTimeout *Duration `json:"startupTimeout,omitempty"`
 	IdleTimeout    *Duration `json:"idleTimeout,omitempty"`
 	MaxLifetime    *Duration `json:"maxLifetime,omitempty"`
@@ -505,8 +530,31 @@ func Load(path string) (*Config, error) {
 // Parse decodes YAML, applies defaults and validates.
 func Parse(raw []byte) (*Config, error) {
 	var c Config
+	// The first pass checks the file as written: unknown fields, duplicate
+	// keys and types, also those of profileDefaults and of profiles that
+	// are only inherited from.
 	if err := yaml.UnmarshalStrict(raw, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	extends := make(map[string]string, len(c.Profiles))
+	for name, p := range c.Profiles {
+		extends[name] = p.Extends
+	}
+	res, err := resolveProfiles(raw, extends)
+	if err != nil {
+		return nil, err
+	}
+	if res.json != nil {
+		c = Config{}
+		if err := yaml.UnmarshalStrict(res.json, &c); err != nil {
+			return nil, fmt.Errorf("parse config: %w", err)
+		}
+		for name, sc := range res.scopes {
+			if p, ok := c.Profiles[name]; ok {
+				p.maxEnginesScope, p.maxEnginesPerUserScope = sc.maxEngines, sc.maxEnginesPerUser
+				c.Profiles[name] = p
+			}
+		}
 	}
 	c.ApplyDefaults()
 	if err := c.Validate(); err != nil {
@@ -753,6 +801,13 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.ProfileDefaults.MaxEngines != 0 || c.ProfileDefaults.MaxEnginesPerUser != 0 {
+		add("profileDefaults.maxEngines and maxEnginesPerUser are not allowed: limits.maxEngines and " +
+			"limits.maxEnginesPerUser bound all profiles together; set the limits of a size in its profile")
+	}
+	if c.ProfileDefaults.Extends != "" {
+		add("profileDefaults.extends is not allowed: profileDefaults applies to every profile")
+	}
 	for lvl := range c.Engine.IdleTimeout {
 		checkLevel("engine.idleTimeout", lvl)
 	}
@@ -829,6 +884,9 @@ func (c *Config) Validate() error {
 		}
 		if p.WarmPool.Size < 0 || p.WarmPool.Size > 64 {
 			add("profiles.%s.warmPool.size must be between 0 and 64", name)
+		}
+		if p.MaxEngines < 0 || p.MaxEnginesPerUser < 0 {
+			add("profiles.%s.maxEngines and maxEnginesPerUser must not be negative", name)
 		}
 		for _, l := range p.AllowedShareLevels {
 			checkLevel(fmt.Sprintf("profiles.%s.allowedShareLevels", name), l)
@@ -925,11 +983,33 @@ func isIdentifier(s string) bool {
 }
 
 // EngineIdleTimeout resolves the idle timeout for a share level and profile.
+// A profile's idleTimeout applies to its USER, GROUP and SERVER engines;
+// CONNECTION engines keep engine.idleTimeout.CONNECTION (default: they end
+// with their session), since no other session can ever use them.
 func (c *Config) EngineIdleTimeout(level, profile string) time.Duration {
-	if p, ok := c.Profiles[profile]; ok && p.IdleTimeout != nil {
+	level = strings.ToUpper(level)
+	if p, ok := c.Profiles[profile]; ok && p.IdleTimeout != nil && level != "CONNECTION" {
 		return p.IdleTimeout.Duration
 	}
-	return c.Engine.IdleTimeout[strings.ToUpper(level)].Duration
+	return c.Engine.IdleTimeout[level].Duration
+}
+
+// ProfileLimitScope returns the profile whose maxEngines (or, with perUser,
+// maxEnginesPerUser) applies to profile: the profile itself, or the profile
+// of its extends chain that sets the limit. The engines of all profiles
+// with the same scope count against the limit together, so that a profile
+// that only extends another one (a transitional name, a variant on other
+// nodes) does not get a budget of its own.
+func (c *Config) ProfileLimitScope(profile string, perUser bool) string {
+	p := c.Profiles[profile]
+	scope := p.maxEnginesScope
+	if perUser {
+		scope = p.maxEnginesPerUserScope
+	}
+	if scope == "" {
+		return profile
+	}
+	return scope
 }
 
 // EngineStartupTimeout resolves the startup timeout for a profile.

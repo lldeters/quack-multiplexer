@@ -82,7 +82,7 @@ DEV_ARGS=(-f "$KIND_DIR/helm-values-dev.yaml" "${IMAGE_ARGS[@]}"
 HA_TOKEN=helm-e2e-$RUN_ID-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 HA_USER=e2e-helm-alice-$RUN_ID
 HA_ARGS=(-f "$KIND_DIR/helm-values-ha.yaml" "${IMAGE_ARGS[@]}"
-	--set "config.profiles.default.image=$ENGINE_IMAGE"
+	--set "config.profileDefaults.image=$ENGINE_IMAGE"
 	--set "users[0].name=$HA_USER"
 	--set "users[0].tokens[0].sha256=$(printf '%s' "$HA_TOKEN" | sha256sum | awk '{ print $1 }')")
 

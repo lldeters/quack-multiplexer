@@ -97,6 +97,21 @@ profiles:
         memory: 1Gi
         ephemeral-storage: 4Gi
 
+  # An engine size like those of ../../base/config.yaml, scaled down for
+  # kind (scenario k9 of test/e2e/kind/test.sh): it inherits image and
+  # resources of default, drops the CPU limit and allows one engine per user.
+  sized:
+    extends: default
+    description: "Development engine size: 2 threads, no CPU limit"
+    allowedShareLevels: [USER, CONNECTION]
+    maxEnginesPerUser: 1
+    settings:
+      memory_limit: 600MB
+      threads: "2"
+    resources:
+      limits:
+        cpu: null
+
   persistent:
     description: "Development engine with a data volume per user"
     image: quackmux/duckdb-engine:2.0.0

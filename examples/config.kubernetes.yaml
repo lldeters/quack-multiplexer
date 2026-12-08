@@ -193,10 +193,10 @@ overrides: []
 #     groups: []
 #     defaults:
 #       shareLevel: CONNECTION
-#       profile: large
+#       profile: l
 #     # What matching users may request ([] = no extra restriction).
 #     allowedShareLevels: [CONNECTION]
-#     allowedProfiles: [large]
+#     allowedProfiles: [l]
 #     # Replaces limits.maxSessionsPerUser for matching users (0 = keep it).
 #     maxSessions: 20
 #     # Replaces the query time limit of the profile and limits.queryTimeout
@@ -233,8 +233,8 @@ session:
   checkInterval: 5s
 
 # -----------------------------------------------------------------------------
-# Engine lifecycle. Profiles can override startupTimeout, idleTimeout and
-# maxLifetime.
+# Engine lifecycle. Profiles can override startupTimeout, idleTimeout (of
+# their USER, GROUP and SERVER engines) and maxLifetime.
 engine:
   # Launch budget until an engine is ready
   # (Kyuubi: kyuubi.session.engine.initialize.timeout).
@@ -285,7 +285,8 @@ limits:
   maxEngines: 0
   # Engines a user caused to be started or claimed (a warm engine), of any
   # share level: also a SERVER or GROUP engine (e.g. for a new subdomain)
-  # counts against the user whose session started it.
+  # counts against the user whose session started it. Draining engines do
+  # not count here (they end with their last session), only for maxEngines.
   maxEnginesPerUser: 0
   # Engines launching at the same time (0 means the default, 20).
   maxStartingEngines: 20
@@ -364,6 +365,36 @@ provider:
     failureThreshold: 3
 
 # -----------------------------------------------------------------------------
+# Values that every profile inherits: the fields of a profile (below) except
+# extends, e.g. the engine image of the cluster's registry, pull secrets,
+# service account, node selection or labels. A profile is profileDefaults,
+# then the profiles of its extends chain from the root down, then its own
+# fields, each merged over the previous result like the Helm chart's config
+# values (a JSON merge patch, RFC 7386):
+#   - maps (settings, labels, annotations, nodeSelector, resources,
+#     resources.limits, ...) are merged key by key,
+#   - every other value replaces the inherited one, lists (env, tolerations,
+#     imagePullSecrets, allowedShareLevels, ...) and "" or [] included:
+#     leave a field out to inherit it,
+#   - null removes the inherited value (resources.limits.cpu: null drops an
+#     inherited CPU limit). In the Helm chart's values a null removes the key
+#     from the chart's configuration file instead, before quackmux reads it:
+#     the value is then inherited again (deploy/helm/quackmux/README.md).
+# The engines of two profiles are separate even if their values are the same
+# (the profile is part of the engine key). validate (and the gateway's start)
+# warns about profiles whose settings do not fit their resources
+# (memory_limit above 90% of limits.memory, max_temp_directory_size not below
+# limits.ephemeral-storage, threads above limits.cpu).
+profileDefaults: {}
+# profileDefaults:
+#   image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+#   imagePullSecrets:
+#     - name: registry-credentials
+#   serviceAccountName: duckdb-engine
+#   labels:
+#     team: analytics
+
+# -----------------------------------------------------------------------------
 # Engine profiles: what an engine looks like. Names must not be empty or
 # contain any of / # ? & = or space. Without any profile a profile "default"
 # with the defaults below exists.
@@ -371,6 +402,13 @@ profiles:
   default:
     # Free text for operators (admin API).
     description: ""
+    # Inherit the fields of another profile (merge rules: profileDefaults
+    # above). The named profile may extend a further one; cycles are an
+    # error. Neither extends nor description changes the engines' pods, so
+    # moving values between profiles does not replace running engines as
+    # long as the result is the same.
+    extends: ""
+    # extends: s
     # Engine container image: DuckDB 2.0 with the quack and httpfs extensions
     # (images/engine). Without it, the image of the podTemplate's engine
     # container applies, else ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1. The engine
@@ -418,11 +456,11 @@ profiles:
     # options are global; options with session scope only affect the init
     # script's own connection.
     settings: {}
-    # The values of the default profile in deploy/kubernetes/base:
+    # The values of the size s in deploy/kubernetes/base:
     # settings:
     #   memory_limit: 3GB
     #   threads: "2"
-    #   # Spill space (here twice limits.memory). A query that needs more
+    #   # Spill space (twice limits.memory). A query that needs more
     #   # fails with an error; without the setting DuckDB may fill 90% of
     #   # the node's free disk. Keep it below
     #   # resources.limits.ephemeral-storage.
@@ -482,10 +520,30 @@ profiles:
     #   # Added to new claims, e.g. for backup tools.
     #   labels: {}
     #   annotations: {}
+    # Engines of this profile (0 = no limit of its own; limits.maxEngines
+    # applies as well): starting, ready and draining ones, warm ones
+    # included. Beyond it a new engine fails with "engine limit reached for
+    # profile <name>"; the warm pool is only refilled below it (validate
+    # warns if warmPool.size is not below it). A profile that inherits the
+    # limit through extends shares it: the engines of both count together
+    # (the error names the profile that sets it). Set the limit in the
+    # child, or null it, to give the child a budget of its own. Not allowed
+    # in profileDefaults (limits.maxEngines bounds all profiles together).
+    maxEngines: 0
+    # Engines of this profile that one user caused to be started or claimed
+    # from the warm pool, of any share level (0 = no limit of its own;
+    # limits.maxEnginesPerUser applies as well). Sessions on an engine that
+    # already runs do not count, nor do draining engines. Shared with
+    # inheriting profiles like maxEngines; not allowed in profileDefaults.
+    maxEnginesPerUser: 0
+    # maxEngines: 4
+    # maxEnginesPerUser: 1
     # Lifecycle overrides (null = the engine.* value).
     startupTimeout: null
     # startupTimeout: 10m
-    # One idle timeout for all share levels of this profile.
+    # One idle timeout for the USER, GROUP and SERVER engines of this
+    # profile. CONNECTION engines keep engine.idleTimeout.CONNECTION (0s:
+    # they end with their session).
     idleTimeout: null
     # idleTimeout: 5m
     maxLifetime: null
@@ -580,17 +638,33 @@ profiles:
     #           matchLabels:
     #             app.kubernetes.io/component: engine
 
-  # A second profile, requested with the token option profile=large:
-  # large:
-  #   description: "4 CPUs, 16 GiB"
+  # A second profile, requested with the token option profile=l. The
+  # configuration of deploy/kubernetes/base ships five sizes like it (xs, s,
+  # m, l, xl; deploy/kubernetes/README.md, "Engine-Größen"): the memory
+  # request equals the limit, the CPU is only requested (no CPU limit),
+  # memory_limit is about 75% of limits.memory, the spill space twice
+  # limits.memory and limits.ephemeral-storage the spill space plus 2Gi.
+  # l:
+  #   description: "Size l: 4 CPUs, 16 GiB, 32 GiB spill"
   #   allowedShareLevels: [USER, CONNECTION]
+  #   idleTimeout: 15m
+  #   maxEngines: 8
+  #   maxEnginesPerUser: 2
   #   settings:
   #     memory_limit: 12GB
   #     threads: "4"
   #     max_temp_directory_size: 32GiB
   #   resources:
   #     requests: {cpu: "4", memory: 16Gi, ephemeral-storage: 1Gi}
-  #     limits: {cpu: "4", memory: 16Gi, ephemeral-storage: 34Gi}
+  #     limits: {memory: 16Gi, ephemeral-storage: 34Gi}
+  # A profile that only changes a few values of another one, e.g. l on the
+  # nodes of a dedicated pool:
+  # l-dedicated:
+  #   extends: l
+  #   nodeSelector:
+  #     node-pool: duckdb
+  #   tolerations:
+  #     - {key: dedicated, operator: Equal, value: duckdb, effect: NoSchedule}
 
 # -----------------------------------------------------------------------------
 # Query audit log.

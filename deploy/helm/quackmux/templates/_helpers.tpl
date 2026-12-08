@@ -211,9 +211,11 @@ with the values "config" merged in. Unchanged it is the text as it is,
 comments included; otherwise the merged configuration rendered anew.
 
 It fails for a configuration that the chart cannot run: one whose ha.enabled
-differs from the chart's, or one that launches engines outside the release
+differs from the chart's, one that launches engines outside the release
 namespace (the chart's Role, NetworkPolicies and the engines' data volumes
-live in the release namespace).
+live in the release namespace), or one with a profile that extends a profile
+the configuration does not define, e.g. after config.profiles.l: null while
+large extends l (the gateway would refuse it at start-up).
 */}}
 {{- define "quackmux.config" -}}
 {{- $text := .Values.configYaml -}}
@@ -240,6 +242,17 @@ live in the release namespace).
 {{- end -}}
 {{- if ne (toString (dig "ha" "enabled" false $cfg)) (toString (eq .Values.ha.enabled true)) -}}
 {{- fail (printf "the configuration sets ha.enabled %v, the chart value ha.enabled is %v: they must match (the chart value selects replicas, rollout strategy and Service selector)" (dig "ha" "enabled" false $cfg) (eq .Values.ha.enabled true)) -}}
+{{- end -}}
+{{- $profiles := get $cfg "profiles" -}}
+{{- if kindIs "map" $profiles -}}
+{{- range $name, $p := $profiles -}}
+{{- if and (kindIs "map" $p) (hasKey $p "extends") (get $p "extends") -}}
+{{- $parent := toString (get $p "extends") -}}
+{{- if not (kindIs "map" (get $profiles $parent)) -}}
+{{- fail (printf "profiles.%s extends %s, which the configuration does not define: remove %s too (config.profiles.%s: null) or let it extend another profile (deploy/kubernetes/README.md, \"Engine-Größen\")" $name $parent $name $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if eq (toString (dig "provider" "type" "kubernetes" $cfg)) "kubernetes" -}}
 {{- $ns := toString (dig "provider" "kubernetes" "namespace" "" $cfg) -}}

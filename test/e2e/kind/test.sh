@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # End-to-end scenarios against the kind cluster prepared by setup.sh: engine
-# pods per share level, the loss of an engine pod, a gateway restart and
-# engines with a data volume per key (persistent profile), all with real
-# DuckDB 2.0 clients (see ../README.md).
+# pods per share level, the loss of an engine pod, a gateway restart, engines
+# with a data volume per key (persistent profile) and an engine size with its
+# limits (profile sized), all with real DuckDB 2.0 clients (see ../README.md).
 #
 #   bash test/e2e/kind/test.sh
 #
@@ -710,6 +710,49 @@ scenario_volume_admin() {
 	ok "claim $claim is deleted"
 }
 
+# k9: an engine size (profile sized of the dev overlay, which extends
+# default): the engine gets the size's settings and the inherited resources
+# without the CPU limit it removes; the size refuses a second engine of the
+# same user (profiles.sized.maxEnginesPerUser) and the share level GROUP.
+scenario_sizes() {
+	local user=e2e-ivy-$RUN_ID e
+	open_client k9_a "$user" user profile=sized || return 1
+	e=$(engine_of "$user")
+	[ -n "$e" ] || {
+		bad "no engine for $user"
+		return 1
+	}
+	session_send k9_a "SELECT 'k9-threads=' || x AS result FROM remote.query('SELECT current_setting(''threads'')::VARCHAR AS x');
+SELECT 'k9-memory=' || x AS result FROM remote.query('SELECT current_setting(''memory_limit'') AS x');" || return 1
+	session_wait k9_a 'k9-memory=' 60 || return 1
+	expect_output "$E2E_WORK/k9_a.log" 'k9-threads=2' "the engine of profile sized runs with threads = 2" || return 1
+	expect_output "$E2E_WORK/k9_a.log" 'k9-memory=572.2 MiB' "the engine of profile sized runs with memory_limit 600MB" || return 1
+	expect_eq "$(kctl -n "$NS" get pod "$e" -o jsonpath='{.metadata.labels.quackmux\.io/profile}')" sized \
+		"engine $e has the profile sized" || return 1
+	expect_eq "$(kctl -n "$NS" get pod "$e" -o jsonpath='{.spec.containers[0].resources.limits.memory}/{.spec.containers[0].resources.limits.cpu}')" 1Gi/ \
+		"engine $e inherits limits.memory of default and has no CPU limit" || return 1
+	session_start k9_b "${CLIENT_CMD[@]}" || return 1
+	session_send k9_b "$(client_preamble)
+$(secret_sql "$user" user "profile=sized&subdomain=other")
+$(attach_sql)
+SELECT 'k9_b-done' AS result;" || return 1
+	session_wait k9_b 'k9_b-done' 60 '' || return 1
+	expect_output "$E2E_WORK/k9_b.log" 'engine limit reached for profile sized' \
+		"a second engine of the size for $user is refused (profiles.sized.maxEnginesPerUser)" || return 1
+	session_end k9_b || true
+	session_start k9_c "${CLIENT_CMD[@]}" || return 1
+	session_send k9_c "$(client_preamble)
+$(secret_sql "$user" group profile=sized)
+$(attach_sql)
+SELECT 'k9_c-done' AS result;" || return 1
+	session_wait k9_c 'k9_c-done' 60 '' || return 1
+	expect_output "$E2E_WORK/k9_c.log" 'does not allow share level GROUP' \
+		"the size refuses share level GROUP (allowedShareLevels)" || return 1
+	session_end k9_c || true
+	close_client k9_a || return 1
+	terminate_engine "$e" || return 1
+}
+
 # cleanup_volumes deletes the claims of this run's users (their keys contain
 # the run id; a long name may be cut short); claims of engines that still stop
 # are deleted once they are gone.
@@ -760,5 +803,6 @@ run_scenario k5 "persistence: a new session waits for the drained engine; the da
 run_scenario k6 "persistence: two users get two claims" scenario_persistent_users
 run_scenario k7 "persistence: a profile change replaces the engine without overlap" scenario_persistent_replace
 run_scenario k8 "persistence: the admin API lists and deletes data volumes" scenario_volume_admin
+run_scenario k9 "engine sizes: settings, inherited resources and profile limits" scenario_sizes
 
 summary "kind e2e" || exit 1
