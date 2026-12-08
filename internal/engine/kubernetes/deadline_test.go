@@ -226,6 +226,7 @@ func TestRenewDeadlines(t *testing.T) {
 	e.add(t, fresh, late, old, expired, switchedOff, ended)
 	ctx := e.start(t)
 
+	e.p.deadlineRounds = 1 // a round as leader ran before
 	if !e.p.renewDeadlines(ctx) {
 		t.Fatal("the round did not run")
 	}
@@ -262,6 +263,38 @@ func TestRenewDeadlines(t *testing.T) {
 	}
 	if got := metricValue(t, m, "quackmux_engine_deadline_renewals_total", "result", "disarmed"); got != 1 {
 		t.Errorf("disarmed %v after the second round", got)
+	}
+	// The expired engine still runs (an image without the deadline check):
+	// counted once, not in every round.
+	if got := metricValue(t, m, "quackmux_engine_deadline_renewals_total", "result", "expired"); got != 1 {
+		t.Errorf("expired %v after the second round, want 1", got)
+	}
+}
+
+func TestRenewDeadlinesFirstRoundIsNotLate(t *testing.T) {
+	// After a restart with a raised timeout every deadline is less than
+	// half of the new timeout away; the first round as leader renews them
+	// and reports nothing.
+	cfg := testConfig(t, "engine: {gatewayTimeout: 6h}\n")
+	e := newTestEnv(t, cfg)
+	e.p.now = func() time.Time { return deadlineNow }
+	e.p.deadlineFirstDelay = time.Hour
+	p, sec := e.enginePod("quack-user-alice-aaaaa",
+		engine.Key{ShareLevel: engine.ShareUser, Owner: "alice", Subdomain: "default", Profile: "default"}, false, "tok")
+	e.add(t, sec, armPod(p, deadlineNow.Add(110*time.Minute)))
+	ctx := e.start(t)
+
+	if !e.p.renewDeadlines(ctx) {
+		t.Fatal("the round did not run")
+	}
+	if logs := e.logs.String(); strings.Contains(logs, "not renewed for more than half") {
+		t.Errorf("first round reported a late renewal:\n%s", logs)
+	}
+	if got, _ := e.annotation(t, p.Name); got != formatDeadline(deadlineNow.Add(6*time.Hour)) {
+		t.Errorf("deadline %q after the first round", got)
+	}
+	if e.p.deadlineRounds != 1 {
+		t.Errorf("deadlineRounds %d, want 1", e.p.deadlineRounds)
 	}
 }
 

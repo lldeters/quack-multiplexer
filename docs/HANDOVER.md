@@ -1,4 +1,4 @@
-# Übergabe: quackmux weiterbauen (Stand 2026-12-03, Release 0.1.1)
+# Übergabe: quackmux weiterbauen (Stand 2026-12-08, Release 0.1.1)
 
 Diese Datei ist der Übergabeprompt für eine neue Claude-Code-Session in der Cloud. Sie ist vollständig und
 braucht keinen weiteren Kontext.
@@ -212,7 +212,9 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
 12. **Kataloge einschränken geht nur über die Identität:** DuckDB kann einen Iceberg-Katalog beim `ATTACH` nicht auf
     Namespaces begrenzen, und das Gateway filtert keinen Katalog-Traffic. Jede gelistete Tabelle, die die Engine
     nicht laden kann, lässt jedes Quack-`ATTACH` scheitern. Die Identität eines Profils nutzt jeder SQL-Benutzer
-    seiner Engines, und gehärtete Engines können `credential_chain`-Credentials nicht erneuern. Alles in
+    seiner Engines, und gehärtete Engines können `credential_chain`-Credentials nicht erneuern. In einer
+    ungehärteten Engine liest jede Session per `getenv()` auch ein Client-Secret aus dem `initSQL`; gehärtete
+    Engines erreichen einen REST-Katalog nur mit seiner URL in `allowed_directories`. Alles in
     `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“.
 
 ## Nächste Schritte (priorisiert)
@@ -257,7 +259,10 @@ API-Client mit eigener Rate); die Engine liest sie über die Downward-API-Datei 
 und endet nach Ablauf geordnet mit Exit-Code 0 und der Meldung `gateway deadline passed at …`. Bisher liefen Engines
 nach dem Ende des Gateways (Deinstallation, gelöschtes Deployment) unbegrenzt weiter. Metriken
 `quackmux_engine_deadline_renewals_total` und `quackmux_engine_deadline_min_remaining_seconds`, Grund `expired` in
-`quackmux_engines_terminated_total`, Selbsttest des Images und kind-Szenario k11. Begründung des Defaults und
+`quackmux_engines_terminated_total` (abgelaufene Engines zählen einmal pro Pod), Selbsttest des Images und
+kind-Szenario k11. Runden beginnen im festen Abstand ab Rundenbeginn; dauert eine länger, warnt das Gateway. Der
+Error „mehr als die halbe Frist verstrichen“ kommt erst ab der zweiten Runde eines Leaders (nach einem Ausfall wären
+sonst alle Engines betroffen). `validate` nennt den kürzesten sicheren Wert (mit Defaults 68 min). Begründung des Defaults und
 Rollback in `deploy/kubernetes/README.md`, „Engines ohne Gateway“, Alternativen in [docs/design.md](design.md),
 Abschnitt 7.
 
@@ -269,7 +274,9 @@ ein Beispielprofil in `examples/config.kubernetes.yaml`, Einträge in der Fehler
 `enable_external_access = false`). Das Verhalten von DuckDB v2.0.0 (iceberg `4c0c0874c4`) ist gegen einen
 Test-Katalog mit Iceberg-REST-API gemessen: Das eager `ATTACH` beim Start lädt keine Tabellen, das erste Auflisten
 lädt sie; nicht ladbare Tabellen (404, 403) werden zu `UNKNOWN`-Platzhaltern, an denen jedes Quack-`ATTACH`
-scheitert, ohne dass das Engine-Log warnt; 403 auf eine Liste ergibt eine leere Liste. Den Feature-Request an
+scheitert, ohne dass das Engine-Log warnt; 403 auf eine Liste ergibt eine leere Liste. Ebenfalls gemessen: Nach
+`enable_external_access = false` scheitert das Auflisten eines REST-Katalogs, außer seine URL steht in
+`allowed_directories`; dann gehen Auflisten und Token-Erneuerung weiter, `getenv()` bleibt gesperrt. Den Feature-Request an
 duckdb-iceberg gibt es als Entwurf ([docs/upstream/duckdb-iceberg-namespace-filter.md](upstream/duckdb-iceberg-namespace-filter.md)).
 
 1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären

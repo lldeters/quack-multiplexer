@@ -293,9 +293,9 @@ bzw. `--rollback-on-failure` (Helm 4) rollt Helm dann selbst zurück, außer bei
 ([Hochverfügbarkeit](#hochverfügbarkeit)). `helm rollback` stellt Konfiguration und Image einer früheren Revision
 wieder her.
 
-Vor einem Rollback auf ein Chart ohne `engine.gatewayTimeout` (0.1.x) zuerst mit dem neuen Chart die Deadline
+Vor einem Rollback auf ein Chart ohne `engine.gatewayTimeout` (0.1.0, 0.1.1) zuerst mit dem neuen Chart die Deadline
 abschalten (`engine.gatewayTimeout: 0`) und eine Runde abwarten (höchstens 10 min): Das alte Gateway verlängert
-keine Deadlines, und die Engines, die das neue gestartet hat, stoppten sonst nach spätestens 2 h
+keine Deadlines, und die Engines, die das neue gestartet hat, stoppten sonst nach `engine.gatewayTimeout` (Default 2 h)
 ([Engines ohne Gateway](../../kubernetes/README.md#engines-ohne-gateway-enginegatewaytimeout), „Rollback“).
 
 ## Deinstallieren

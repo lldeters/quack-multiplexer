@@ -36,6 +36,11 @@ profiles:
   open:
     initSQL: "CREATE SECRET glue (TYPE s3, PROVIDER credential_chain)"
     postStartSQL: "SET enable_external_access = true; SET lock_configuration = true;"
+  commented:
+    initSQL: |
+      -- ATTACH 'w' AS old (TYPE iceberg);
+      CREATE SECRET glue (TYPE s3, PROVIDER credential_chain); -- not with enable_external_access = false
+      ATTACH 'w' AS lake (TYPE iceberg, TABLE_RESOLUTION 'eager'); -- TYPE iceberg
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -52,12 +57,36 @@ profiles:
 			t.Errorf("missing warning %q in:\n%s", want, warnings)
 		}
 	}
-	for _, unwanted := range []string{"profiles.eager.", "profiles.open.", "profiles.default.", "profiles.lazy uses"} {
+	for _, unwanted := range []string{"profiles.eager.", "profiles.open.", "profiles.default.", "profiles.lazy uses",
+		"profiles.commented"} {
 		if strings.Contains(warnings, unwanted) {
 			t.Errorf("unexpected warning %q in:\n%s", unwanted, warnings)
 		}
 	}
 	if n := strings.Count(warnings, "profiles.mixed.initSQL"); n != 1 {
 		t.Errorf("profiles.mixed warned %d times, want once", n)
+	}
+}
+
+func TestCatalogWarningsNotWithStatic(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider:
+  type: static
+  static:
+    engines: [{name: shared, url: 'http://engine:9494', token: t, shareLevel: SERVER}]
+profiles:
+  default:
+    initSQL: "ATTACH 'w' AS lake (TYPE iceberg)"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := strings.Join(c.Warnings(), "\n")
+	if strings.Contains(w, "Iceberg") {
+		t.Errorf("catalog warning with the static provider:\n%s", w)
+	}
+	if !strings.Contains(w, "profiles.default.initSQL has no effect with provider.type static") {
+		t.Errorf("no static warning:\n%s", w)
 	}
 }

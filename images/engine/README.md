@@ -41,7 +41,7 @@ Basis ist `debian:bookworm-slim`; das offizielle `duckdb/duckdb`-Image ist distr
 | `QUACKMUX_MAX_CONNECTIONS` | DuckDB-Default (1024) | `quack_server_max_connections`: gleichzeitige TCP-Verbindungen. Der Server nutzt einen Thread pro Verbindung. |
 | `QUACKMUX_KEEP_ALIVE_TIMEOUT` | DuckDB-Default (300) | `quack_server_keep_alive_timeout` in Sekunden. Der Wert sollte über `server.upstream.idleConnTimeout` des Gateways liegen (Default 90 s), damit das Gateway inaktive Verbindungen zuerst schließt. |
 | `QUACKMUX_STOP_TIMEOUT` | `20` | So viele Sekunden (`20` oder `20s`) wartet der Entrypoint beim Stoppen auf DuckDB, danach folgt `SIGKILL`. Der Wert muss unter der Grace Period des Pods liegen. Unter Kubernetes setzt ihn das Gateway auf `provider.kubernetes.deleteGracePeriod` − 5 s (mindestens 1 s); ein eigener Wert im Profil wird ignoriert. |
-| `QUACKMUX_GATEWAY_DEADLINE_FILE` | – | Datei mit der Gateway-Deadline (Unix-Sekunden). Ist sie vorbei, stoppt sich die Engine selbst (siehe „Gateway-Deadline“). Fehlt die Datei, ist sie leer oder steht keine Zahl darin, gilt keine Deadline. Unter Kubernetes setzt das Gateway die Variable selbst; ein eigener Wert im Profil ist nicht erlaubt. |
+| `QUACKMUX_GATEWAY_DEADLINE_FILE` | – | Datei mit der Gateway-Deadline (Unix-Sekunden). Ist sie vorbei, stoppt sich die Engine selbst (siehe „Gateway-Deadline“). Fehlt die Datei, ist sie leer oder steht keine Zahl darin, gilt keine Deadline. Unter Kubernetes setzt das Gateway die Variable selbst; ein eigener Wert im Profil wird ignoriert. |
 | `QUACKMUX_GATEWAY_DEADLINE_INTERVAL` | `30` | So viele Sekunden liegen zwischen zwei Prüfungen der Deadline-Datei. Nur für Tests. |
 | `QUACKMUX_DUCKDB_BIN` | `duckdb` | Pfad der DuckDB-CLI, für eigene Images. |
 | `TMPDIR` | `/tmp` | Hier legt der Entrypoint sein privates Verzeichnis an. Es muss beschreibbar sein. |
@@ -321,8 +321,9 @@ legt das Gateway pro Engine-Schlüssel ein PVC an und mountet es auf `/data` (Da
 Datenbankdatei darauf kann nur eine Engine schreibend öffnen. Beides beschreibt
 [deploy/kubernetes/README.md](../../deploy/kubernetes/README.md), „Persistente Daten“.
 
-Mit `engine.gatewayTimeout` (Default 2 h) mountet das Gateway zusätzlich ein Downward-API-Volume auf
-`/var/run/quackmux/gateway` und setzt `QUACKMUX_GATEWAY_DEADLINE_FILE`. Eigene Images, die diese Variable
+Mit `engine.gatewayTimeout` (Default 2 h, mindestens das Doppelte von `session.backendHeartbeatTimeout`) mountet
+das Gateway zusätzlich ein Downward-API-Volume auf `/var/run/quackmux/gateway` und setzt
+`QUACKMUX_GATEWAY_DEADLINE_FILE`. Eigene Images, die diese Variable
 ignorieren, laufen ohne Gateway weiter wie bisher. Kommt ein Gateway zurück, behandelt es ihre Engines nach Ablauf der
 Deadline trotzdem als ausgefallen: keine neuen Sessions, Löschen nach `engine.failedRetention`.
 

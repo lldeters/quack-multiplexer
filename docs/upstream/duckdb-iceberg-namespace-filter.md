@@ -43,8 +43,8 @@ Two options would make such catalogs usable without changing the catalog's permi
    DuckDB already logs) instead of being listed with an `UNKNOWN` column. Explicit references to such a table would
    still raise the load error.
 
-Either option alone solves the Quack case; the first one also saves the list requests for namespaces nobody needs
-(#1290).
+Option 2 alone solves the Quack case. Option 1 solves it when the selected namespaces hold only tables that can be
+loaded, and it also saves the list requests for namespaces nobody needs (#1290).
 
 ## Reproduction
 

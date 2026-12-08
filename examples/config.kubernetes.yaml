@@ -283,9 +283,11 @@ engine:
   # every 30s and stops like on SIGTERM. Changing the value replaces no
   # engines; 0 switches it off and disarms running engines within 10 min
   # (do that before rolling the gateway back to a version without it).
-  # Needs the engine image of this release (older images ignore it).
-  # Default max(2h, 2 * session.backendHeartbeatTimeout); minimum 5m; the
-  # gateway warns below backendHeartbeatTimeout + heartbeatGrace + 12 min.
+  # Needs an engine image after 0.1.1 (older images ignore it).
+  # Default max(2h, 2 * session.backendHeartbeatTimeout); minimum 5m. The
+  # gateway warns when gatewayTimeout minus the renewal interval minus 2 min
+  # is not above backendHeartbeatTimeout + heartbeatGrace (with the defaults:
+  # below 68 min).
   # profiles.<name>.gatewayTimeout overrides it per profile.
   gatewayTimeout: 2h
 
@@ -708,7 +710,7 @@ profiles:
   # lake-analytics:
   #   extends: default
   #   description: "Glue namespace analytics, read only"
-  #   image: registry.example.com/duckdb-engine:2.0.0-0.1.1-iceberg
+  #   image: registry.example.com/duckdb-engine:2.0.0-iceberg
   #   serviceAccountName: duckdb-engine-analytics
   #   env:
   #     - {name: AWS_REGION, value: eu-central-1}

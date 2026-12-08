@@ -23,6 +23,7 @@ var (
 	eagerResolutionRE  = regexp.MustCompile(`(?i)\btable_resolution\s+'?eager\b`)
 	credentialChainRE  = regexp.MustCompile(`(?i)\bcredential_chain\b`)
 	noExternalAccessRE = regexp.MustCompile(`(?i)\benable_external_access\s*(=|\bto\b)\s*'?false\b`)
+	lineCommentRE      = regexp.MustCompile(`--[^\n]*`)
 )
 
 // Warnings returns what is valid but probably not meant, as sentences for
@@ -47,7 +48,9 @@ func (c *Config) Warnings() []string {
 				"post-start SQL ran, and a reset then detaches what the post-start SQL attached or fails; attach in "+
 				"initSQL instead", name))
 		}
-		warnings = append(warnings, catalogWarnings(name, c.Profiles[name])...)
+		if c.Provider.Type != "static" { // static ignores the engine SQL (staticProfileWarnings)
+			warnings = append(warnings, catalogWarnings(name, c.Profiles[name])...)
+		}
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 		}
@@ -90,7 +93,8 @@ func (c *Config) Warnings() []string {
 // refreshes its expired credentials).
 func catalogWarnings(name string, p Profile) []string {
 	var out []string
-	for _, f := range []struct{ field, sql string }{{"initSQL", p.InitSQL}, {"postStartSQL", p.PostStartSQL}} {
+	initSQL, postStartSQL := lineCommentRE.ReplaceAllString(p.InitSQL, ""), lineCommentRE.ReplaceAllString(p.PostStartSQL, "")
+	for _, f := range []struct{ field, sql string }{{"initSQL", initSQL}, {"postStartSQL", postStartSQL}} {
 		for stmt := range strings.SplitSeq(f.sql, ";") {
 			if attachRE.MatchString(stmt) && icebergTypeRE.MatchString(stmt) && !eagerResolutionRE.MatchString(stmt) {
 				out = append(out, fmt.Sprintf("profiles.%s.%s attaches an Iceberg catalog without "+
@@ -100,7 +104,7 @@ func catalogWarnings(name string, p Profile) []string {
 			}
 		}
 	}
-	all := p.InitSQL + "\n" + p.PostStartSQL
+	all := initSQL + "\n" + postStartSQL
 	if credentialChainRE.MatchString(all) && noExternalAccessRE.MatchString(all) {
 		out = append(out, fmt.Sprintf("profiles.%s uses PROVIDER credential_chain and sets enable_external_access "+
 			"= false: DuckDB refuses the credential chain once external access is off, so the secret cannot "+
@@ -127,8 +131,8 @@ func (c *Config) gatewayTimeoutWarnings(names []string) []string {
 		}
 		return fmt.Sprintf("%s (%s) is short: after a gateway outage an engine may stop itself %s after the "+
 			"gateway's last renewal, while its sessions could come back for %s (session.backendHeartbeatTimeout plus "+
-			"heartbeatGrace); keep it above %s", field, d, d-GatewayRenewInterval(d), lease,
-			ceilMinute(lease+GatewayRenewInterval(d)+gatewayDeadlineSlack))
+			"heartbeatGrace); use at least %s", field, d, d-GatewayRenewInterval(d), lease,
+			shortestSafeGatewayTimeout(lease))
 	}
 	var warnings []string
 	if w := check("engine.gatewayTimeout", c.Engine.GatewayTimeout.Duration); w != "" {
@@ -142,6 +146,18 @@ func (c *Config) gatewayTimeoutWarnings(names []string) []string {
 		}
 	}
 	return warnings
+}
+
+// shortestSafeGatewayTimeout returns the shortest whole-minute gateway
+// timeout that the check of gatewayTimeoutWarnings accepts for the lease. The
+// renewal interval grows with the timeout, so the interval of the timeout
+// being checked does not tell.
+func shortestSafeGatewayTimeout(lease time.Duration) time.Duration {
+	d := ceilMinute(lease + gatewayDeadlineSlack + time.Minute)
+	for d-GatewayRenewInterval(d)-gatewayDeadlineSlack <= lease {
+		d += time.Minute
+	}
+	return d
 }
 
 // ceilMinute rounds d up to a whole minute.

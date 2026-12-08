@@ -56,6 +56,7 @@ duckdb_status= # exit status of the DuckDB CLI once collected
 serving=0      # 1 once the server runs and the post-start SQL is done
 post_start=0   # 1 if there is post-start SQL
 watcher_pid=   # PID of the gateway deadline watcher
+deadline_stop=0 # the stop was requested by the gateway deadline
 deadline=      # gateway deadline read last (Unix seconds), empty if none
 
 log() {
@@ -107,6 +108,7 @@ on_deadline() {
 		return 0
 	fi
 	stop_requested=1
+	deadline_stop=1
 	read_deadline
 	deadline_stop_message
 }
@@ -232,7 +234,9 @@ read_deadline() {
 		# but has read the value.
 		IFS= read -r -n 32 value <"$deadline_file" 2>/dev/null || true
 	fi
-	value=${value//[[:space:]]/}
+	# Trim surrounding whitespace only: "1 2" is garbage, not 12.
+	value=${value#"${value%%[![:space:]]*}"}
+	value=${value%"${value##*[![:space:]]}"}
 	if [[ $value =~ ^[0-9]{1,12}$ ]] && ((10#$value > 0)); then
 		deadline=$((10#$value))
 	fi
@@ -262,10 +266,12 @@ start_watcher() {
 	(
 		set +e
 		trap - TERM INT HUP USR1 EXIT
+		# USR1 again at every check after the deadline: a signal that
+		# arrives just before the main script waits for DuckDB is handled
+		# before the wait and does not end it (on_deadline ignores repeats).
 		while sleep "$deadline_interval"; do
 			if deadline_passed; then
-				kill -USR1 "$main" 2>/dev/null
-				exit 0
+				kill -USR1 "$main" 2>/dev/null || exit 0
 			fi
 		done
 	) 3>&- &
@@ -575,6 +581,11 @@ main() {
 
 	stop_duckdb
 	log "DuckDB stopped (exit status $duckdb_status)"
+	if ((deadline_stop && !serving)); then
+		# The deadline passed while the init SQL ran: interrupting it is the
+		# planned stop, not a failure.
+		exit 0
+	fi
 	exit "$duckdb_status"
 }
 

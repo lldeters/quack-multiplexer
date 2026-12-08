@@ -896,6 +896,15 @@ deadline_after() {
 	[ -n "$d" ] && [ "$d" -gt "$2" ]
 }
 
+# deadline_file_matches POD succeeds when the engine of POD reads the deadline
+# that its annotation holds (the gateway may renew between two reads, and the
+# kubelet updates the file with a delay).
+deadline_file_matches() {
+	local d
+	d=$(deadline_of "$1")
+	[ -n "$d" ] && [ "$(deadline_file_of "$1")" = "$d" ]
+}
+
 deadline_file_after() {
 	local d
 	d=$(deadline_file_of "$1")
@@ -960,7 +969,9 @@ scenario_gateway_deadline() {
 		return 1
 	fi
 	ok "engine $e carries a deadline $((first - now_s))s ahead"
-	expect_eq "$(deadline_file_of "$e")" "$first" "engine $e reads the same deadline from its downward API file" || return 1
+	wait_for 150 "engine $e to read the deadline of its annotation from its downward API file" \
+		deadline_file_matches "$e" || return 1
+	ok "engine $e reads the same deadline from its downward API file"
 	wait_for 150 "the gateway to renew the deadline of engine $e" deadline_after "$e" "$first" || return 1
 	ok "the gateway renewed the deadline of engine $e ($(($(deadline_of "$e") - $(now)))s ahead)"
 	wait_for 150 "the kubelet to update the deadline file of engine $e" deadline_file_after "$e" "$first" || return 1

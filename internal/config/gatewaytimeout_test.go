@@ -117,8 +117,24 @@ func TestGatewayTimeoutWarnings(t *testing.T) {
 	}
 	w := warnings("provider: {type: kubernetes}\nengine: {gatewayTimeout: 1h}\nprofiles: {default: {}, p: {gatewayTimeout: 5m}, none: {gatewayTimeout: \"0\"}}\n")
 	if len(w) != 2 || !strings.Contains(w[0], "engine.gatewayTimeout (1h0m0s) is short") ||
-		!strings.Contains(w[0], "keep it above 1h8m") || !strings.Contains(w[1], "profiles.p.gatewayTimeout (5m0s) is short") {
+		!strings.Contains(w[0], "use at least 1h8m") || !strings.Contains(w[1], "profiles.p.gatewayTimeout (5m0s) is short") ||
+		!strings.Contains(w[1], "use at least 1h8m") {
 		t.Errorf("short deadlines: %v", w)
+	}
+	// The suggestion is the shortest value without a warning: the renewal
+	// interval grows with the timeout.
+	if w := warnings("provider: {type: kubernetes}\nengine: {gatewayTimeout: 68m}\n"); len(w) != 0 {
+		t.Errorf("68m: %v", w)
+	}
+	if w := warnings("provider: {type: kubernetes}\nengine: {gatewayTimeout: 67m}\n"); len(w) != 1 {
+		t.Errorf("67m: %v", w)
+	}
+	for _, lease := range []time.Duration{time.Minute, 30 * time.Minute, time.Hour, 25 * time.Hour} {
+		d := shortestSafeGatewayTimeout(lease)
+		if d-GatewayRenewInterval(d)-gatewayDeadlineSlack <= lease ||
+			(d-time.Minute)-GatewayRenewInterval(d-time.Minute)-gatewayDeadlineSlack > lease {
+			t.Errorf("shortestSafeGatewayTimeout(%s) = %s is not the shortest safe minute", lease, d)
+		}
 	}
 	// Only the kubernetes provider has deadlines.
 	if w := warnings("provider: {type: process}\nengine: {gatewayTimeout: 1h}\n"); len(w) != 0 {

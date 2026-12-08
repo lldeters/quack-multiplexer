@@ -212,8 +212,17 @@ func (p *Provider) deadlineLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			// Rounds start every interval, however long a round takes: a
+			// pod is renewed at least once per interval plus the duration
+			// of one round.
+			began := time.Now()
 			if p.renewDeadlines(ctx) {
-				t.Reset(every)
+				took := time.Since(began)
+				if took > every {
+					p.log.Warn("a deadline renewal round took longer than the renewal interval: engines with a short "+
+						"engine.gatewayTimeout may stop themselves", "took", took.Round(time.Second), "renewEvery", every)
+				}
+				t.Reset(max(every-took, 0))
 			} else {
 				t.Reset(min(every, followerRetryInterval))
 			}
@@ -232,6 +241,7 @@ func (p *Provider) renewDeadlines(ctx context.Context) bool {
 	}
 	if p.fence != nil && !p.fence() {
 		p.setMinRemaining(math.Inf(1)) // the leader publishes it
+		p.deadlineRounds = 0
 		return false
 	}
 	pods, err := lister.Pods(p.namespace).List(p.selector)
@@ -243,6 +253,7 @@ func (p *Provider) renewDeadlines(ctx context.Context) bool {
 		minRemaining = math.Inf(1)
 		late         []string
 		failed       int
+		expired      = make(map[types.UID]bool)
 	)
 	for _, pod := range pods {
 		if ctx.Err() != nil {
@@ -270,13 +281,20 @@ func (p *Provider) renewDeadlines(ctx context.Context) bool {
 			continue // launched without the deadline file
 		case valid && !deadline.After(now):
 			// Stopping or about to: renewing now would race with its
-			// shutdown. resolve reports it as failed.
+			// shutdown. resolve reports it as failed. Counted once per pod:
+			// an image without the deadline check keeps running.
+			expired[pod.UID] = true
+			if p.expiredPods[pod.UID] {
+				continue
+			}
 			result = renewExpired
 		default:
 			if valid {
 				remaining := deadline.Sub(now)
 				minRemaining = min(minRemaining, remaining.Seconds())
-				if remaining < timeout/2 {
+				// Not in the first round as leader: the timeout may have
+				// been raised since the deadline was set.
+				if remaining < timeout/2 && p.deadlineRounds > 0 {
 					late = append(late, pod.Name)
 				}
 			}
@@ -285,6 +303,7 @@ func (p *Provider) renewDeadlines(ctx context.Context) bool {
 		}
 		if result == "" {
 			p.setMinRemaining(math.Inf(1))
+			p.deadlineRounds = 0
 			return false // no longer the leader
 		}
 		if result == renewFailed {
@@ -293,6 +312,8 @@ func (p *Provider) renewDeadlines(ctx context.Context) bool {
 		p.countRenewal(result)
 	}
 	p.setMinRemaining(minRemaining)
+	p.expiredPods = expired
+	p.deadlineRounds++
 	if len(late) > 0 {
 		p.log.Error("engine deadlines were not renewed for more than half of engine.gatewayTimeout: the engines stop "+
 			"themselves unless the renewals succeed again (Kubernetes API, RBAC pods patch)", "engines", len(late),

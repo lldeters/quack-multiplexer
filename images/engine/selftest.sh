@@ -311,7 +311,11 @@ expect_serving "$name" "$pid" "with an empty deadline file"
 printf 'not a time\n' >"$deadline_file"
 sleep 2.5
 expect_serving "$name" "$pid" "with garbage in the deadline file"
-set_deadline 3
+printf '1 2' >"$deadline_file"
+sleep 2.5
+expect_serving "$name" "$pid" "with spaces inside the number in the deadline file"
+# Renewed well before it passes, also on slow (emulated) builds.
+set_deadline 6
 sleep 1
 set_deadline 3600
 sleep 4.5
@@ -351,4 +355,19 @@ if ((rc != 0)) || ! grep -q 'gateway deadline passed at' "$dir/$name-late.log" |
 	fail "scenario '$name': an engine whose deadline passed before the start started (status $rc)"
 fi
 say "scenario '$name': an engine whose deadline passed before the start does not start DuckDB"
+
+# The deadline passes while the init SQL still runs: the stop interrupts it
+# and is a planned one (exit status 0).
+printf 'SELECT count(*) FROM range(1000000000000);\n' >"$dir/slow-init.sql"
+set_deadline 3
+rc=0
+QUACKMUX_PORT=19498 QUACKMUX_GATEWAY_DEADLINE_FILE=$deadline_file QUACKMUX_GATEWAY_DEADLINE_INTERVAL=1 \
+	QUACKMUX_INIT_SQL_FILE="$dir/slow-init.sql" QUACKMUX_STOP_TIMEOUT=10 \
+	timeout 60 "$entrypoint" >"$dir/$name-init.log" 2>&1 || rc=$?
+show_log "$dir/$name-init.log"
+if ((rc != 0)) || ! grep -q 'gateway deadline passed at' "$dir/$name-init.log" ||
+	! grep -q 'starting DuckDB' "$dir/$name-init.log"; then
+	fail "scenario '$name': an engine whose deadline passed during the init SQL did not stop with status 0 (status $rc)"
+fi
+say "scenario '$name': a deadline that passes during the init SQL stops the engine with status 0"
 say "OK"

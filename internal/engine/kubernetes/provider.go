@@ -138,6 +138,12 @@ type Provider struct {
 	metrics *metrics.Metrics
 	// clockWarned makes checkClock warn only once.
 	clockWarned sync.Once
+	// deadlineRounds counts the deadline rounds this replica completed as
+	// leader since it last was a follower; expiredPods holds the pods whose
+	// deadline had passed in the last round. Both belong to the deadline
+	// loop (deadline.go).
+	deadlineRounds int
+	expiredPods    map[types.UID]bool
 
 	// Tunables, replaced by tests.
 	now                func() time.Time
