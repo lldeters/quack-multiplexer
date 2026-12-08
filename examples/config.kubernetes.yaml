@@ -283,7 +283,7 @@ engine:
   # every 30s and stops like on SIGTERM. Changing the value replaces no
   # engines; 0 switches it off and disarms running engines within 10 min
   # (do that before rolling the gateway back to a version without it).
-  # Needs an engine image after 0.1.1 (older images ignore it).
+  # Needs an engine image from 0.2.0 on (older images ignore it).
   # Default max(2h, 2 * session.backendHeartbeatTimeout); minimum 5m. The
   # gateway warns when gatewayTimeout minus the renewal interval minus 2 min
   # is not above backendHeartbeatTimeout + heartbeatGrace (with the defaults:
@@ -404,7 +404,7 @@ provider:
 # limits.ephemeral-storage, threads above limits.cpu).
 profileDefaults: {}
 # profileDefaults:
-#   image: registry.example.com/duckdb-engine:2.0.0-0.1.1
+#   image: registry.example.com/duckdb-engine:2.0.0-0.2.0
 #   imagePullSecrets:
 #     - name: registry-credentials
 #   serviceAccountName: duckdb-engine
@@ -428,12 +428,12 @@ profiles:
     # extends: s
     # Engine container image: DuckDB 2.0 with the quack and httpfs extensions
     # (images/engine). Without it, the image of the podTemplate's engine
-    # container applies, else ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1. The engine
+    # container applies, else ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0. The engine
     # container contract: the gateway sets QUACK_TOKEN, QUACKMUX_DATABASE,
     # QUACKMUX_INIT_SQL, QUACKMUX_POST_START_SQL, QUACKMUX_PORT (9494),
     # QUACKMUX_ENGINE_ID, QUACKMUX_SHARE_LEVEL, QUACKMUX_OWNER,
     # QUACKMUX_SUBDOMAIN, QUACKMUX_PROFILE and QUACKMUX_STOP_TIMEOUT.
-    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.1.1
+    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0
     # Always | IfNotPresent | Never (without it: the podTemplate's, else
     # IfNotPresent)
     imagePullPolicy: IfNotPresent

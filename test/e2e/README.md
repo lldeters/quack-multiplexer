@@ -171,7 +171,7 @@ ab. Für k9 ein Profil `sized`, das von einem Profil mit `resources.limits.memor
 `allowedShareLevels: [USER, CONNECTION]` setzt. Für k10 ein Profil `resettable` mit `resetOnIdle: true`, dem
 Share-Level `USER` und `ATTACH ':memory:' AS e2e_init` im `initSQL`; `RECOVERY_GRACE` nennt `engine.recoveryGrace` in
 Sekunden, wenn es nicht 180 ist. Für k11 ein Profil `expiring` mit `gatewayTimeout: 5m` und dem Share-Level `USER`,
-ein Engine-Image mit der Deadline-Prüfung (nach 0.1.1) und die Rechte, Pods zu annotieren und das
+ein Engine-Image mit der Deadline-Prüfung (ab 0.2.0) und die Rechte, Pods zu annotieren und das
 Gateway-Deployment zu skalieren. Für k12 müssen die Engines den Service des Gateways erreichen (die NetworkPolicies der Basis
 erlauben das) und ihre Sessions `ATTACH` ausführen dürfen (keine gehärteten USER-Engines).
 
