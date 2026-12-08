@@ -1016,16 +1016,16 @@ scenario_loop() {
 	id=$(kctl -n "$NS" get pod "$e" -o jsonpath='{.spec.containers[?(@.name=="engine")].env[?(@.name=="QUACK_CLIENT_ID")].value}')
 	expect_eq "$id" "quackmux-engine:$e" "engine pod $e carries QUACK_CLIENT_ID" || return 1
 	session_send k12 "CREATE TABLE remote.e2e_loop AS SELECT 1 AS x;
-FROM remote.query('CREATE SECRET e2e_loop (TYPE quack, TOKEN ''e2e?user=$user&share_level=user'', SCOPE ''$uri'')');
+FROM remote.query('CREATE OR REPLACE SECRET e2e_loop (TYPE quack, TOKEN ''e2e?user=$user&share_level=user'', SCOPE ''$uri'')');
 FROM remote.query('ATTACH ''$uri'' AS gw (DISABLE_SSL true)');
+FROM remote.query('DROP SECRET IF EXISTS e2e_loop');
 SELECT 'k12-inner=done' AS result;" || return 1
 	session_wait k12 'k12-inner=done' 120 '' || return 1
 	expect_output "$log" 'connections from quackmux engines are refused' "the gateway refuses the ATTACH of the engine with the loop message" || return 1
 	after=$(metric_sum "$ADMIN_URL" quackmux_connect_failures_total 'reason="loop"')
 	expect_ge "$after" $((before + 1)) "quackmux_connect_failures_total{reason=\"loop\"} counted it ($before -> $after)" || return 1
 	expect_sessions "$ADMIN_URL" "$user" 1 "the engine holds no session to itself (only the client's)" || return 1
-	session_send k12 "FROM remote.query('DROP SECRET e2e_loop');
-SELECT 'k12-tables=' || CAST(count(*) AS VARCHAR) AS result FROM remote.query('SELECT * FROM duckdb_tables() WHERE table_name = ''e2e_loop''');" || return 1
+	session_send k12 "SELECT 'k12-tables=' || CAST(count(*) AS VARCHAR) AS result FROM remote.query('SELECT * FROM duckdb_tables() WHERE table_name = ''e2e_loop''');" || return 1
 	session_wait k12 'k12-tables=' 60 || return 1
 	expect_output "$log" 'k12-tables=1' "the engine lists its table once" || return 1
 	# The refused ATTACH failed, so the client exits with status 1.

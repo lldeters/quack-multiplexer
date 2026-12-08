@@ -411,7 +411,7 @@ SQL
 # engine carries QUACK_CLIENT_ID=quackmux-engine:shared, so the gateway
 # refuses the connection before it authenticates it. Without the protection
 # the engine would hold a session of its own (here bob's, whose token the
-# inner ATTACH uses), never become idle and list its tables twice.
+# inner ATTACH uses), stay busy and list its tables twice.
 scenario_loop() {
 	local log=$E2E_WORK/m_loop.log before after bob_before bob_after
 	before=$(metric_sum "$GATEWAY_ADMIN" quackmux_connect_failures_total 'reason="loop"')
@@ -424,8 +424,9 @@ SELECT 'outer=' || engine AS result FROM remote.whoami;" || return 1
 	ok "alice attached engine-shared"
 
 	# No -bail in a session: the client goes on after the refused ATTACH.
-	session_send m_loop "FROM remote.query('CREATE SECRET e2e_loop (TYPE quack, TOKEN ''${E2E_BOB_TOKEN}?share_level=server'', SCOPE ''quack:gateway:9494'')');
+	session_send m_loop "FROM remote.query('CREATE OR REPLACE SECRET e2e_loop (TYPE quack, TOKEN ''${E2E_BOB_TOKEN}?share_level=server'', SCOPE ''quack:gateway:9494'')');
 FROM remote.query('ATTACH ''quack:gateway:9494'' AS gw (DISABLE_SSL true)');
+FROM remote.query('DROP SECRET IF EXISTS e2e_loop');
 SELECT 'inner=done' AS result;" || return 1
 	session_wait m_loop 'inner=done' 120 '' || return 1
 	expect_output "$log" 'connections from quackmux engines are refused' "the gateway refuses the engine's ATTACH with the loop message" || return 1
@@ -438,8 +439,7 @@ SELECT 'inner=done' AS result;" || return 1
 	fi
 	ok "the engine got no session of its own (bob: $bob_before -> $bob_after)"
 
-	session_send m_loop "FROM remote.query('DROP SECRET e2e_loop');
-SELECT 'tables=' || CAST(count(*) AS VARCHAR) AS result FROM remote.query('SELECT * FROM duckdb_tables() WHERE table_name = ''whoami''');
+	session_send m_loop "SELECT 'tables=' || CAST(count(*) AS VARCHAR) AS result FROM remote.query('SELECT * FROM duckdb_tables() WHERE table_name = ''whoami''');
 DETACH remote;
 SELECT 'released=ok' AS result;" || return 1
 	session_wait m_loop 'released=ok' 60 || return 1

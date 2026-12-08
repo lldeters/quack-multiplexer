@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"quackmux/internal/auth"
 	"quackmux/internal/config"
@@ -330,8 +331,11 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 		// Loop protection (engine.ClientIDPrefix): a session made its engine
 		// attach a gateway. Refused before authentication, so that neither a
 		// session nor an engine is set up for it.
+		// Info like failed authentication: anyone can send this client_id
+		// before authenticating; quackmux_connect_failures_total{reason="loop"}
+		// counts it.
 		engineID = truncateID(engineID)
-		g.log.Warn("refused a connection from a quackmux engine (loop protection)", "engine", engineID, "remote", r.RemoteAddr)
+		g.log.Info("refused a connection from a quackmux engine (loop protection)", "engine", engineID, "remote", r.RemoteAddr)
 		return g.connectFailed(w, "loop", fmt.Sprintf("quackmux: connections from quackmux engines are refused: a session on engine %q "+
 			"attached a quackmux gateway, which would route it back to an engine", engineID), wire.ExceptionPermission)
 	}
@@ -491,12 +495,17 @@ func (g *Gateway) disconnectBackend(endpoint, backendConnID string) {
 // logs and messages.
 const maxLoggedIDLength = 128
 
-// truncateID cuts a client-supplied id to maxLoggedIDLength bytes.
+// truncateID cuts a client-supplied id to at most maxLoggedIDLength bytes,
+// at the start of a character.
 func truncateID(id string) string {
 	if len(id) <= maxLoggedIDLength {
 		return id
 	}
-	return id[:maxLoggedIDLength] + "…"
+	n := maxLoggedIDLength
+	for n > 0 && !utf8.RuneStart(id[n]) {
+		n--
+	}
+	return id[:n] + "…"
 }
 
 func clampHeartbeat(seconds uint64, min, max time.Duration) time.Duration {

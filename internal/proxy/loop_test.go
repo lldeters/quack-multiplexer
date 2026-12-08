@@ -45,10 +45,13 @@ func counter(t *testing.T, m *metrics.Metrics, name, label, value string) float6
 func TestConnectionsFromEnginesAreRefused(t *testing.T) {
 	h := newHarness(t, "", nil)
 	long := strings.Repeat("x", 500)
+	// The cut falls into a two-byte character, which is dropped whole.
+	accents := strings.Repeat("x", 127) + strings.Repeat("é", 10)
 	for _, tc := range []struct{ clientID, engineID string }{
 		{engine.ClientID("quack-user-alice-x7k2p"), "quack-user-alice-x7k2p"},
 		{engine.ClientIDPrefix, ""},
 		{engine.ClientID(long), long[:128] + "…"},
+		{engine.ClientID(accents), accents[:127] + "…"},
 	} {
 		// A token that fails authentication: the refusal comes first.
 		body := h.post(connectMsgFrom("bad?user=alice", tc.clientID), nil)
@@ -66,8 +69,8 @@ func TestConnectionsFromEnginesAreRefused(t *testing.T) {
 	if n := h.sessions.Count(); n != 0 {
 		t.Fatalf("%d sessions open after refused connections", n)
 	}
-	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "loop"); got != 3 {
-		t.Fatalf("connect failures with reason loop: %v, want 3", got)
+	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "loop"); got != 4 {
+		t.Fatalf("connect failures with reason loop: %v, want 4", got)
 	}
 	if got := counter(t, h.met, "quackmux_auth_failures_total", "method", "none"); got != 0 {
 		t.Fatalf("authentication failures: %v, want 0 (refused before authentication)", got)

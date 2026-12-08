@@ -286,3 +286,21 @@ messages against the engine image and runs of the DuckDB 2.0 CLI through the gat
   nothing). The fetch stream ends only after the last statement: the stock client, which fetches its result, got
   the timeout error after 3 s for `remote.query('SELECT * FROM range(30000); CREATE TABLE ... AS ...')`, and the
   table was not created.
+
+## client_id and engines that attach a gateway (checked against DuckDB v2.0.0, 2026-12-08)
+
+- **The client sends a client_id.** `ConnectionRequest` carries `client_id`. Without one in the `ATTACH`, the
+  client sends the setting `quack_default_client_id`, which the quack extension fills in when it loads: from the
+  environment variable `QUACK_CLIENT_ID` (verbatim; an empty value sends none), otherwise a random id per DuckDB
+  instance. `ATTACH 'quack:…' (CLIENT_ID '…')` overrides it for that attachment, and `SET quack_default_client_id`
+  changes it for later ones (unless `lock_configuration` is set). `custom_user_agent` cannot change while the
+  database runs, so it is no marker for a running engine.
+- **A stock quack server accepts any client_id** (checked with the engine image, an arbitrary string with a colon).
+- **Engines attaching their own gateway** (measured in kind with a gateway without loop protection, USER engine,
+  same token): `remote.query('ATTACH ''quack:quackmux:9494'' AS gw …')` succeeded without an error. The engine then
+  listed every table twice (`memory.main.t` and `gw.main.t`), a new client saw `remote.main.t` twice, and the
+  gateway held a session of the user with the engine's pod address as remote address, so the engine stayed busy.
+  With the protection, the client gets `Permission Error: quackmux: connections from quackmux engines are refused:
+  …`. In the engine pod `current_setting('quack_default_client_id')` is `quackmux-engine:<pod name>`. With
+  `CLIENT_ID 'reporting-job'` in the same `ATTACH` the connection goes through (the way out for intended
+  connections), and so does a plain `ATTACH` after the session ran `SET quack_default_client_id = '…'`.

@@ -430,7 +430,9 @@ type composeService struct {
 	ReadOnly    bool              `json:"read_only"`
 }
 
-// contractEnv is the engine container contract (internal/engine/initsql.go).
+// contractEnv lists the variables the gateway sets on engines: the engine
+// container contract (internal/engine/initsql.go) and QUACK_CLIENT_ID, which
+// DuckDB reads itself (internal/engine/clientid.go).
 var contractEnv = []string{
 	engine.EnvToken, engine.EnvDatabase, engine.EnvInitSQL, engine.EnvPort, engine.EnvEngineID,
 	engine.EnvShareLevel, engine.EnvOwner, engine.EnvSubdomain, engine.EnvProfile, engine.EnvPostStartSQL,

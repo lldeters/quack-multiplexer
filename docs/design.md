@@ -94,8 +94,8 @@ deshalb nur für zustandslose Workloads, zum Beispiel Lesen aus einem Data Lake 
 
 **Schleifenschutz.** Eine Session kann ihre Engine einen Quack-Server anhängen lassen (`ATTACH 'quack:…'` in
 `remote.query`, `quack_query`). Ist das ein quackmux-Gateway, landet die Verbindung wieder auf einer Engine, mit
-demselben Token auf derselben: Die Engine hält dann eine Session zu sich selbst, wird nie leer (Idle-Timeout und
-`resetOnIdle` greifen nicht) und listet jede Tabelle doppelt. Die Provider `kubernetes` und `process` setzen deshalb in
+demselben Token auf derselben: Die Engine hält dann eine Session zu sich selbst, bleibt belegt (Idle-Timeout und
+`resetOnIdle` greifen erst, wenn `session.idleTimeout` die Session schließt) und listet jede Tabelle doppelt. Die Provider `kubernetes` und `process` setzen deshalb in
 jeder Engine `QUACK_CLIENT_ID=quackmux-engine:<Engine-ID>`. DuckDB übernimmt den Wert beim Laden der Quack-Extension
 als `quack_default_client_id` und schickt ihn als `client_id` im `CONNECTION_REQUEST` mit; ein fremder Quack-Server
 nimmt ihn an. Das Gateway lehnt dieses Präfix in Schritt 1 ab, vor der Authentifizierung, so dass weder Engine noch
@@ -729,7 +729,9 @@ Weitere Provider:
   niemand den Port erreicht (durchgesetzte NetworkPolicy, Firewall). Die Fälle in
   `images/engine/authorize-cases.tsv` prüfen beide Varianten und dass jede Abwandlung des Texts scheitert.
 * Der Schleifenschutz (4.1) ist kein Sicherheitsmechanismus: Eine Session kann mit `CLIENT_ID '…'` im `ATTACH`
-  oder `SET quack_default_client_id` eine andere Kennung senden (gehärtete Engines lassen beides nicht zu). Engines,
+  oder `SET quack_default_client_id` eine andere Kennung senden (gehärtete Engines lassen beides nicht zu). Für
+  gewollte Verbindungen, etwa zu einer anderen quackmux-Installation, ist `CLIENT_ID` der vorgesehene Weg; einen
+  Schalter in der Konfiguration gibt es nicht. Engines,
   die ein Gateway ohne Schutz gestartet hat, und statische Engines ohne die Variable erkennt das Gateway nicht.
 * Query-Zeitlimit (Abschnitt 5.3): Eine Query, für die gerade kein Request wartet, bricht das Gateway erst beim
   nächsten Request für sie ab. Eine beantwortete Query, die der Client nicht (zu Ende) abholt, kann auf der Engine

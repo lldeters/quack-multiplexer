@@ -219,7 +219,8 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
     `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“.
 13. **Der Schleifenschutz fängt Versehen ab, keine Absicht:** Eine Session kann mit `CLIENT_ID '…'` im `ATTACH`
     oder `SET quack_default_client_id` eine andere Kennung senden. Engines, die ein älteres Gateway gestartet hat,
-    sind erst nach ihrem Ersatz geschützt, statische Engines nur mit `QUACK_CLIENT_ID` in ihrer Umgebung. Alles in
+    sind erst nach ihrem Ersatz geschützt, statische Engines nur mit `QUACK_CLIENT_ID` in ihrer Umgebung. Gewollte
+    Verbindungen zu einem Gateway brauchen `CLIENT_ID '…'` im `ATTACH`. Alles in
     `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“.
 
 ## Nächste Schritte (priorisiert)
@@ -287,8 +288,8 @@ duckdb-iceberg gibt es als Entwurf ([docs/upstream/duckdb-iceberg-namespace-filt
 Dazu der **Schleifenschutz** (Issue #15, Aufgabe 4): Hängt eine Session über ihre Engine ein quackmux-Gateway an
 (`ATTACH 'quack:…'` in `remote.query`, auch über den Ingress), landete die Verbindung bisher wieder auf einer
 Engine, mit demselben Token auf derselben. Gemessen in kind: Das `ATTACH` gelang still, die Engine listete jede
-Tabelle doppelt und hielt eine Session zu sich selbst, wurde also nie leer (Idle-Timeout und `resetOnIdle` griffen
-nicht). Jetzt setzen die Provider `kubernetes` (beim Launch, außerhalb des Spec-Hashs) und `process`
+Tabelle doppelt und hielt eine Session zu sich selbst, blieb also belegt (Idle-Timeout und `resetOnIdle` greifen
+erst, wenn `session.idleTimeout`, Default 6 h, diese Session schließt). Jetzt setzen die Provider `kubernetes` (beim Launch, außerhalb des Spec-Hashs) und `process`
 `QUACK_CLIENT_ID=quackmux-engine:<Engine-ID>`; DuckDB schickt den Wert als `client_id` mit, und das Gateway lehnt
 solche Verbindungen vor der Authentifizierung ab (`Permission Error: quackmux: connections from quackmux engines are
 refused: …`, Metrik `quackmux_connect_failures_total{reason="loop"}`, Compose-Szenario m, kind-Szenario k12). Kein
@@ -306,8 +307,10 @@ verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
    verzögert den Engine-Start nicht, ein eigener `startupTimeout` für Option A ist also unnötig; an fremden
    Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
    Quack-`ATTACH` gegen Glue im Zielcluster, Option D und ob auch Secrets aus Sessions entfernt werden sollen
-   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt; in die Release-Notes gehört, dass laufende Engines
-   erst nach ihrem Ersatz geschützt sind und statische Engines `QUACK_CLIENT_ID` selbst setzen müssen.
+   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt. In die Release-Notes gehört: Laufende Engines sind
+   erst nach ihrem Ersatz geschützt; statische Engines müssen `QUACK_CLIENT_ID` selbst setzen; ein `initSQL`, das
+   ein quackmux-Gateway anhängt (etwa eine andere Installation), braucht `CLIENT_ID '…'` im `ATTACH`, sonst startet
+   die Engine nicht mehr; Profile, die `QUACK_CLIENT_ID` selbst setzten, bekommen einmal neue Engines.
 3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
    fertig, die Glue-Beispiele folgen der AWS-Doku. Offen und nur mit einem AWS-Konto zu prüfen: eine eingeschränkte
    Identität im Zielcluster (eager `ATTACH`, `information_schema.tables` und ein Quack-`ATTACH` zeigen nur die

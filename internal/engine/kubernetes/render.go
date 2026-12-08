@@ -373,10 +373,12 @@ func (r *renderer) env(base []corev1.EnvVar, in podInput) []corev1.EnvVar {
 // setClientID gives the engine container of a pod about to be launched the
 // client_id that marks connections from the engine (engine.ClientIDPrefix,
 // loop protection). It is outside the spec hash, like the gateway deadline:
-// a gateway that introduces it replaces no running engines.
+// a gateway that introduces it replaces no running engines. It goes first,
+// like the other contract variables, so that profile variables can
+// reference it.
 func setClientID(pod *corev1.Pod, id string) {
 	c := &pod.Spec.Containers[engineContainer(&pod.Spec)]
-	c.Env = append(c.Env, literalEnv(engine.EnvQuackClientID, engine.ClientID(id)))
+	c.Env = append([]corev1.EnvVar{literalEnv(engine.EnvQuackClientID, engine.ClientID(id))}, c.Env...)
 }
 
 // literalEnv is an environment variable with a literal value, escaped

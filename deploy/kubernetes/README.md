@@ -589,7 +589,7 @@ spec:
 | `quackmux_orphan_sweeps_total{result}`, `quackmux_orphaned_connections_closed_total` | nach einem Neustart oder einer Übernahme geprüfte Engines (`ok`; `failed`: Listing oder Heartbeat gescheitert; `skipped`: Engine beendet, Listing vom Autorisierungs-Makro abgelehnt oder Lease nicht frisch) und die verwaisten Verbindungen, die die Engines dabei entfernt haben ([Neustarts und verwaiste Verbindungen](#neustarts-und-verwaiste-verbindungen)) |
 | `quackmux_requests_total{type,outcome}`, `quackmux_request_seconds{type}` | Quack-Requests nach Nachrichtentyp |
 | `quackmux_bytes_total{direction}` | durchgereichte Bytes (`in`: Client→Engine, `out`: Engine→Client) |
-| `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes nach Grund (`malformed`, `version`, `loop`: Verbindung einer Engine, siehe [Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz), `options`, `auth`, `denied`, `limit`, `engine`, `internal`), fehlgeschlagene Authentifizierungen |
+| `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes nach Grund (`malformed`, `version`, `loop`: Verbindung einer Engine, siehe [Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz), `options`, `auth`, `denied`, `limit`, `engine`, `engine_error`: Engine lehnte den Handshake ab, `internal`), fehlgeschlagene Authentifizierungen |
 | `quackmux_query_timeouts_total{profile,result}` | Queries, die das Query-Zeitlimit abgebrochen hat (`limits.queryTimeout`, siehe Fehlersuche). `result="failed"`: Das Gateway konnte die Query nicht auf der Engine abbrechen, sie kann dort weiterlaufen; jeder Anstieg verdient einen Alarm. Requests, die das Gateway deshalb beantwortet, zählt `quackmux_requests_total` mit `outcome="query_timeout"`. |
 | `quackmux_engine_resets_total{profile,result}` | Zurücksetzen von Engines mit `resetOnIdle` nach ihrer letzten Session: `clean` (nichts zu lösen), `detached` (Datenbanken gelöst), `failed` (gescheitert, Engine beendet), `unknown_baseline` (Ausgangsstand unbekannt, Engine beendet); siehe [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle) |
 | `quackmux_engine_deadline_renewals_total{result}` | Verlängerungen der Gateway-Deadline von Engines ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout)): `ok`; `failed` (API-Fehler, nächste Runde versucht es wieder); `not_found` (Pod schon weg); `expired` (Deadline vorbei, nicht mehr verlängert); `disarmed` (Deadline abgeschaltet, Annotation entfernt) |
@@ -960,8 +960,9 @@ ein Secret an und hängt `quack:quackmux:9494` an.
   zweimal, einmal in `memory` und einmal im angehängten Katalog.
 * Jeder Client, der die Engine danach anhängt, sieht jede Tabelle doppelt.
 * Das Gateway hält eine Session dieser Person, deren Gegenstelle der Engine-Pod selbst ist. Sie zählt bei
-  `limits.maxSessionsPerUser` mit und hält die Engine belegt: `engine.idleTimeout` und `resetOnIdle` greifen nie,
-  die Engine läuft, bis jemand sie beendet.
+  `limits.maxSessionsPerUser` mit und hält die Engine belegt: `engine.idleTimeout` und `resetOnIdle` greifen erst,
+  wenn `session.idleTimeout` (Default 6 h) die Session schließt, weil über sie keine Query mehr lief; Heartbeats
+  zählen nicht. Fragt eine Session den angehängten Katalog ab, beginnt die Frist von vorn.
 * Liegt auf der Engine ein lazy angehängter Iceberg-Katalog, scheitert schon dieses `ATTACH` mit dem
   [UNKNOWN-Fehler](#fehlerbild-lazy-angehängte-iceberg-kataloge).
 
@@ -983,16 +984,22 @@ auch einer anderen: Ob eine Verbindung über weitere Gateways zurückführt, kan
 Unter Kubernetes setzt das Gateway die Variable beim Start des Pods, außerhalb des Spec-Hashs wie die
 [Gateway-Deadline](#engines-ohne-gateway-enginegatewaytimeout): Das Update auf ein Gateway mit Schleifenschutz
 ersetzt keine laufenden Engines. Ein eigener Wert für `QUACK_CLIENT_ID` in `env` oder `podTemplate` eines Profils
-wird ignoriert. Der Process-Provider setzt sie genauso.
+wird ignoriert. Setzte ein Profil ihn bisher, ändert sich damit sein Spec-Hash, und das Gateway ersetzt dessen
+Engines einmal wie nach jeder Profiländerung (`engine.replaceOnSpecChange`). Der Process-Provider setzt die Variable
+genauso.
 
 ### Grenzen
 
 * **Kein Sicherheitsmechanismus.** Eine Session kann die Kennung umgehen, mit `CLIENT_ID '…'` im `ATTACH` oder
   `SET quack_default_client_id`. Der Schutz fängt Versehen ab, keine Absicht. Gehärtete Engines lassen ohnehin kein
   `ATTACH` und kein `SET` einer Session zu ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)).
+* **Absichtliche Verbindungen** zu einem Gateway brauchen eine eigene Kennung im `ATTACH`, etwa eine andere
+  quackmux-Installation im `initSQL` eines Profils: `ATTACH 'quack:andere.example.com:9494' AS other
+  (CLIENT_ID 'reporting')`. Ohne sie lehnt das Gateway auch diese Verbindung ab, und ein solches `initSQL` lässt die
+  Engine nach dem Update nicht mehr starten. Zeigt die Verbindung auf dasselbe Gateway, entsteht die Schleife wieder.
 * **Laufende Engines** von vor dem Update haben die Variable nicht. Geschützt ist erst ihre Nachfolgerin, nach
-  `engine.idleTimeout` oder `DELETE /api/v1/engines/{id}`. Eine Engine, die schon an sich selbst hängt, wird nie
-  leer: Beenden Sie sie. Ihre Session zu sich selbst erkennen Sie in `GET /api/v1/sessions` an `remoteAddr`: über
+  `engine.idleTimeout` oder `DELETE /api/v1/engines/{id}`. Eine Engine, die schon an sich selbst hängt, bleibt belegt,
+  bis `session.idleTimeout` ihre Session zu sich selbst schließt: Beenden Sie sie. Ihre Session zu sich selbst erkennen Sie in `GET /api/v1/sessions` an `remoteAddr`: über
   den Service die Pod-Adresse der Engine, über den Ingress die des Ingress-Controllers.
 * **Statische Engines** (`provider: static`) startet das Gateway nicht. Setzen Sie `QUACK_CLIENT_ID=quackmux-engine:<Name>`
   dort selbst ([examples/config.static.yaml](../../examples/config.static.yaml)).
@@ -1960,7 +1967,7 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | HA: Leader bleibt `0/1 READY` mit `starting up`, Service ohne Endpunkt, Log: `not allowed to list/watch engine pods …` | Der Leader kann seine Engine-Registry nicht synchronisieren, und solange er die Lease verlängert, übernimmt niemand. Rechte im Engine-Namespace ergänzen (`base/rbac.yaml`); danach bedient er ohne Neustart. |
 | HA: Gateway startet nicht, Log: `ha: leader election needs the gateway to run as a Kubernetes pod …`, `ha: the gateway pod … does not exist`, `ha: the gateway may not label its pod …` oder `ha: this replica could never lead …` | `POD_NAME` und `POD_NAMESPACE` fehlen oder nennen nicht diesen Pod (Downward-API wie in `base/deployment.yaml`), der Role fehlt `patch` auf Pods im Namespace des Gateways, oder im Namespace der Lease oder der Engines fehlen Role und RoleBinding (`base/rbac.yaml`; die Meldung nennt die fehlenden Rechte). |
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
-| `Permission Error: quackmux: connections from quackmux engines are refused: a session on engine "…" attached a quackmux gateway, which would route it back to an engine` | Eine Session hat ihre Engine ein quackmux-Gateway anhängen lassen (`ATTACH 'quack:…'` in `remote.query` oder `quack_query`), oft das eigene über den Ingress. Das Gateway lehnt Verbindungen von Engines ab, sonst hielte die Engine eine Session zu sich selbst und würde nie leer ([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Daten der eigenen Engine direkt abfragen; Daten einer anderen Engine über den Client holen, der beide anhängt. |
+| `Permission Error: quackmux: connections from quackmux engines are refused: a session on engine "…" attached a quackmux gateway, which would route it back to an engine` | Eine Session hat ihre Engine ein quackmux-Gateway anhängen lassen (`ATTACH 'quack:…'` in `remote.query` oder `quack_query`), oft das eigene über den Ingress. Das Gateway lehnt Verbindungen von Engines ab, sonst hielte die Engine eine Session zu sich selbst, bliebe belegt und listete jede Tabelle doppelt ([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Daten der eigenen Engine direkt abfragen; Daten einer anderen Engine über den Client holen, der beide anhängt. Ist die Verbindung gewollt (etwa zu einer anderen quackmux-Installation), braucht das `ATTACH` eine eigene Kennung: `CLIENT_ID '…'`. |
 | `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). |
 | Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |
 | Gehärtete Engine: `Permission Error: Cannot access "https://…/v1/namespaces" - file system operations are disabled by configuration` | Die URL des Iceberg-REST-Katalogs fehlt in `allowed_directories` ([Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog)). |

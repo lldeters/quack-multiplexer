@@ -43,6 +43,11 @@ profiles:
 	if v, n := envVar(c, engine.EnvQuackClientID); n != 1 || v.Value != "quackmux-engine:"+req.ID || v.ValueFrom != nil {
 		t.Fatalf("variable %+v (%d times), want quackmux-engine:%s", v, n, req.ID)
 	}
+	// First, like the other contract variables, so that profile variables
+	// can reference it.
+	if c.Env[0].Name != engine.EnvQuackClientID {
+		t.Errorf("the first variable is %s, want %s", c.Env[0].Name, engine.EnvQuackClientID)
+	}
 	if id, ok := engine.EngineOfClientID(engine.ClientID(req.ID)); !ok || id != req.ID {
 		t.Fatalf("EngineOfClientID(ClientID(%q)) = %q, %v", req.ID, id, ok)
 	}
