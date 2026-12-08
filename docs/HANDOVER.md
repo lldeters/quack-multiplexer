@@ -29,12 +29,13 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 * Gegen das veröffentlichte DuckDB v2.0.0 (`d54cbbe3df`, quack `f96420ed46`):
   * Engine- und Gateway-Image gebaut (`make docker-engine docker-gateway`), der Selbsttest des Engine-Images
     besteht.
-  * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, darunter Query-Zeitlimit, gehärtete
-    Engine, verwaiste Verbindungen und TLS mit gepinnten und CA-prüfenden Clients).
+  * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, seit 2026-12-08 a–m, darunter
+    Query-Zeitlimit, gehärtete Engine, verwaiste Verbindungen, TLS mit gepinnten und CA-prüfenden Clients und der
+    Schleifenschutz).
   * `test/e2e/kind/setup.sh` und `test.sh` (Kubernetes v1.37, Overlay `dev`): alle Szenarien grün (seit
-    2026-11-22 k1–k8, seit 2026-12-08 k1–k11), auch der Gateway-Neustart mit Session-Adoption, die persistenten
-    Profile, eine Engine-Größe mit ihren Grenzen, das Zurücksetzen im Leerlauf (`resetOnIdle`) und die
-    Selbstabschaltung einer Engine ohne Gateway (`gatewayTimeout`).
+    2026-11-22 k1–k8, seit 2026-12-08 k1–k12), auch der Gateway-Neustart mit Session-Adoption, die persistenten
+    Profile, eine Engine-Größe mit ihren Grenzen, das Zurücksetzen im Leerlauf (`resetOnIdle`), die
+    Selbstabschaltung einer Engine ohne Gateway (`gatewayTimeout`) und der Schleifenschutz.
   * `test/e2e/kind/ha.sh` (Overlay `ha`, zwei Replikas, echte Secrets): alle Szenarien grün (seit 2026-11-22 h1–h6
     und h4b). Geprüft werden Leader-Wahl, geordnete Übergabe, ein eingefrorener und wieder aufgeweckter Leader,
     Rollout, ein hängender Rollout, PodDisruptionBudget und ein persistenter Schlüssel beim Failover, jeweils mit
@@ -216,6 +217,11 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
     ungehärteten Engine liest jede Session per `getenv()` auch ein Client-Secret aus dem `initSQL`; gehärtete
     Engines erreichen einen REST-Katalog nur mit seiner URL in `allowed_directories`. Alles in
     `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“.
+13. **Der Schleifenschutz fängt Versehen ab, keine Absicht:** Eine Session kann mit `CLIENT_ID '…'` im `ATTACH`
+    oder `SET quack_default_client_id` eine andere Kennung senden. Engines, die ein älteres Gateway gestartet hat,
+    sind erst nach ihrem Ersatz geschützt, statische Engines nur mit `QUACK_CLIENT_ID` in ihrer Umgebung. Gewollte
+    Verbindungen zu einem Gateway brauchen `CLIENT_ID '…'` im `ATTACH`. Alles in
+    `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“.
 
 ## Nächste Schritte (priorisiert)
 
@@ -279,6 +285,18 @@ scheitert, ohne dass das Engine-Log warnt; 403 auf eine Liste ergibt eine leere 
 `allowed_directories`; dann gehen Auflisten und Token-Erneuerung weiter, `getenv()` bleibt gesperrt. Den Feature-Request an
 duckdb-iceberg gibt es als Entwurf ([docs/upstream/duckdb-iceberg-namespace-filter.md](upstream/duckdb-iceberg-namespace-filter.md)).
 
+Dazu der **Schleifenschutz** (Issue #15, Aufgabe 4): Hängt eine Session über ihre Engine ein quackmux-Gateway an
+(`ATTACH 'quack:…'` in `remote.query`, auch über den Ingress), landete die Verbindung bisher wieder auf einer
+Engine, mit demselben Token auf derselben. Gemessen in kind: Das `ATTACH` gelang still, die Engine listete jede
+Tabelle doppelt und hielt eine Session zu sich selbst, blieb also belegt (Idle-Timeout und `resetOnIdle` greifen
+erst, wenn `session.idleTimeout`, Default 6 h, diese Session schließt). Jetzt setzen die Provider `kubernetes` (beim Launch, außerhalb des Spec-Hashs) und `process`
+`QUACK_CLIENT_ID=quackmux-engine:<Engine-ID>`; DuckDB schickt den Wert als `client_id` mit, und das Gateway lehnt
+solche Verbindungen vor der Authentifizierung ab (`Permission Error: quackmux: connections from quackmux engines are
+refused: …`, Metrik `quackmux_connect_failures_total{reason="loop"}`, Compose-Szenario m, kind-Szenario k12). Kein
+Sicherheitsmechanismus: `CLIENT_ID '…'` im `ATTACH` oder `SET quack_default_client_id` umgeht ihn; statische
+Engines brauchen die Variable selbst. Doku in `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“,
+verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
+
 1. **Engine-Größen nachziehen:** Die Release-Notes des nächsten Releases müssen den Übergang erklären
    (`defaults.profile` wird `s`, mehr reservierter Speicher, eigene Anpassungen an `default` und `large` wandern
    nach `profileDefaults` bzw. `s` und `l`; Text in `deploy/kubernetes/README.md`, „Übergang von `default` und
@@ -288,8 +306,11 @@ duckdb-iceberg gibt es als Entwurf ([docs/upstream/duckdb-iceberg-namespace-filt
    ist umgesetzt, getestet mit einer `:memory:`-Datenbank. Gegen einen Test-Katalog gemessen (siehe oben): Eager
    verzögert den Engine-Start nicht, ein eigener `startupTimeout` für Option A ist also unnötig; an fremden
    Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
-   Quack-`ATTACH` gegen Glue im Zielcluster, Option D, ob auch Secrets aus Sessions entfernt werden sollen (heute
-   nicht) und Aufgabe 4 (Schleifenschutz, wenn eine Engine ihr eigenes Gateway attacht) aus dem Issue.
+   Quack-`ATTACH` gegen Glue im Zielcluster, Option D und ob auch Secrets aus Sessions entfernt werden sollen
+   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt. In die Release-Notes gehört: Laufende Engines sind
+   erst nach ihrem Ersatz geschützt; statische Engines müssen `QUACK_CLIENT_ID` selbst setzen; ein `initSQL`, das
+   ein quackmux-Gateway anhängt (etwa eine andere Installation), braucht `CLIENT_ID '…'` im `ATTACH`, sonst startet
+   die Engine nicht mehr; Profile, die `QUACK_CLIENT_ID` selbst setzten, bekommen einmal neue Engines.
 3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
    fertig, die Glue-Beispiele folgen der AWS-Doku. Offen und nur mit einem AWS-Konto zu prüfen: eine eingeschränkte
    Identität im Zielcluster (eager `ATTACH`, `information_schema.tables` und ein Quack-`ATTACH` zeigen nur die

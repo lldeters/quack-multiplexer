@@ -73,6 +73,8 @@ deshalb nur für zustandslose Workloads, zum Beispiel Lesen aus einem Data Lake 
 
 1. Body vollständig lesen (Limit 64 KiB) und strikt dekodieren. Unbekannte Felder führen zu einem Fehler.
    Der Client muss Protokollversion 3 unterstützen.
+   Verbindungen von Engines (`client_id` mit dem Präfix `quackmux-engine:`) lehnt das Gateway hier ab, noch vor
+   der Authentifizierung (Schleifenschutz, unten).
 2. Token zerlegen: `<credential>[?option=wert&option=wert…]`.
 3. Credential authentifizieren (`none` | `static` | `jwt`). Ergebnis ist die Identität `{User, Groups}`.
 4. Optionen auflösen. Priorität: Token-Optionen > `X-Quackmux-*`-Header > passende `overrides[].defaults` >
@@ -89,6 +91,20 @@ deshalb nur für zustandslose Workloads, zum Beispiel Lesen aus einem Data Lake 
    Gateway-Connection-ID. Ein `ERROR_RESPONSE` geht unverändert an den Client. Bei `must_invalidate` gilt die
    Engine als FAILED.
 9. Scheitert der Connect auf einer eigens gestarteten `CONNECTION`-Engine, wird diese sofort beendet.
+
+**Schleifenschutz.** Eine Session kann ihre Engine einen Quack-Server anhängen lassen (`ATTACH 'quack:…'` in
+`remote.query`, `quack_query`). Ist das ein quackmux-Gateway, landet die Verbindung wieder auf einer Engine, mit
+demselben Token auf derselben: Die Engine hält dann eine Session zu sich selbst, bleibt belegt (Idle-Timeout und
+`resetOnIdle` greifen erst, wenn `session.idleTimeout` die Session schließt) und listet jede Tabelle doppelt. Die Provider `kubernetes` und `process` setzen deshalb in
+jeder Engine `QUACK_CLIENT_ID=quackmux-engine:<Engine-ID>`. DuckDB übernimmt den Wert beim Laden der Quack-Extension
+als `quack_default_client_id` und schickt ihn als `client_id` im `CONNECTION_REQUEST` mit; ein fremder Quack-Server
+nimmt ihn an. Das Gateway lehnt dieses Präfix in Schritt 1 ab, vor der Authentifizierung, so dass weder Engine noch
+Session entstehen (`ExceptionPermission`, Metrik-Grund `loop`). Beim Provider `kubernetes` setzt der Launch die
+Variable außerhalb des Spec-Hashes, wie die Gateway-Deadline (Abschnitt 7). Verworfen: eine NetworkPolicy (der
+Quack-Port des Gateways ist für alle Clients offen, der Weg über Ingress oder Load Balancer bleibt, und `ipBlock` mit
+Pod-Adressen wertet nicht jedes CNI aus), die Absenderadresse (NAT und Ingress verbergen die Engine, beim Provider
+`process` ist sie immer 127.0.0.1), `custom_user_agent` (lässt sich nur vor dem Öffnen der Datenbank setzen) und ein
+eigener HTTP-Header per Secret (`EXTRA_HTTP_HEADERS`: ginge an jeden Host im Scope des Secrets).
 
 ### 4.2 Gateway-Connection-ID (versiegelte Route)
 
@@ -712,6 +728,11 @@ Weitere Provider:
   Engine direkt erreicht, kann fremde Verbindungen benutzen. Die Variante passt nur, wenn außer dem Gateway
   niemand den Port erreicht (durchgesetzte NetworkPolicy, Firewall). Die Fälle in
   `images/engine/authorize-cases.tsv` prüfen beide Varianten und dass jede Abwandlung des Texts scheitert.
+* Der Schleifenschutz (4.1) ist kein Sicherheitsmechanismus: Eine Session kann mit `CLIENT_ID '…'` im `ATTACH`
+  oder `SET quack_default_client_id` eine andere Kennung senden (gehärtete Engines lassen beides nicht zu). Für
+  gewollte Verbindungen, etwa zu einer anderen quackmux-Installation, ist `CLIENT_ID` der vorgesehene Weg; einen
+  Schalter in der Konfiguration gibt es nicht. Engines,
+  die ein Gateway ohne Schutz gestartet hat, und statische Engines ohne die Variable erkennt das Gateway nicht.
 * Query-Zeitlimit (Abschnitt 5.3): Eine Query, für die gerade kein Request wartet, bricht das Gateway erst beim
   nächsten Request für sie ab. Eine beantwortete Query, die der Client nicht (zu Ende) abholt, kann auf der Engine
   so lange weiterlaufen, bis sie fertig ist, die nächste Query der Session sie ersetzt oder die Session endet; das

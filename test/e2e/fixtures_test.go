@@ -430,10 +430,13 @@ type composeService struct {
 	ReadOnly    bool              `json:"read_only"`
 }
 
-// contractEnv is the engine container contract (internal/engine/initsql.go).
+// contractEnv lists the variables the gateway sets on engines: the engine
+// container contract (internal/engine/initsql.go) and QUACK_CLIENT_ID, which
+// DuckDB reads itself (internal/engine/clientid.go).
 var contractEnv = []string{
 	engine.EnvToken, engine.EnvDatabase, engine.EnvInitSQL, engine.EnvPort, engine.EnvEngineID,
 	engine.EnvShareLevel, engine.EnvOwner, engine.EnvSubdomain, engine.EnvProfile, engine.EnvPostStartSQL,
+	engine.EnvQuackClientID,
 }
 
 func TestComposeFile(t *testing.T) {
@@ -467,6 +470,10 @@ func TestComposeFile(t *testing.T) {
 		}
 		if got, sql := env[engine.EnvInitSQL], fmt.Sprintf("CREATE TABLE whoami AS SELECT '%s' AS engine;", name); !strings.HasPrefix(got, sql) {
 			t.Errorf("%s: %s gets %s=%q, want it to start with %q (run.sh reads whoami)", composeFile, want.service, engine.EnvInitSQL, got, sql)
+		}
+		// Loop protection (scenario m): static engines carry the marker themselves.
+		if got, id := env[engine.EnvQuackClientID], engine.ClientID(name); got != id {
+			t.Errorf("%s: %s gets %s=%q, want %q", composeFile, want.service, engine.EnvQuackClientID, got, id)
 		}
 		if got := env[engine.EnvPort]; got != strconv.Itoa(engine.EnginePort) {
 			t.Errorf("%s: %s gets %s=%q, want %d", composeFile, want.service, engine.EnvPort, got, engine.EnginePort)

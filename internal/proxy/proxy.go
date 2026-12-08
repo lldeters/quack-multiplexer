@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"quackmux/internal/auth"
 	"quackmux/internal/config"
@@ -326,6 +327,18 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 	if !req.SupportsVersion(wire.ProtocolVersion) {
 		return g.connectFailed(w, "version", fmt.Sprintf("Unsupported Quack version - server only supports version %d of quack", wire.ProtocolVersion), wire.ExceptionInvalidInput)
 	}
+	if engineID, ok := engine.EngineOfClientID(req.ClientID); ok {
+		// Loop protection (engine.ClientIDPrefix): a session made its engine
+		// attach a gateway. Refused before authentication, so that neither a
+		// session nor an engine is set up for it.
+		// Info like failed authentication: anyone can send this client_id
+		// before authenticating; quackmux_connect_failures_total{reason="loop"}
+		// counts it.
+		engineID = truncateID(engineID)
+		g.log.Info("refused a connection from a quackmux engine (loop protection)", "engine", engineID, "remote", r.RemoteAddr)
+		return g.connectFailed(w, "loop", fmt.Sprintf("quackmux: connections from quackmux engines are refused: a session on engine %q "+
+			"attached a quackmux gateway, which would route it back to an engine", engineID), wire.ExceptionPermission)
+	}
 	sc := g.cfg.Session
 	if req.HeartbeatTimeoutSeconds == 0 {
 		return g.connectFailed(w, "malformed", fmt.Sprintf("heartbeat_timeout out of range - must be between 1 and %d seconds",
@@ -476,6 +489,23 @@ func (g *Gateway) disconnectBackend(endpoint, backendConnID string) {
 			g.log.Debug("cleanup disconnect failed", "err", err)
 		}
 	}()
+}
+
+// maxLoggedIDLength bounds ids that come from clients before they reach
+// logs and messages.
+const maxLoggedIDLength = 128
+
+// truncateID cuts a client-supplied id to at most maxLoggedIDLength bytes,
+// at the start of a character.
+func truncateID(id string) string {
+	if len(id) <= maxLoggedIDLength {
+		return id
+	}
+	n := maxLoggedIDLength
+	for n > 0 && !utf8.RuneStart(id[n]) {
+		n--
+	}
+	return id[:n] + "…"
 }
 
 func clampHeartbeat(seconds uint64, min, max time.Duration) time.Duration {

@@ -46,6 +46,10 @@ services:
       QUACKMUX_OWNER: ""
       QUACKMUX_SUBDOMAIN: "default"
       QUACKMUX_PROFILE: "default"
+      # Loop protection: the gateway refuses connections that this engine
+      # makes (a session attaching the gateway, scenario m). Providers that
+      # launch engines set it themselves; static engines need it here.
+      QUACK_CLIENT_ID: "quackmux-engine:shared"
 
   engine-analytics:
     <<: *engine
@@ -65,6 +69,7 @@ services:
       QUACKMUX_OWNER: "analytics"
       QUACKMUX_SUBDOMAIN: "default"
       QUACKMUX_PROFILE: "default"
+      QUACK_CLIENT_ID: "quackmux-engine:analytics"
 
   gateway:
     image: ${E2E_GATEWAY_IMAGE:-quackmux/quackmux:e2e}
