@@ -40,7 +40,7 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
 | Frage | Empfehlung |
 |---|---|
 | Helm oder Kustomize | Helm: Es erzeugt Session-Key und Admin-Token selbst. Mit Argo CD siehe Schritt 4. |
-| HA | Gleich mit `ha.enabled: true` installieren. Ein späterer Umstieg braucht eine kurze Unterbrechung. |
+| HA | Gleich mit `ha.enabled: true` installieren. Nur so lässt sich das Gateway ohne Unterbrechung ersetzen: Der alte Leader übergibt an einen Nachfolger, bevor er aufhört zu bedienen, leitet Requests bis dahin an ihn weiter (Clients merken nur eine kurze Verzögerung) und wickelt danach seine laufenden Requests ab (bis `server.drainTimeout`, mit HA 9 min), während der Nachfolger schon bedient. Ohne HA ist jeder Rollout eine kurze Unterbrechung (`Recreate`): Das neue Gateway startet erst, wenn das alte fertig ist. Ein späterer Umstieg auf HA braucht ebenfalls eine kurze Unterbrechung. |
 | Zugriff | Nur im Cluster oder von außen über einen L4-Load-Balancer (`externalService`). **Kein HTTP-Ingress** davor: Lange Queries und große Uploads scheitern an dessen Timeouts und Body-Limits. |
 | TLS | Zertifikat eurer CA bzw. von cert-manager im Gateway. Alternativen: TLS am L4-Load-Balancer, oder ein selbstsigniertes Zertifikat. |
 | Auth | Zum Start `static` (Token-Hashes in den Values). JWT (`auth.mode: jwt`), wenn ihr einen IdP anbinden wollt. |
@@ -504,6 +504,11 @@ Mindestens diese Alarme:
 
 * `max(quackmux_leader_label)` länger als 1 min 0 oder fehlend: Kein Gateway bedient, der Service hat keinen
   Endpunkt.
+* Mit HA jeder Anstieg von `quackmux_requests_total{outcome=~"held_timeout|relay_failed"}`: Ein Request wartete
+  vergeblich auf ein bedienendes Gateway (`held_timeout`, lief nicht) oder scheiterte beim Weiterleiten
+  (`relay_failed`: brach er ab, nachdem er hinausging, kann er gelaufen sein; scheiterte das Weiterleiten vorher,
+  etwa an einem anderen TLS-Zertifikat, lief er nicht, und die Meldung sagt das). Bei einer Übergabe sollte keins
+  von beiden vorkommen.
 * Jeder Anstieg von `quackmux_query_timeouts_total{result="failed"}`: Eine Query lief über ihr Zeitlimit und
   konnte nicht abgebrochen werden.
 * Auffällig steigende `quackmux_auth_failures_total`.
@@ -553,6 +558,18 @@ Das gilt ohne Neustart nach etwa einer Minute.
 Release Notes lesen, `VERSION` und damit `CHART` auf das neue Release setzen, dann `helm upgrade` wie oben mit
 `-f meine-werte.yaml`. **Nie `--reuse-values`:** Neue Defaults des Charts kämen so nicht an. Die Engines ersetzt das
 Gateway schrittweise; bestehende Sessions laufen auf der alten Engine höchstens `engine.drainTimeout` (1 h) weiter.
+
+Das Gateway selbst ersetzt ein Rollout so: Der alte Leader gibt die Lease frei, bleibt aber Endpunkt des Service
+und hält neue Requests an, bis ein Nachfolger bedient (höchstens `ha.handoverTimeout`, 20 s), und leitet sie dann
+an ihn weiter. Danach entfernt er sein Label, leitet noch `ha.deregistrationDelay` (3 s) lang weiter, was ihn
+erreicht, und lässt seine laufenden Requests bis zu `server.drainTimeout` (mit HA 9 min) auslaufen; erst danach
+endet er. So lange bleibt sein Pod `Terminating`, und kurz laufen drei Gateway-Pods. Clients merken davon nur eine
+kurze Verzögerung; der erste Rollout von einem Gateway bis 0.2.x läuft noch nach dessen Ablauf, mit einer kurzen
+Lücke ([Hochverfügbarkeit](../deploy/kubernetes/README.md#hochverfügbarkeit-overlaysha)). Die Grace-Period
+(`terminationGracePeriodSeconds`) berechnet das Chart aus `config.server.drainTimeout`, `config.ha.handoverTimeout`,
+`config.ha.deregistrationDelay` und 2 s für das Entfernen des Labels (mit den Defaults 580 s). Bei mehr als 600 s
+warnen `helm install`/`helm upgrade` in ihrer Ausgabe: Der Cluster-Autoscaler beendet Pods auf einem Node, den er
+entfernt, nach höchstens 600 s.
 
 Wer das Engine-Image selbst setzt (`config.profileDefaults.image` oder `config.profiles.<name>.image`, etwa mit
 eigener Registry), hebt es dort vor dem Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen
@@ -605,7 +622,9 @@ Admin-Token. `kubectl delete namespace quackmux` entfernt alles.
 | Gateway-Pods bleiben `ContainerCreating`, Event `FailedMount … secret "quackmux-tls" not found` | Das TLS-Secret fehlt; mit cert-manager ist das Zertifikat noch nicht ausgestellt: `kubectl -n quackmux describe certificate quackmux`. |
 | `Failed to send message` / `Bad Request` | TLS und HTTP passen nicht zusammen: mit TLS kein `DISABLE_SSL true`; `localhost` (Port-Forward) nur mit Pin oder mit `(DISABLE_SSL false)` und `DNS:localhost` im Zertifikat. Oder das Idle-Timeout des Load Balancers ist zu kurz. |
 | `SSL peer certificate or SSH remote key was not OK` | Zertifikat nicht vertrauenswürdig (`ca_cert_file` fehlt oder ohne `GLOBAL`) oder Hostname nicht im Zertifikat. |
-| `gateway is not ready: not the leader` | Port-Forward auf einen bestimmten Pod statt auf `svc/quackmux`. |
+| `gateway is not ready: not the leader` | Ein Gateway bis 0.2.x und ein Port-Forward auf einen Follower statt auf `svc/quackmux` (neuere Follower leiten weiter und warnen nur im Log). |
+| `gateway is not ready: …; no gateway served within ha.handoverTimeout` | Mit HA bediente binnen `ha.handoverTimeout` kein Gateway, meist weil kein Follower bereit war; der Request lief nicht. Siehe „Fehlersuche“ in `deploy/kubernetes/README.md`. |
+| `gateway is not ready: …; relaying the request to the gateway that serves failed (…)` | Mit HA scheiterte das Weiterleiten an das bedienende Gateway, bevor etwas hinausging, etwa weil die Replikas verschiedene TLS-Zertifikate ausliefern; der Request lief nicht. Siehe „Fehlersuche“ in `deploy/kubernetes/README.md`. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe für den Benutzer nicht erlaubt. |
 | `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](../deploy/kubernetes/README.md#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 

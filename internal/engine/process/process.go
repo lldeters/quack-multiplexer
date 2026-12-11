@@ -342,6 +342,8 @@ func (p *Provider) List(context.Context) ([]engine.Instance, error) {
 
 // Launch implements engine.Provider. It starts the process and returns
 // without waiting for readiness; PhaseReady or PhaseFailed follow as events.
+// The fence of the request is checked right before the process is
+// registered and started (engine.LaunchRequest.Fence).
 func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine.Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return engine.Instance{}, err
@@ -373,6 +375,10 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 	if _, ok := p.terminated[req.ID]; ok {
 		p.mu.Unlock()
 		return engine.Instance{}, fmt.Errorf("engine %s was terminated before it was launched", req.ID)
+	}
+	if req.Fence != nil && !req.Fence() {
+		p.mu.Unlock()
+		return engine.Instance{}, engine.ErrNotLeader
 	}
 	port, err := p.allocatePortLocked()
 	if err != nil {

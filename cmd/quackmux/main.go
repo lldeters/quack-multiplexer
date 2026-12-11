@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -45,9 +46,9 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// labelCloseTimeout bounds the removal of the leader label at shutdown,
-// before the lease is released (terminationGracePeriodSeconds covers it).
-const labelCloseTimeout = 2 * time.Second
+// labelCloseTimeout bounds the removal of the leader label at the end of the
+// handover (the shutdown budget counts it, config.ShutdownBudget).
+const labelCloseTimeout = config.LabelRemovalTimeout
 
 func main() {
 	if len(os.Args) < 2 {
@@ -174,6 +175,24 @@ func sessionKey(cfg *config.Config, log *slog.Logger) ([]byte, error) {
 	return k, nil
 }
 
+// previousSessionKeys reads server.previousSessionKeyFiles: ids sealed with
+// these keys still open (key rotation).
+func previousSessionKeys(cfg *config.Config) ([][]byte, error) {
+	var keys [][]byte
+	for _, f := range cfg.Server.PreviousSessionKeyFiles {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("read previous session key: %w", err)
+		}
+		k := strings.TrimSpace(string(b))
+		if k == "" {
+			return nil, fmt.Errorf("previous session key file %s is empty", f)
+		}
+		keys = append(keys, []byte(k))
+	}
+	return keys, nil
+}
+
 // cmdHashToken prints the sha256 of a token given as the argument or, to
 // keep it out of process listings and shell histories, on stdin.
 func cmdHashToken(args []string) error {
@@ -256,7 +275,11 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	sealer, err := session.NewSealer(key)
+	previousKeys, err := previousSessionKeys(cfg)
+	if err != nil {
+		return err
+	}
+	sealer, err := session.NewSealer(key, previousKeys...)
 	if err != nil {
 		return err
 	}
@@ -333,6 +356,8 @@ func cmdServe(args []string) error {
 		sessions.SetRevoker(rv)
 	}
 
+	// stopping is set when the shutdown begins (see below).
+	var stopping atomic.Bool
 	var elector *ha.Elector
 	var podNamespace, podName string
 	if cfg.HA.Enabled {
@@ -352,23 +377,27 @@ func cmdServe(args []string) error {
 		if err := elector.CheckAccess(ctx, namespace); err != nil {
 			return err
 		}
-		// Background work that acts on engines runs only while this process
-		// holds a fresh lease: a leader that resumes after a freeze must not
-		// close sessions or stop engines that the new leader serves by now.
-		sessions.SetFence(elector.Fresh)
-		engines.SetFence(elector.Fresh)
 		if kprov != nil {
 			// Renewing the gateway deadlines of the engines, too: a former
 			// leader must not keep engines alive that the new leader stops.
 			kprov.SetFence(elector.Fresh)
 		}
 	}
+	var fresh func() bool
+	if elector != nil {
+		fresh = elector.Fresh
+	}
+	bgFence := backgroundFence(fresh, &stopping)
+	sessions.SetFence(bgFence)
+	engines.SetFence(bgFence)
 
 	var leading atomic.Bool
 	var started atomic.Bool
-	var stopping atomic.Bool
 	// serving reports whether this process serves Quack requests, ready
 	// whether its pod is ready (see readiness).
+	// holding and gaveUp follow the handover of a leader that shuts down
+	// (see handover).
+	var holding, gaveUp atomic.Bool
 	rd := &readiness{stopping: &stopping, leading: &leading, started: &started, synced: engines.Synced}
 	if elector != nil {
 		rd.elector = elector
@@ -379,6 +408,7 @@ func cmdServe(args []string) error {
 		labeler, err = ha.NewLabeler(ha.LabelerOptions{
 			Client: kube, Namespace: podNamespace, Pod: podName, Log: log, Metrics: met,
 			Want: func() bool { ok, _ := serving(); return ok },
+			Hold: holding.Load,
 		})
 		if err != nil {
 			return err
@@ -394,8 +424,41 @@ func cmdServe(args []string) error {
 	if elector != nil {
 		fence = elector.Fresh // the query time limit cancels queries on engines
 	}
+	// With leader election, a replica that does not serve holds the Quack
+	// requests that reach it until one serves, and relays them there (proxy,
+	// hold.go): the peer finder names the replica that serves.
+	var peers *ha.PeerFinder
+	var peer func(context.Context) (string, bool)
+	if elector != nil {
+		rd.holding = &holding
+		port, err := ha.ListenPort(cfg.Server.Listen)
+		if err != nil {
+			return fmt.Errorf("server.listen: %w", err)
+		}
+		po := elector.PeerOptions()
+		po.PodNamespace, po.Port, po.Log = podNamespace, port, log
+		if peers, err = ha.NewPeerFinder(po); err != nil {
+			return err
+		}
+		peer = func(ctx context.Context) (string, bool) {
+			// A cached result comes back at once; a lookup takes as long as
+			// the caller allows, at most one request timeout.
+			ctx, cancel := context.WithTimeout(ctx, ha.DefaultPeerRequestTimeout)
+			defer cancel()
+			p, ok, err := peers.Current(ctx)
+			if err != nil || !ok {
+				return "", false
+			}
+			return p.Addr, true
+		}
+	}
 	gw := proxy.New(proxy.Options{Config: cfg, Auth: authn, Engines: engines, Sessions: sessions, Upstream: up, Log: log, Metrics: met,
-		Ready: serving, Fence: fence})
+		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys,
+		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() },
+		// The query time limit keeps cancelling this process's own queries
+		// by their uuid while it drains after the handover (fresh ||
+		// stopping); a cancel of whatever runs still needs a fresh lease.
+		DrainFence: func() bool { return (fence != nil && fence()) || stopping.Load() }})
 
 	adminToken, err := readTokenFile(cfg.Admin.TokenFile)
 	if err != nil {
@@ -417,12 +480,22 @@ func cmdServe(args []string) error {
 		Live: func() bool { return true }, Log: log, Version: version,
 	})
 
+	// The session reaper outlives the leadership: it starts with the first
+	// leadership and stops only once the requests have drained (below).
+	// While its fence reports false (with HA after the lease was released,
+	// without HA from the start of the shutdown) it closes nothing and only
+	// keeps the engine leases of the sessions whose requests still drain
+	// alive (session.Manager.Reap).
+	reapCtx, stopReaping := context.WithCancel(context.Background())
+	defer stopReaping()
+	var reaping sync.Once
+
 	// run starts the serving machinery; with HA it runs only while leading.
 	run := func(ctx context.Context) error {
 		if err := engines.Start(ctx); err != nil {
 			return err
 		}
-		go sessions.Run(ctx)
+		reaping.Do(func() { go sessions.Run(reapCtx) })
 		// The connections that the recovered engines hold as this process
 		// takes over: the sweep probes those that no session adopts once
 		// their engine lease has run out.
@@ -478,7 +551,12 @@ func cmdServe(args []string) error {
 					if prev := elector.Displaced(); prev != "" {
 						// The previous leader did not release the lease: its pod
 						// may still carry the label, and on a lost node it stays
-						// ready for a while.
+						// ready for a while. RemoveStale waits until this
+						// replica serves and the Service can route to it (its
+						// own label is present and its pod is Ready): a
+						// previous leader that hands over holds its label, and
+						// its terminating pod stays the endpoint that the
+						// Service falls back to until then.
 						go func() { _ = labeler.RemoveStale(lctx, prev, elector.Fresh) }()
 					}
 					if err := run(lctx); err != nil {
@@ -514,52 +592,112 @@ func cmdServe(args []string) error {
 	}
 
 	var runErr error
+	// orderly: the shutdown follows a signal, not a fatal error (such as
+	// "lost leadership").
+	orderly := false
 	select {
 	case <-ctx.Done():
 		log.Info("shutting down")
+		orderly = true
 	case runErr = <-errc:
 		if runErr != nil {
 			log.Error("fatal", "err", runErr)
 		}
 	}
 
-	// Graceful shutdown: stop accepting, let in-flight requests finish. Engines
-	// keep running; sessions are adopted by the next gateway process.
-	timeout := cfg.Server.ShutdownTimeout.Duration
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	// Shortly before the deadline, queries that still wait for their engine
-	// are answered with an error: a request that ends unanswered when the
-	// process exits can be sent again by libcurl, and the query would run
-	// twice. Fetches and uploads in flight may be repeated safely.
-	abort := time.AfterFunc(timeout-min(timeout/4, 5*time.Second), gw.AbortQueries)
-	defer abort.Stop()
+	// Graceful shutdown: deregister, accept nothing new, let the requests in
+	// flight finish, then end. Engines keep running; sessions are adopted by
+	// the next gateway process.
+	// A leader that serves holds on to its label and its readiness until its
+	// successor serves (see handover), but only on an orderly shutdown: one
+	// that lost its lease must not report ready again (readiness.holdsOn).
+	// Set before serving ends, so that the labeler never sees a moment
+	// without either.
+	holdOn := rd.holdsOn(orderly)
+	if holdOn {
+		holding.Store(true)
+	}
 	stopping.Store(true)
 	if elector != nil {
-		// Take the pod out of the Service at once (by its label, without
-		// waiting for the readiness probe), hand the lease over and keep
-		// answering until kube-proxy has caught up (see handover). The
-		// background work ends with the leadership (and is fenced by its
-		// freshness anyway).
+		// Make before break (see handover): hand the lease over at once,
+		// keep the pod an endpoint of the Service and hold and relay the
+		// requests until the successor serves, then take the pod out of the
+		// Service by its label and keep relaying until kube-proxy has caught
+		// up. The background work ends with the leadership (and is fenced by
+		// its freshness anyway), except the session keep-alives of the
+		// requests that still drain (reapCtx). Handshakes that wait for an
+		// engine to start give up at the release (engine.ErrNotLeader) and
+		// are relayed to the successor. The handover is bounded by
+		// ha.handoverTimeout (the release of the lease included), the label
+		// removal and ha.deregistrationDelay (config.ShutdownBudget); the
+		// grace period of the pod covers it.
 		handover{
 			keepAlives: quackSrv.SetKeepAlivesEnabled,
 			unlabel:    labeler.Close, unlabelTimeout: labelCloseTimeout,
 			release: cancelRun, released: electorDone, releaseTimeout: cfg.HA.RenewDeadline.Duration + time.Second,
-			served: started.Load, delay: cfg.HA.DeregistrationDelay.Duration, log: log,
-		}.run(shutdownCtx)
+			served: started.Load, holdOn: holdOn, hold: &holding, gaveUp: &gaveUp,
+			successor: func(ctx context.Context) (string, error) {
+				p, err := peers.WaitForLeader(ctx)
+				return p.Addr, err
+			},
+			timeout: cfg.HA.HandoverTimeout.Duration, delay: cfg.HA.DeregistrationDelay.Duration, log: log,
+		}.run(context.Background())
 	}
-	_ = quackSrv.Shutdown(shutdownCtx)
+	// Close the listeners and drain: server.drainTimeout counts from the
+	// close of the Quack listener, and so does the abort of the queries that
+	// still wait for their engine shortly before it (see drain).
+	shutdowns := []func(context.Context) error{quackSrv.Shutdown}
 	if adminSrv != nil {
-		_ = adminSrv.Shutdown(shutdownCtx)
+		shutdowns = append(shutdowns, adminSrv.Shutdown)
 	}
+	drain{timeout: cfg.Server.DrainTimeout.Duration, abortQueries: gw.AbortQueries, shutdown: shutdowns, log: log}.run()
 	// Without HA, the background work (engine events, session keep-alives)
-	// stops only once the in-flight requests are done.
+	// stops only once the in-flight requests are done; since stopping was
+	// set, it closes no session and stops or starts no engine (see the
+	// fences above). With HA, only the session keep-alives ran until now.
 	cancelRun()
+	stopReaping()
 	sessions.Shutdown()
 	if errors.Is(runErr, http.ErrServerClosed) {
 		runErr = nil
 	}
 	return runErr
+}
+
+// backgroundFence returns the fence of the session and engine managers
+// (session.Manager.SetFence, engine.Manager.SetFence): while it reports
+// false, Reap closes no session, Reconcile stops no engine, and no engine is
+// launched or claimed.
+//
+// With leader election it is fresh (ha.Elector.Fresh): background work that
+// acts on engines runs only while this process holds a fresh lease, since a
+// leader that resumes after a freeze must not close sessions or stop
+// engines that the new leader serves by now.
+//
+// Without it, the fence reports false once the shutdown begins (stopping).
+// A deleted or evicted pod is replaced at once (Recreate only governs
+// rollouts), so a new gateway process may serve while this one drains: it
+// adopts the sessions and launches engines that this process registers as
+// adopted, long after their recovery grace (NHA-4). This process must then
+// neither close sessions (their heartbeats reach the new process) nor stop
+// engines (a CONNECTION engine of a session the new process opened looks
+// idle here), and it starts no engine. Reap still keeps the engine leases
+// of the sessions whose requests drain alive.
+//
+// Without leader election two other fences stay unset. The gateway
+// deadlines of the engines (Kubernetes provider): a renewal only moves a
+// deadline out and never stops or changes an engine, and two processes
+// renewing during the overlap do no harm; under Recreate this process is
+// often the only gateway while it drains, and fenced renewals would let
+// engines with a short engine.gatewayTimeout stop themselves under the
+// requests that still run. The query time limit (proxy Options.Fence): it
+// cancels only queries whose requests this process still forwards, by
+// their query uuid.
+func backgroundFence(fresh func() bool, stopping *atomic.Bool) func() bool {
+	if fresh != nil {
+		return fresh
+	}
+	return func() bool { return !stopping.Load() }
 }
 
 // serverErrorLog is the error log of the Quack listener. Most of its lines

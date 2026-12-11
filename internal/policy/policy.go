@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"quackmux/internal/auth"
@@ -26,9 +27,24 @@ const (
 	OptProfile    = "profile"
 	OptGroup      = "group"
 	OptUser       = "user"
+	// OptMemory and OptCPU choose the engine size within the profile's
+	// sizing (config.SizingConfig).
+	OptMemory = "memory"
+	OptCPU    = "cpu"
 )
 
-var knownOptions = map[string]bool{OptShareLevel: true, OptSubdomain: true, OptProfile: true, OptGroup: true, OptUser: true}
+var knownOptions = map[string]bool{OptShareLevel: true, OptSubdomain: true, OptProfile: true, OptGroup: true,
+	OptUser: true, OptMemory: true, OptCPU: true}
+
+// knownOptionList lists the option names for error messages.
+var knownOptionList = func() string {
+	names := make([]string, 0, len(knownOptions))
+	for n := range knownOptions {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return strings.Join(names, ", ")
+}()
 
 // ErrDenied wraps policy violations; the message is safe to show to clients.
 var ErrDenied = errors.New("not permitted")
@@ -51,10 +67,22 @@ func Options(tokenOpts url.Values, h http.Header) (map[string]string, error) {
 	}
 	for name, vals := range tokenOpts {
 		if !knownOptions[name] {
-			return nil, fmt.Errorf("unknown option %q in token (known: share_level, subdomain, profile, group, user)", name)
+			return nil, fmt.Errorf("unknown option %q in token (known: %s)", name, knownOptionList)
 		}
 		if len(vals) > 0 {
 			out[name] = strings.TrimSpace(vals[len(vals)-1])
+		}
+	}
+	// The size options are checked here for their syntax, so that a typo is
+	// an invalid option rather than a denial; Resolve checks the bounds.
+	if v := out[OptMemory]; v != "" {
+		if _, err := config.ParseMemoryOption(v); err != nil {
+			return nil, err
+		}
+	}
+	if v := out[OptCPU]; v != "" {
+		if _, err := config.ParseCPUOption(v); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -119,7 +147,33 @@ func Resolve(cfg *config.Config, id auth.Identity, opts map[string]string, sessi
 		}
 	}
 
-	key := engine.Key{ShareLevel: level, Subdomain: subdomain, Profile: profileName}
+	// The size: what the client asked for must be allowed. The defaults (of
+	// the override, else the global ones) apply only where the profile lets
+	// sessions of this share level choose that dimension and the value fits;
+	// elsewhere the profile keeps its size.
+	memory, cpu := opts[OptMemory], opts[OptCPU]
+	size, err := cfg.ResolveSize(profileName, string(level), memory, cpu)
+	if err != nil {
+		return Decision{}, fmt.Errorf("%w: %v", ErrDenied, strings.TrimPrefix(err.Error(), config.ErrSizeDenied.Error()+": "))
+	}
+	if memory == "" {
+		for _, d := range []string{od.Memory, cfg.Defaults.Memory} {
+			if s, err := cfg.ResolveSize(profileName, string(level), d, cpu); d != "" && err == nil {
+				size, memory = s, d
+				break
+			}
+		}
+	}
+	if cpu == "" {
+		for _, d := range []string{od.CPU, cfg.Defaults.CPU} {
+			if s, err := cfg.ResolveSize(profileName, string(level), memory, d); d != "" && err == nil {
+				size = s
+				break
+			}
+		}
+	}
+
+	key := engine.Key{ShareLevel: level, Subdomain: subdomain, Profile: profileName, Size: size.String()}
 	switch level {
 	case engine.ShareConnection:
 		key.Owner = sessionID

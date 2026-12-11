@@ -72,7 +72,7 @@ topologySpreadConstraints:
         app.kubernetes.io/name: quackmux
         app.kubernetes.io/component: gateway
 priorityClassName: quackmux
-terminationGracePeriodSeconds: 90
+terminationGracePeriodSeconds: 600
 serviceAccount:
   annotations:
     iam.example.com/role: quackmux

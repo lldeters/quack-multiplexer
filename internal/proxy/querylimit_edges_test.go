@@ -302,6 +302,49 @@ func TestQueryLimitWaitsForAFreshLease(t *testing.T) {
 	waitCancels(t, srv, uuidA)
 }
 
+// A gateway that drains after its handover holds no fresh lease, but it
+// still cancels its own queries at their limit by their uuid
+// (Options.DrainFence): such a CANCEL ends only the statement with that
+// uuid, never what the gateway that serves now runs. A query with the zero
+// uuid (its CANCEL would end whatever runs) waits for a fresh lease, as does
+// every query of a stale gateway that does not drain (a leader that resumes
+// after a freeze).
+func TestDrainingGatewayCancelsItsOwnQueriesByUUID(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		uuid            wire.Hugeint
+		draining, early bool
+	}{
+		{"own uuid while draining", uuidA, true, true},
+		{"zero uuid while draining", wire.Hugeint{}, true, false},
+		{"own uuid, stale and not draining", uuidA, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "limits: {queryTimeout: 300ms}\n", nil)
+			var fresh, draining atomic.Bool
+			draining.Store(tc.draining)
+			proxy.SetFence(h.gw, fresh.Load)
+			proxy.SetDrainFence(h.gw, draining.Load)
+			c := h.connect("tok?user=alice", nil)
+			srv := h.prov.Server(h.sessionEngine(c))
+			answer := make(chan []byte, 1)
+			go func() { answer <- h.prepare(c, "SLEEP 10000", tc.uuid) }()
+			if tc.early {
+				mustTimeout(t, wait(t, "the PREPARE", answer), "300ms", "limits.queryTimeout")
+				waitCancels(t, srv, tc.uuid)
+				return
+			}
+			time.Sleep(900 * time.Millisecond)
+			if got := cancels(srv); len(got) != 0 {
+				t.Fatalf("engine got CANCEL for %v without a fresh lease", got)
+			}
+			fresh.Store(true)
+			mustTimeout(t, wait(t, "the PREPARE", answer), "300ms", "limits.queryTimeout")
+			waitCancels(t, srv, tc.uuid)
+		})
+	}
+}
+
 // A session adopted after a restart has no groups in its id; the gateway
 // asks the authenticator for them, so that overrides by group still apply.
 func TestGroupOverrideAppliesAfterARestart(t *testing.T) {

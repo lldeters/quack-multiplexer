@@ -100,6 +100,8 @@ profiles:
   # An engine size like those of ../../base/config.yaml, scaled down for
   # kind (scenario k9 of test/e2e/kind/test.sh): it inherits image and
   # resources of default, drops the CPU limit and allows one engine per user.
+  # Clients may choose memory and CPU within small bounds (scenario k13:
+  # memory=1536Mi&cpu=250m).
   sized:
     extends: default
     description: "Development engine size: 2 threads, no CPU limit"
@@ -111,6 +113,9 @@ profiles:
     resources:
       limits:
         cpu: null
+    sizing:
+      memory: {min: 512Mi, max: 2Gi, step: 256Mi}
+      cpu: {max: 500m, step: 50m}
 
   # Reset when idle (scenario k10 of test/e2e/kind/test.sh): once the last
   # session of an engine ends, the gateway detaches the databases that

@@ -39,7 +39,7 @@ jobs:
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - name: Create the cluster, build and load the images, deploy the dev overlay
         run: bash test/e2e/kind/setup.sh
-      - name: Scenarios k1-k12 (dev overlay)
+      - name: Scenarios k1-k13 (dev overlay)
         run: bash test/e2e/kind/test.sh
       - name: Scenarios h1-h6 (HA overlay)
         run: bash test/e2e/kind/ha.sh

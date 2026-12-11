@@ -48,6 +48,8 @@ CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com
 | `subdomain` | `X-Quackmux-Subdomain` | `[a-z0-9-]`, max. 32 Zeichen (Default `default`) |
 | `profile` | `X-Quackmux-Profile` | ein in der Konfiguration definiertes Engine-Profil; in Kubernetes die Größen `xs`, `s` (Default), `m`, `l`, `xl` |
 | `group` | `X-Quackmux-Group` | Gruppe für `GROUP` (Default: erste Gruppe des Benutzers) |
+| `memory` | `X-Quackmux-Memory` | Speicher der Engine, z. B. `12Gi`, `12GiB`, `1536Mi`, `8G`; nur bei Profilen mit `sizing` |
+| `cpu` | `X-Quackmux-Cpu` | CPU der Engine in Kernen (`2`, `1.5`) oder Millikernen (`500m`); nur bei Profilen mit `sizing` |
 
 Welche Kombinationen ein Benutzer wählen darf, regeln Profile (`allowedShareLevels`, `allowedUsers`,
 `allowedGroups`, Grenzen wie `maxEnginesPerUser`) und `overrides` in der Konfiguration.
@@ -68,6 +70,15 @@ Mit `s` anfangen; die nächste Größe lohnt sich, wenn Queries viel auslagern o
 scheitern. Jede Größe ist eine eigene Engine. Werte, Regeln, Grenzen pro Größe und die Vererbung zwischen Profilen
 (`profileDefaults`, `extends`): [deploy/kubernetes/README.md](deploy/kubernetes/README.md#engine-größen).
 
+Erlaubt ein Profil es (`profiles.<name>.sizing`, in der mitgelieferten Konfiguration aus), wählen Clients Speicher
+und CPU auch selbst, z. B. `TOKEN 'mein-token?memory=12Gi&cpu=3'`: Das Profil skaliert dann in seinen eigenen
+Verhältnissen (`memory_limit`, Auslagerung, `threads`), innerhalb der Grenzen, die der Betreiber setzt
+([Größe frei wählen](deploy/kubernetes/README.md#größe-frei-wählen-sizing)).
+
+Eigene Profile bringen neben der Größe eigenes Setup-SQL mit: Secrets, angehängte Kataloge und Datenbanken,
+Einstellungen, die jede Engine des Profils vor der ersten Session ausführt; Clients wählen sie mit
+`profile=<name>`. Vorlage und Ablauf: [Eigene Profile mit Setup-SQL](deploy/kubernetes/README.md#eigene-profile-mit-setup-sql).
+
 ## Session-Management
 
 | Mechanismus | Default | Wirkung |
@@ -80,7 +91,10 @@ scheitern. Jede Größe ist eine eigene Engine. Werte, Regeln, Grenzen pro Grö�
 | `engine.startupTimeout` | 180 s | Start-Budget für einen Pod. |
 | `engine.maxLifetime` / `drainTimeout` | aus / 1 h | Alte Engines werden gedrained: keine neuen Sessions, alte laufen aus. |
 | `engine.replaceOnSpecChange` | an | Ändert sich ein Profil, werden Engines rollierend ersetzt. |
-| Neustart / Failover | – | Gateway-Connection-IDs sind versiegelte Routen (AES-GCM). Sessions überleben Neustarts und Leader-Wechsel, Engines werden wiedergefunden. |
+| Neustart / Failover | – | Gateway-Connection-IDs sind versiegelte Routen (AES-GCM). Sessions überleben Neustarts und Leader-Wechsel, Engines werden wiedergefunden. Mit HA übergibt ein Leader, der herunterfährt, ohne Lücke (make-before-break, Kubernetes ≥ 1.28); nur ein Absturz ist für Clients sichtbar. |
+| `server.drainTimeout` | 30 s, mit `ha.enabled` 9 min | Beim Herunterfahren meldet sich das Gateway ab, nimmt nichts Neues mehr an und lässt laufende Requests so lange auslaufen, gezählt ab dem Schließen des Quack-Ports; erst danach endet es. Kurz vor Ablauf bekommen Queries, die noch auf ihre Engine warten, einen Fehler. Ohne HA ist jeder Rollout eine kurze Unterbrechung (`Recreate`); ohne Unterbrechung ersetzen lässt sich das Gateway nur mit HA, dort bedient ein Nachfolger schon während des Drains; mit HA beginnt die Frist erst nach Übergabe und `ha.deregistrationDelay`. Früherer Name: `server.shutdownTimeout`. |
+| `ha.handoverTimeout` | 20 s | Ein Leader, der herunterfährt, gibt die Lease sofort frei, behält aber Label und Readiness und hält die Requests, die ihn erreichen, bis ein Nachfolger bedient, und leitet sie dann an ihn weiter (signiert, höchstens ein Weiterleiten); bedient binnen dieser Frist keiner, lehnt er sie ab. Ein Follower hält und leitet Requests, die ihn erreichen, ebenso weiter. Muss unter 30 s bleiben (`http_timeout` von Clients mit `ssl_fingerprint`) und sollte mindestens `2,2 × ha.retryPeriod` + 3 s betragen, sonst gibt die Übergabe oft auf (`quackmux validate` warnt). Die Grace-Period des Pods deckt `ha.handoverTimeout` + 2 s (Entfernen des Labels) + `ha.deregistrationDelay` + `server.drainTimeout` ab. |
+| `ha.deregistrationDelay` | 3 s | So lange nach dem Entfernen seines Labels hält ein Leader, der herunterfährt, seinen Quack-Port noch offen und leitet weiter, was kube-proxy ihm noch schickt; danach beginnt der Drain. |
 | `engine.closeOrphanedConnections` | an (`static`: aus) | Nach einem Neustart räumt das Gateway die Verbindungen von Clients ab, die in der Downtime gestorben sind: Verbindungen ohne Session, deren Engine-Lease abgelaufen ist (nach `session.backendHeartbeatTimeout` plus `session.heartbeatGrace`, 1 h 15 s). |
 
 ## Schnellstart

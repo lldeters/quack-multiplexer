@@ -6,8 +6,9 @@
 #
 # Every other Service that routes Quack traffic to the gateway (e.g. the
 # LoadBalancer variant in ../../base/service.yaml) needs this selector too;
-# otherwise followers receive requests and answer them with the error
-# "quackmux: gateway is not ready: not the leader".
+# otherwise followers receive requests and relay them to the leader, which
+# costs a hop and logs a warning (gateways up to 0.2.x answer them with the
+# error "quackmux: gateway is not ready: not the leader").
 apiVersion: v1
 kind: Service
 metadata:

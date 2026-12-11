@@ -15,6 +15,13 @@ server:
   # "quackmux-session-key"; must be identical on all replicas. With it,
   # sessions survive gateway restarts and leader changes.
   sessionKeyFile: /etc/quackmux/session/key
+  # At shutdown the gateway closes its Quack listener and lets the requests
+  # in flight run this long. Without leader election a rollout (Recreate)
+  # starts the new gateway only after the old one has ended: every second of
+  # the drain is an outage for all clients. Long drains need overlays/ha.
+  # The grace period of the pod must exceed it: 45s in deployment.yaml; the
+  # Helm chart computes it.
+  drainTimeout: 30s
   # HTTPS directly on the gateway (mount a TLS Secret, see README.md):
   # tls:
   #   certFile: /etc/quackmux/tls/tls.crt
@@ -161,6 +168,15 @@ profiles:
     resources:
       requests: {cpu: "1", memory: 4Gi, ephemeral-storage: 1Gi}
       limits: {memory: 4Gi, ephemeral-storage: 10Gi}
+    # Clients may choose their own size with the token options memory and
+    # cpu (TOKEN '<token>?memory=12Gi&cpu=3'): the values above then scale
+    # in the same proportions. Off without sizing. Every size is an engine
+    # of its own; the limits of the profile count all its sizes together
+    # (README.md, "Größe frei wählen").
+    # sizing:
+    #   shareLevels: [CONNECTION, USER]
+    #   memory: {min: 1Gi, max: 32Gi, step: 1Gi}
+    #   cpu: {min: 500m, max: "8", step: 500m}
 
   m:
     description: "M: 2 CPUs, 8 GiB memory"

@@ -25,6 +25,14 @@ spec:
       maxSurge: 1
   template:
     spec:
+      # The leader hands over (ha.handoverTimeout 20s, 2s for the label
+      # removal, ha.deregistrationDelay 3s), then drains for
+      # server.drainTimeout (9m) while its successor serves: 575s with the
+      # 10s that validate adds, 600s is the cap of the cluster autoscaler
+      # (--max-graceful-termination-sec). A longer grace
+      # period would not help there, a shorter one cuts the drain. Raise or
+      # lower it together with those settings.
+      terminationGracePeriodSeconds: 600
       # Prefer different nodes, so that a node failure leaves a follower.
       affinity:
         podAntiAffinity:

@@ -455,13 +455,19 @@ func (p *Provider) List(ctx context.Context) ([]engine.Instance, error) {
 // Launch implements engine.Provider: it creates the token secret and the
 // pod and returns the instance in PhaseStarting. For a profile with
 // persistence it first makes sure that the data volume claim of the key
-// exists and that no other pod of the key does (volume.go).
+// exists and that no other pod of the key does (volume.go). The fence of
+// the request (engine.LaunchRequest.Fence) is checked for every profile:
+// first, so that a refused launch writes nothing, and again right before
+// the pod is created (createPod).
 func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine.Instance, error) {
 	if errs := validation.IsDNS1123Label(req.ID); len(errs) > 0 {
 		return engine.Instance{}, fmt.Errorf("kubernetes provider: invalid engine id %q: %s", req.ID, strings.Join(errs, "; "))
 	}
 	if req.Token == "" {
 		return engine.Instance{}, errors.New("kubernetes provider: launch request without token")
+	}
+	if req.Fence != nil && !req.Fence() {
+		return engine.Instance{}, engine.ErrNotLeader
 	}
 	hash := req.SpecHash
 	if hash == "" {

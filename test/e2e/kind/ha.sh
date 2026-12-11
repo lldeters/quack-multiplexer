@@ -14,20 +14,31 @@
 #
 #   h1  both replicas are ready; the leader alone carries the label
 #       quackmux.io/leader and is the only endpoint of the Service; a client
-#       that connects to the follower directly gets a Quack error
-#   h2  deleting the leader hands over within seconds; attachments survive;
-#       the old leader answers until ha.deregistrationDelay after it removed
-#       its label
+#       that connects to the follower directly is served all the same: the
+#       follower relays its requests to the leader
+#   h2  deleting the leader hands over within seconds, make-before-break:
+#       the old leader releases the lease at once but keeps its label until
+#       its successor serves, and answers until ha.deregistrationDelay after
+#       it removed the label; the Service never lacks a serving endpoint,
+#       and a client that queries without a pause sees no error
 #   h3  a frozen leader (SIGSTOP) loses the lease and its label to the
 #       follower; when it resumes it steps down without closing the sessions
 #       it still knows and comes back as a ready follower
 #   h4  "kubectl rollout restart" completes on its own ("kubectl rollout
-#       status" succeeds) with exactly one handover, to a new pod
+#       status" succeeds) with exactly one handover, to a new pod, and is
+#       invisible to a client that queries throughout
 #   h4b a rollout whose pods could never lead (the gateway may not use the
 #       lease in their ha.namespace) stalls: the new pod refuses to start,
 #       and the old ones keep serving without a handover
 #   h5  the PodDisruptionBudget lets the leader be evicted while the follower
-#       is ready (it hands over), but never the last ready replica
+#       is ready (it hands over, invisibly to a client that queries), but
+#       never the last ready replica
+#   h7  a query of about a minute, running while the leader is deleted,
+#       returns its full result: the old leader drains it
+#   h8  an ATTACH whose engine is still starting when the leader is deleted
+#       attaches all the same: the old leader relays the handshake to its
+#       successor, which takes over the starting engine (never a second
+#       engine of the key)
 #
 # At the end both clients must detach cleanly ("detach").
 #
@@ -49,9 +60,13 @@
 #   HA_HANDOVER_SECONDS  how long h2 may take from deleting the leader until
 #                      another replica leads (default 12: the old leader
 #                      releases the lease; an expiring one takes 15 s or more)
-#   HA_GAP_SECONDS     how long the Service may lack a ready endpoint during
-#                      an orderly handover (h2, h4, h5; default 8: a follower
-#                      tries every ha.retryPeriod plus jitter, up to 4.4 s)
+#   HA_GAP_SECONDS     how long the Service may lack a serving endpoint (a
+#                      ready one, or a terminating one that still passes its
+#                      readiness probe) during an orderly handover (h2, h4,
+#                      h5; default 0: the old leader serves until its
+#                      successor does; kube-proxy falls back to serving
+#                      terminating endpoints since Kubernetes 1.28)
+#   HA_LONG_QUERY_SECONDS  how long the query of h7 should run (default 60)
 #   HA_DEREGISTRATION_SECONDS  ha.deregistrationDelay of the overlay under
 #                      test (default 3): how long a leader that shuts down
 #                      keeps its Quack listener open after it removed its
@@ -84,7 +99,8 @@ HA_OVERLAY=${HA_OVERLAY:-../../../../../deploy/kubernetes/overlays/ha}
 HA_LEASE=${HA_LEASE:-quackmux-default}
 HA_FREEZE_SECONDS=${HA_FREEZE_SECONDS:-45}
 HA_HANDOVER_SECONDS=${HA_HANDOVER_SECONDS:-12}
-HA_GAP_SECONDS=${HA_GAP_SECONDS:-8}
+HA_GAP_SECONDS=${HA_GAP_SECONDS:-0}
+HA_LONG_QUERY_SECONDS=${HA_LONG_QUERY_SECONDS:-60}
 HA_DEREGISTRATION_SECONDS=${HA_DEREGISTRATION_SECONDS:-3}
 LEADER_LABEL=quackmux.io/leader
 RUN_ID=${RUN_ID:-$(date +%s)}
@@ -104,6 +120,8 @@ FROZEN_NODE='' FROZEN_PID=''
 CLIENTS_OPEN=''
 GAP_PID='' GAP=''
 LOG_PID=''
+LOAD_PID='' LOAD_ID='' LOAD_TAG='' LOAD_OFF=''
+XS_POD=''
 BROKEN_CONFIG=''
 
 # Generated overlay ----------------------------------------------------------------
@@ -258,6 +276,18 @@ endpoints_are() {
 	[ -n "$ip" ] && [ "$(service_endpoints)" = "$ip" ]
 }
 
+# serving_endpoints prints the addresses of the endpoints of the Service that
+# serve: the ready ones and the terminating ones that still pass their
+# readiness probe. kube-proxy (Kubernetes 1.28 and later) sends new
+# connections to the ready endpoints, and to the serving terminating ones
+# while there is no ready endpoint: a client finds a gateway as long as one
+# endpoint serves. A leader that shuts down stays ready (and keeps its
+# label) until its successor serves (docs/design.md, "Geordnete Übergabe").
+serving_endpoints() {
+	kctl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$SVC" \
+		-o go-template='{{range .items}}{{range .endpoints}}{{if .conditions.serving}}{{index .addresses 0}}{{"\n"}}{{end}}{{end}}{{end}}'
+}
+
 lease_transitions() { kctl -n "$NS" get lease "$HA_LEASE" -o jsonpath='{.spec.leaseTransitions}' 2>/dev/null; }
 
 lease_holder() { kctl -n "$NS" get lease "$HA_LEASE" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null; }
@@ -392,9 +422,9 @@ ms() {
 	case $t in *N) echo $(($(date +%s) * 1000)) ;; *) echo "$t" ;; esac
 }
 
-# gap_watch_start NAME samples the number of ready endpoints of the Service
-# about five times a second until gap_watch_stop. A sample that fails (an
-# API server hiccup) is skipped, not counted as a gap.
+# gap_watch_start NAME samples the number of serving endpoints of the Service
+# (serving_endpoints) about five times a second until gap_watch_stop. A
+# sample that fails (an API server hiccup) is skipped, not counted as a gap.
 gap_watch_start() {
 	local out=$E2E_WORK/gap-$1.txt eps
 	gap_watch_kill
@@ -402,7 +432,7 @@ gap_watch_start() {
 	(
 		close_session_fds
 		while :; do
-			if eps=$(service_endpoints 2>/dev/null); then
+			if eps=$(serving_endpoints 2>/dev/null); then
 				printf '%s %s\n' "$(ms)" "$(nlines "$eps")"
 			fi
 			sleep 0.2
@@ -420,30 +450,31 @@ gap_watch_kill() {
 }
 
 # gap_watch_stop NAME stops the sampling and sets GAP to the longest time in
-# seconds (one decimal) in which the Service had no ready endpoint, from the
-# first sample without one to the next sample with one (or the last sample).
+# seconds (one decimal) in which the Service had no serving endpoint, from
+# the first sample without one to the next sample with one (or the last
+# sample).
 gap_watch_stop() {
 	gap_watch_kill
 	GAP=$(awk '$2 == 0 && !s { s = $1 } $2 != 0 && s { if ($1 - s > m) m = $1 - s; s = 0 } { last = $1 }
 		END { if (s && last - s > m) m = last - s; printf "%.1f\n", m / 1000 }' "$E2E_WORK/gap-$1.txt")
 }
 
-# expect_gap NAME DESCRIPTION: the Service lacked a ready endpoint for at most
-# HA_GAP_SECONDS.
+# expect_gap NAME DESCRIPTION: the Service lacked a serving endpoint for at
+# most HA_GAP_SECONDS.
 expect_gap() {
 	gap_watch_stop "$1"
 	if awk -v g="$GAP" -v max="$HA_GAP_SECONDS" 'BEGIN { exit !(g <= max) }'; then
-		ok "$2: the Service had no ready endpoint for ${GAP}s (at most ${HA_GAP_SECONDS}s)"
+		ok "$2: the Service had no serving endpoint for ${GAP}s (at most ${HA_GAP_SECONDS}s, $(wc -l <"$E2E_WORK/gap-$1.txt" | tr -d ' ') samples)"
 		return 0
 	fi
-	bad "$2: the Service had no ready endpoint for ${GAP}s (at most ${HA_GAP_SECONDS}s)"
+	bad "$2: the Service had no serving endpoint for ${GAP}s (at most ${HA_GAP_SECONDS}s)"
 	return 1
 }
 
 # log_events FILE prints "TIME MESSAGE" for the leadership and shutdown events
 # in a gateway log (JSON lines).
 log_events() {
-	grep -E '"msg":"(shutting down|became leader|stopped leading|stopped campaigning|lost leadership|gateway ready|labelled this pod as the leader|the leader label is absent from this pod|closing the Quack listener)"' "$1" |
+	grep -E '"msg":"(shutting down|became leader|stopped leading|stopped campaigning|lost leadership|gateway ready|labelled this pod as the leader|handing over: the successor serves|no other gateway serves within ha.handoverTimeout[^"]*|the leader label is absent from this pod|closing the Quack listener)"' "$1" |
 		sed -n 's/.*"time":"\([^"]*\)".*"msg":"\([^"]*\)".*/\1 \2/p'
 }
 
@@ -473,9 +504,9 @@ log_seconds() {
 # expect_deregistration FILE DESCRIPTION: the log of a leader that shut down
 # (FILE) shows that it kept its Quack listener open for at least
 # HA_DEREGISTRATION_SECONDS after it removed its label. Until kube-proxy has
-# caught up, new connections still go to the old pod; without the delay they
-# would hang in connect once it is gone (docs/design.md, "Geordnete
-# Übergabe").
+# caught up, new connections still go to the old pod, which relays their
+# requests to its successor; without the delay they would hang in connect
+# once it is gone (docs/design.md, "Geordnete Übergabe").
 expect_deregistration() {
 	local removed closed d
 	removed=$(log_seconds "$1" "the leader label is absent from this pod")
@@ -491,6 +522,18 @@ expect_deregistration() {
 	fi
 	bad "$2 closed its Quack listener ${d}s after it removed its label, before ha.deregistrationDelay (${HA_DEREGISTRATION_SECONDS}s) was over"
 	return 1
+}
+
+# expect_handover FILE DESCRIPTION: the log of a leader that shut down (FILE)
+# shows the make-before-break order: it released the lease, kept its label
+# until its successor served, removed it, and closed its Quack listener
+# ha.deregistrationDelay after that (expect_deregistration).
+expect_handover() {
+	expect_before "$1" '"msg":"stopped leading"' '"msg":"handing over: the successor serves"' \
+		"$2 released the lease before its successor served" || return 1
+	expect_before "$1" '"msg":"handing over: the successor serves"' '"msg":"the leader label is absent from this pod"' \
+		"$2 kept its label until its successor served" || return 1
+	expect_deregistration "$1" "$2"
 }
 
 # log_follow POD FILE streams the log of POD to FILE from now on, until
@@ -530,21 +573,23 @@ SELECT '$1-attached=' || x AS result FROM remote.query('SELECT ''ok'' AS x');" |
 	session_wait "$1" "$1-attached=ok" "$ATTACH_TIMEOUT"
 }
 
-# expect_attached ID TAG: client ID still reaches the table ha_t on its engine
-# through its attachment. The query goes through remote.query(): the client
-# caches the catalog of an attachment, and c2 attached before c1 created the
-# table. A request in flight during a failover may fail (the client then gets
-# an error, never a second execution); such a query is repeated up to twice,
-# with a warning.
+# expect_attached ID TAG [ATTEMPTS]: client ID still reaches the table ha_t
+# on its engine through its attachment. The query goes through
+# remote.query(): the client caches the catalog of an attachment, and c2
+# attached before c1 created the table. A request in flight during a
+# failover that is not orderly (a frozen leader, h3) may fail (the client
+# then gets an error, never a second execution); such a query is repeated,
+# with a warning, up to ATTEMPTS times in all (default 3). After an orderly
+# handover the first attempt must work (ATTEMPTS 1).
 expect_attached() {
-	local id=$1 tag=$2 attempt=1 log=$E2E_WORK/$1.log
+	local id=$1 tag=$2 max=${3:-3} attempt=1 log=$E2E_WORK/$1.log
 	while :; do
 		session_send "$id" "SELECT '$tag-$attempt=' || x AS result FROM remote.query('SELECT x FROM ha_t');
 SELECT '$tag-done-$attempt' AS result;" || return 1
 		session_wait "$id" "$tag-done-$attempt" 120 '' || return 1
 		if grep -qF -- "$tag-$attempt=42" "$log"; then break; fi
-		if [ "$attempt" -ge 3 ]; then
-			bad "client $id cannot use its attachment any more:"
+		if [ "$attempt" -ge "$max" ]; then
+			bad "client $id cannot use its attachment any more (attempt $attempt of $max):"
 			session_output "$id" | indent
 			return 1
 		fi
@@ -557,9 +602,82 @@ SELECT '$tag-done-$attempt' AS result;" || return 1
 	ok "client $id still uses its attachment ($tag)"
 }
 
+# expect_both_attached TAG [ATTEMPTS] (see expect_attached)
 expect_both_attached() {
-	expect_attached c1 "$1-c1" || return 1
-	expect_attached c2 "$1-c2"
+	expect_attached c1 "$1-c1" "${2:-3}" || return 1
+	expect_attached c2 "$1-c2" "${2:-3}"
+}
+
+# Load during a handover --------------------------------------------------------------
+
+# load_start ID TAG makes client ID query without a pause, from a background
+# loop, until load_stop: one query through its attachment at a time, the
+# next as soon as the previous one answered (TAG-N=42) or failed (a line
+# with "Error"), at most 60 s each. The loop writes "N MILLISECONDS RESULT"
+# per query to E2E_WORK/TAG.load (RESULT: ok, error or timeout); it ends at
+# the first timeout. Nothing else may write to ID meanwhile.
+load_start() {
+	local id=$1 tag=$2
+	LOAD_ID=$id LOAD_TAG=$tag
+	LOAD_OFF=$(wc -c <"$E2E_WORK/$id.log" | tr -d ' ')
+	rm -f "$E2E_WORK/$tag.stop"
+	: >"$E2E_WORK/$tag.load"
+	(
+		close_session_fds
+		log=$E2E_WORK/$id.log
+		exec 3>"$E2E_WORK/$id.fifo"
+		n=0
+		while [ ! -e "$E2E_WORK/$tag.stop" ]; do
+			n=$((n + 1))
+			errors=$(grep -c Error "$log" || true)
+			start=$(ms)
+			printf "SELECT '%s-%d=' || x AS result FROM remote.query('SELECT 42 AS x');\n" "$tag" "$n" >&3 || exit 1
+			result=timeout
+			while [ $(($(ms) - start)) -lt 60000 ]; do
+				if grep -qF -- "$tag-$n=42" "$log"; then
+					result=ok
+					break
+				fi
+				if [ "$(grep -c Error "$log" || true)" != "$errors" ]; then
+					result=error
+					break
+				fi
+				sleep 0.05
+			done
+			printf '%d %d %s\n' "$n" $(($(ms) - start)) "$result" >>"$E2E_WORK/$tag.load"
+			[ "$result" != timeout ] || exit 1
+		done
+	) >/dev/null 2>&1 &
+	LOAD_PID=$!
+}
+
+load_kill() {
+	if [ -n "$LOAD_PID" ]; then
+		touch "$E2E_WORK/$LOAD_TAG.stop" 2>/dev/null || true
+		kill "$LOAD_PID" 2>/dev/null || true
+		wait "$LOAD_PID" 2>/dev/null || true
+		LOAD_PID=''
+	fi
+}
+
+# load_stop DESCRIPTION ends the loop of load_start after its current query
+# and checks that every query of it answered, without an error.
+load_stop() {
+	local file=$E2E_WORK/$LOAD_TAG.load total failed max
+	touch "$E2E_WORK/$LOAD_TAG.stop"
+	wait "$LOAD_PID" 2>/dev/null || true
+	LOAD_PID=''
+	total=$(wc -l <"$file" | tr -d ' ')
+	failed=$(awk '$3 != "ok"' "$file" | wc -l | tr -d ' ')
+	max=$(awk '$2 > m { m = $2 } END { printf "%.1f\n", m / 1000 }' "$file")
+	if [ "$total" -gt 0 ] && [ "$failed" = 0 ]; then
+		ok "$1: client $LOAD_ID ran $total queries without a pause, all answered without an error (the slowest in ${max}s)"
+		return 0
+	fi
+	bad "$1: $failed of $total queries of client $LOAD_ID failed or hung:"
+	awk '$3 != "ok"' "$file" | head -n 10 | indent
+	tail -c +$((LOAD_OFF + 1)) "$E2E_WORK/$LOAD_ID.log" | grep -F Error | head -n 10 | indent
+	return 1
 }
 
 # expect_adopted DESCRIPTION: the gateway behind the port-forward knows both
@@ -602,20 +720,27 @@ SELECT '$id-detached' AS result;" && session_wait "$id" "$id-detached" 60 '' || 
 	CLIENTS_OPEN=''
 }
 
-# expect_follower_refuses POD: a client that connects to POD directly, not
-# through the Service, gets the Quack error of a follower (HTTP 200,
-# ERROR_RESPONSE); nothing runs there.
-expect_follower_refuses() {
+# expect_follower_relays POD: a client that connects to POD directly, not
+# through the Service, is served all the same: the follower relays its
+# requests to the leader (one hop), which serves them. The client uses share
+# level CONNECTION, so that its engine goes with its DETACH and the later
+# scenarios find only the engine of the USER sessions.
+expect_follower_relays() {
 	local ip log=$E2E_WORK/cf.log
 	ip=$(pod_ip "$1") || return 1
 	session_start cf "${CLIENT_CMD[@]}" || return 1
 	session_send cf "$(client_preamble)
-CREATE SECRET (TYPE quack, TOKEN '$CLIENT_TOKEN?share_level=user', SCOPE 'quack:$ip:9494');
+CREATE SECRET (TYPE quack, TOKEN '$CLIENT_TOKEN?share_level=connection', SCOPE 'quack:$ip:9494');
 ATTACH 'quack:$ip:9494' AS direct (DISABLE_SSL true);
+SELECT 'cf-result=' || x AS result FROM direct.query('SELECT 42 AS x');
+DETACH direct;
 SELECT 'cf-done' AS result;" || return 1
-	session_wait cf cf-done 60 '' || return 1
+	session_wait cf cf-done "$ATTACH_TIMEOUT" '' || return 1
 	session_end cf || true
-	expect_output "$log" "gateway is not ready: not the leader" "a client that connects to the follower $1 directly gets 'not the leader'"
+	expect_output "$log" "cf-result=42" "a client that connects to the follower $1 directly gets its answer, from the leader" || {
+		indent "$log"
+		return 1
+	}
 }
 
 # Switching overlays -------------------------------------------------------------
@@ -707,6 +832,8 @@ cleanup() {
 	local rc=$?
 	trap - EXIT
 	gap_watch_kill
+	load_kill
+	key_watch_stop
 	log_stop
 	if [ -n "$FROZEN_PID" ]; then
 		docker exec "$FROZEN_NODE" kill -CONT "$FROZEN_PID" 2>/dev/null || true
@@ -715,6 +842,9 @@ cleanup() {
 	session_kill_all
 	if [ -n "$ENGINE_POD" ]; then
 		kctl -n "$NS" delete pod "$ENGINE_POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	fi
+	if [ -n "$XS_POD" ]; then
+		kctl -n "$NS" delete pod "$XS_POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 	fi
 	if [ -n "$HA_PERSISTENT" ]; then cleanup_persistent; fi
 	pf_stop
@@ -735,6 +865,7 @@ trap 'exit 143' TERM
 
 scenario_failed_hook() {
 	local f
+	load_kill
 	# A scenario that failed while a gateway was frozen resumes it: the
 	# clients' keep-alive connections to it would hang in the steps after it
 	# (such as the final DETACH) until its liveness probe restarts it.
@@ -755,6 +886,8 @@ scenario_failed_hook() {
 
 # h1: two replicas, both ready; the leader alone carries the label and is the
 # endpoint of the Service (deploy/kubernetes/README.md, "Hochverfügbarkeit").
+# A client that reaches the follower (here: by its pod IP) is served by the
+# leader through it.
 scenario_election() {
 	local readyz=$E2E_WORK/h1-readyz.txt
 	if ! kctl -n "$NS" rollout status "deployment/$DEPLOY" --timeout=180s >/dev/null; then
@@ -772,9 +905,11 @@ scenario_election() {
 	expect_eq "$HTTP_STATUS" 200 "the follower passes its readiness probe" || return 1
 	expect_eq "$(is_leader_metric)" 0 "the follower reports quackmux_is_leader 0" || return 1
 	expect_eq "$(leader_label_metric)" 0 "the follower reports quackmux_leader_label 0" || return 1
-	expect_follower_refuses "$FOLLOWER" || return 1
-	expect_ge "$(metric_sum "$ADMIN_URL" quackmux_requests_total 'outcome="not_leader"')" 1 \
-		"the follower counts the request as outcome not_leader" || return 1
+	expect_follower_relays "$FOLLOWER" || return 1
+	expect_ge "$(metric_sum "$ADMIN_URL" quackmux_requests_total 'outcome="relayed"')" 3 \
+		"the follower counts the requests it relayed as outcome relayed" || return 1
+	expect_eq "$(metric_sum "$ADMIN_URL" quackmux_requests_total 'outcome="not_leader"')" 0 \
+		"the follower refused no request (outcome not_leader)" || return 1
 	pf_start "$LEADER" || return 1
 	expect_eq "$(is_leader_metric)" 1 "the leader reports quackmux_is_leader 1" || return 1
 	expect_eq "$(leader_label_metric)" 1 "the leader reports quackmux_leader_label 1" || return 1
@@ -783,7 +918,11 @@ scenario_election() {
 # h2: deleting the leader pod (SIGTERM) releases the lease; the waiting
 # follower takes over within seconds (the pod that replaces the deleted one
 # campaigns only after 3 x ha.retryPeriod) and adopts the sessions of both
-# clients.
+# clients. Make before break: the old leader keeps its label and stays ready
+# until its successor serves, relays what reaches it until then, and only
+# then leaves the Service. Client c1 queries throughout and sees no error;
+# c2, idle with a short heartbeat timeout, works at the first attempt
+# afterwards.
 scenario_delete_leader() {
 	local before=$E2E_WORK/h2.before old follower start took transitions
 	engine_pods >"$before" || return 1
@@ -803,15 +942,18 @@ SELECT 'c1-created' AS result;" || return 1
 	expect_sessions "$ADMIN_URL" "$HA_USER" 2 "the leader lists both sessions" || return 1
 	old=$LEADER follower=$FOLLOWER transitions=$(lease_transitions)
 	log_follow "$old" "$E2E_WORK/h2-old.log"
-	sleep 2
 	gap_watch_start h2
+	load_start c1 h2load
+	sleep 3
 	say "  kubectl delete pod $old (the leader) at $(date -u +%H:%M:%S)"
 	start=$(now)
 	kctl -n "$NS" delete pod "$old" --wait=false >/dev/null || return 1
 	wait_for 60 "another replica to take over" leader_other_than "$old" || return 1
 	took=$(($(now) - start))
+	wait_for 60 "the old leader to close its Quack listener" closed_listener "$E2E_WORK/h2-old.log" || true
+	sleep 3
+	load_stop "deleting the leader" || return 1
 	expect_gap h2 "deleting the leader" || return 1
-	wait_for 30 "the old leader to close its Quack listener" closed_listener "$E2E_WORK/h2-old.log" || true
 	log_stop
 	kctl -n "$NS" logs "$NEW_LEADER" --since=2m >"$E2E_WORK/h2-new.log" 2>&1 || true
 	say "  old leader: $(log_events "$E2E_WORK/h2-old.log" | tr '\n' ';')"
@@ -821,14 +963,12 @@ SELECT 'c1-created' AS result;" || return 1
 		return 1
 	fi
 	ok "$NEW_LEADER leads ${took}s after the delete: the old leader released the lease"
-	expect_before "$E2E_WORK/h2-old.log" '"msg":"the leader label is absent from this pod"' '"msg":"stopped leading"' \
-		"the old leader removed its label before it released the lease" || return 1
-	expect_deregistration "$E2E_WORK/h2-old.log" "the old leader" || return 1
+	expect_handover "$E2E_WORK/h2-old.log" "the old leader" || return 1
 	expect_eq "$NEW_LEADER" "$follower" "the waiting follower took over, not the pod that replaces the deleted one" || return 1
 	expect_eq "$(lease_transitions)" $((transitions + 1)) "the lease changed hands once" || return 1
 	wait_for 120 "two replicas with one leader again" one_leader || return 1
 	ok "the Deployment replaced $old; $LEADER leads, $FOLLOWER follows"
-	expect_both_attached h2-after || return 1
+	expect_both_attached h2-after 1 || return 1
 	pf_start "$LEADER" || return 1
 	expect_adopted "the new leader $LEADER" || return 1
 }
@@ -900,6 +1040,8 @@ scenario_rollout() {
 	old_leader=$LEADER old_follower=$FOLLOWER old_hash=$(template_hash "$LEADER") transitions=$(lease_transitions)
 	log_follow "$old_leader" "$E2E_WORK/h4-old.log"
 	gap_watch_start h4
+	load_start c1 h4load
+	sleep 3
 	say "  kubectl rollout restart deployment/$DEPLOY"
 	start=$(now)
 	kctl -n "$NS" rollout restart "deployment/$DEPLOY" >/dev/null || return 1
@@ -909,22 +1051,24 @@ scenario_rollout() {
 	fi
 	ok "kubectl rollout status reports success after $(($(now) - start))s, without a manual failover"
 	wait_for 60 "two ready replicas of the new template, one of them the leader" rollout_done || return 1
-	expect_gap h4 "the rollout" || return 1
 	# The old leader drains and keeps answering for a few seconds after it
 	# left the Service (kubectl rollout status does not wait for that).
 	wait_for 60 "the old leader $old_leader to go" pod_gone "$old_leader" || return 1
 	wait_for 60 "the old follower $old_follower to go" pod_gone "$old_follower" || return 1
+	sleep 3
+	load_stop "the rollout" || return 1
+	expect_gap h4 "the rollout" || return 1
 	wait_for 10 "the log of the old leader to end" closed_listener "$E2E_WORK/h4-old.log" || true
 	log_stop
 	say "  old leader: $(log_events "$E2E_WORK/h4-old.log" | tr '\n' ';')"
-	expect_deregistration "$E2E_WORK/h4-old.log" "the old leader $old_leader" || return 1
+	expect_handover "$E2E_WORK/h4-old.log" "the old leader $old_leader" || return 1
 	if [ "$(template_hash "$LEADER")" = "$old_hash" ]; then
 		bad "the leader $LEADER still runs the old template"
 		return 1
 	fi
 	ok "$LEADER (new template) leads, $FOLLOWER follows"
 	expect_eq "$(lease_transitions)" $((transitions + 1)) "the lease changed hands exactly once" || return 1
-	expect_both_attached h4-after || return 1
+	expect_both_attached h4-after 1 || return 1
 	pf_start "$LEADER" || return 1
 	expect_adopted "the leader $LEADER after the rollout" || return 1
 }
@@ -1023,6 +1167,8 @@ scenario_pdb() {
 	}
 	old_leader=$LEADER old_follower=$FOLLOWER
 	gap_watch_start h5
+	load_start c1 h5load
+	sleep 3
 	rc=0
 	evict "$old_leader" >"$out" 2>&1 || rc=$?
 	expect_status "$rc" 0 "the leader $old_leader may be evicted while the follower is ready" || {
@@ -1037,6 +1183,9 @@ scenario_pdb() {
 		return 1
 	}
 	wait_for 60 "$old_follower to take over" leader_is "$old_follower" || return 1
+	wait_for 60 "the old leader $old_leader to go" pod_gone "$old_leader" || return 1
+	sleep 3
+	load_stop "evicting the leader" || return 1
 	expect_gap h5 "evicting the leader" || return 1
 	wait_for 120 "a ready replacement next to the new leader" one_leader || return 1
 	ok "$LEADER leads, the replacement $FOLLOWER is ready"
@@ -1047,10 +1196,140 @@ scenario_pdb() {
 		return 1
 	}
 	wait_for 120 "a new follower" one_leader || return 1
-	expect_both_attached h5-after || return 1
+	expect_both_attached h5-after 1 || return 1
 	pf_start "$LEADER" || return 1
 	expect_adopted "the leader $LEADER after the evictions" || return 1
 }
+
+# run_time FILE TAG prints the seconds of the "Run Time (s): real" line that
+# the DuckDB CLI (.timer on) printed after the line with TAG in FILE.
+run_time() {
+	awk -v t="$2" 'index($0, t) { f = 1 } f && /^Run Time \(s\): real/ { print $5; exit }' "$1"
+}
+
+# h7: a query that runs for about HA_LONG_QUERY_SECONDS while the leader is
+# deleted returns its full result: the old leader hands the Service over,
+# but serves the request in flight to the end (server.drainTimeout counts
+# from the close of its listener). The query counts the numbers below N
+# with remainder 3 modulo 7 on the engine (remote.query); N comes from a
+# shorter run of the same query.
+scenario_long_query() {
+	local old cal=1000000000 secs n want log=$E2E_WORK/c1.log start took
+	one_leader || {
+		bad "no single leader"
+		return 1
+	}
+	old=$LEADER
+	while :; do
+		session_send c1 ".timer on
+SELECT 'h7-cal-$cal=' || n AS result FROM remote.query('SELECT count(*) AS n FROM range($cal) t(i) WHERE i % 7 = 3');
+.timer off
+SELECT 'h7-cal-done-$cal' AS result;" || return 1
+		session_wait c1 "h7-cal-done-$cal" 300 || return 1
+		session_output c1 >"$E2E_WORK/h7-cal.txt"
+		secs=$(run_time "$E2E_WORK/h7-cal.txt" "h7-cal-$cal=")
+		if [ -z "$secs" ]; then
+			bad "no run time for the calibration query:"
+			indent "$E2E_WORK/h7-cal.txt"
+			return 1
+		fi
+		if awk -v s="$secs" 'BEGIN { exit !(s >= 2) }' || [ "$cal" -ge 100000000000 ]; then break; fi
+		cal=$((cal * 10))
+	done
+	n=$(awk -v c="$cal" -v s="$secs" -v t="$HA_LONG_QUERY_SECONDS" 'BEGIN { printf "%.0f\n", c * t / s }')
+	want=$((n / 7 + (n % 7 > 3 ? 1 : 0)))
+	say "  range($cal) took ${secs}s; range($n) should take about ${HA_LONG_QUERY_SECONDS}s"
+	log_follow "$old" "$E2E_WORK/h7-old.log"
+	start=$(now)
+	session_send c1 "SELECT 'h7-long=' || n AS result FROM remote.query('SELECT count(*) AS n FROM range($n) t(i) WHERE i % 7 = 3');" || return 1
+	sleep 10
+	if grep -qF "h7-long=" "$log"; then
+		bad "the long query ended within 10s; it should run for about ${HA_LONG_QUERY_SECONDS}s"
+		return 1
+	fi
+	say "  kubectl delete pod $old (the leader) while the query runs, at $(date -u +%H:%M:%S)"
+	kctl -n "$NS" delete pod "$old" --wait=false >/dev/null || return 1
+	wait_for 60 "another replica to take over" leader_other_than "$old" || return 1
+	session_wait c1 "h7-long=$want" $((HA_LONG_QUERY_SECONDS * 5)) || return 1
+	took=$(($(now) - start))
+	ok "the query returned its full result ($want) after ${took}s, across the handover to $NEW_LEADER"
+	wait_for 60 "the old leader $old to go" pod_gone "$old" || return 1
+	log_stop
+	say "  old leader: $(log_events "$E2E_WORK/h7-old.log" | tr '\n' ';')"
+	expect_handover "$E2E_WORK/h7-old.log" "the old leader $old" || return 1
+	wait_for 120 "two replicas with one leader again" one_leader || return 1
+	expect_both_attached h7-after 1 || return 1
+}
+
+# xs_pods prints the engine pods of profile xs (h8) that are not being
+# deleted.
+xs_pods() {
+	kctl -n "$NS" get pods -l "$ENGINE_SELECTOR,quackmux.io/profile=xs" \
+		-o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' |
+		awk 'NF == 1 { print $1 }'
+}
+
+# h8: a client attaches with profile xs, whose engine does not run yet. While
+# the engine starts, the leader is deleted: the handshake that waits for the
+# engine gives up with the leadership and the old leader relays it to its
+# successor, which takes over the starting engine (the engine key is the
+# same). The client attaches, and there is never a second engine pod of the
+# key.
+scenario_attach_during_start() {
+	local old log=$E2E_WORK/c8.log watch=$E2E_WORK/h8-watch.txt hash list=$E2E_WORK/h8-sessions.json
+	one_leader || {
+		bad "no single leader"
+		return 1
+	}
+	if [ -n "$(xs_pods)" ]; then
+		bad "an engine of profile xs runs already: $(xs_pods | tr '\n' ' ')"
+		return 1
+	fi
+	old=$LEADER
+	log_follow "$old" "$E2E_WORK/h8-old.log"
+	session_start c8 "${CLIENT_CMD[@]}" || return 1
+	CLIENTS_OPEN="$CLIENTS_OPEN c8"
+	session_send c8 "$(client_preamble)
+CREATE SECRET (TYPE quack, TOKEN '$CLIENT_TOKEN?share_level=user&profile=xs', SCOPE '$QUACK_URI');
+ATTACH '$QUACK_URI' AS remote (DISABLE_SSL true);
+SELECT 'c8-attached=' || x AS result FROM remote.query('SELECT ''ok'' AS x');" || return 1
+	wait_for 60 "the leader to start an engine of profile xs" xs_pods_exist || return 1
+	XS_POD=$(xs_pods | head -n 1)
+	hash=$(key_hash_of "$XS_POD")
+	if grep -qF "c8-attached=ok" "$log"; then
+		bad "the client attached before the leader could be deleted (the engine started too fast)"
+		return 1
+	fi
+	say "  kubectl delete pod $old (the leader) while engine $XS_POD starts, at $(date -u +%H:%M:%S)"
+	kctl -n "$NS" delete pod "$old" --wait=false >/dev/null || return 1
+	key_watch_start "$hash" "$watch" || return 1
+	session_wait c8 "c8-attached=ok" "$ATTACH_TIMEOUT" || return 1
+	ok "the client attached across the handover"
+	wait_for 60 "another replica to take over" leader_other_than "$old" || return 1
+	wait_for 60 "the old leader $old to go" pod_gone "$old" || return 1
+	log_stop
+	sleep 5
+	expect_one_pod_at_a_time "$watch" "$hash" || return 1
+	expect_eq "$(xs_pods)" "$XS_POD" "the engine that the old leader started serves the client" || return 1
+	expect_output "$E2E_WORK/h8-old.log" "handshake relayed to the gateway that serves now" \
+		"the old leader relayed the handshake to its successor" || {
+		say "  old leader: $(log_events "$E2E_WORK/h8-old.log" | tr '\n' ';')"
+		return 1
+	}
+	wait_for 120 "two replicas with one leader again" one_leader || return 1
+	pf_start "$LEADER" || return 1
+	api GET "$ADMIN_URL" "/api/v1/sessions?user=$HA_USER" "$list"
+	expect_eq "$(json_count "$list" engineId "\"$XS_POD\"")" 1 "the leader $LEADER serves the session of the client on $XS_POD" || {
+		indent "$list"
+		return 1
+	}
+	expect_both_attached h8-after 1 || return 1
+}
+
+xs_pods_exist() { [ -n "$(xs_pods)" ]; }
+
+# q1_done succeeds once client q1 of h6 attached or printed an error.
+q1_done() { grep -qE 'q1-attached=ok|Error' "$E2E_WORK/q1.log"; }
 
 # Persistence ------------------------------------------------------------------------
 
@@ -1133,14 +1412,19 @@ cleanup_persistent() {
 # deploy/kubernetes/README.md, "Persistente Daten"). Its engine keeps
 # running; the new leader adopts it and gives a new session of the key the
 # same engine, and a watch on the key-hash label never sees a second pod of
-# the key. A connect that reaches the frozen leader directly, for a key
-# without an engine (subdomain late), does not attach when the leader
-# resumes, and no pod of that key appears: without a fresh lease the leader
-# starts no engine of a persistent key. The volume API of a follower answers
-# 503 (it knows no engines).
+# the key. A connect that reaches the frozen leader directly (by its pod IP),
+# for a key without an engine (subdomain late), waits there. When the old
+# leader resumes it notices the lost lease and hands over: it relays the
+# connect to the new leader, which may start the engine of that key; the
+# resumed gateway starts none itself (without a fresh lease no engine of a
+# persistent key), and there is never more than one pod of the key. The
+# client may attach, or fail afterwards: it keeps sending to the pod IP of
+# a gateway that restarts. The volume API of a follower answers 503 (it
+# knows no engines).
 scenario_persistent_failover() {
-	local frozen takeover node pid ip start restarts e claim hash attempt id
+	local frozen takeover node pid ip start restarts e claim hash attempt id late
 	local out=$E2E_WORK/h6.json events=$E2E_WORK/h6.events log=$E2E_WORK/h6-resumed.log
+	local takeover_log=$E2E_WORK/h6-takeover.log
 	one_leader || {
 		bad "no single leader"
 		return 1
@@ -1193,21 +1477,31 @@ SELECT 'p1-created' AS result;" || return 1
 	wait_for 60 "$frozen to step down and restart as a follower" restarted_follower "$frozen" "$restarts" || return 1
 	kctl -n "$NS" logs "$frozen" --previous >"$log" 2>&1 || true
 	expect_output "$log" "lost leadership" "the resumed gateway noticed that it lost the lease" || return 1
-	wait_for 60 "the connect that waited in the frozen gateway to fail" grep -q Error "$E2E_WORK/q1.log" || return 1
-	case $(session_output q1) in
-	*q1-attached=ok*)
-		bad "the connect to the frozen gateway attached"
-		return 1
-		;;
-	esac
-	say "  the connect to the frozen gateway: $(grep -m1 Error "$E2E_WORK/q1.log")"
+	expect_output "$log" "handing over: the successor serves" "the resumed gateway handed over to $takeover" || return 1
+	wait_for 120 "the connect that waited in the frozen gateway to attach or fail" q1_done || return 1
+	if grep -qF "q1-attached=ok" "$E2E_WORK/q1.log"; then
+		say "  the connect to the frozen gateway attached through $takeover"
+	else
+		say "  the connect to the frozen gateway: $(grep -m1 Error "$E2E_WORK/q1.log")"
+	fi
 	if grep -F '"msg":"launching engine"' "$log" | grep -qF "/late/persistent"; then
 		bad "the resumed gateway launched an engine of the key it had no lease for:"
 		grep -F '"msg":"launching engine"' "$log" | indent
 		return 1
 	fi
-	expect_eq "$(persistent_engine late)" "" "no engine pod of the late key exists" || return 1
 	ok "the resumed gateway started no engine"
+	late=$(persistent_engine late)
+	if [ -n "$late" ]; then
+		kctl -n "$NS" logs "$takeover" >"$takeover_log" 2>&1 || true
+		if ! grep -F '"msg":"launching engine"' "$takeover_log" | grep -qF "\"engine\":\"$late\""; then
+			bad "engine $late of the late key was not launched by the leader $takeover"
+			return 1
+		fi
+		expect_eq "$(kctl -n "$NS" get pods -l "quackmux.io/key-hash=$(key_hash_of "$late")" -o name | grep -c .)" 1 \
+			"the leader $takeover started engine $late of the late key for the relayed connect, the only pod of that key" || return 1
+	else
+		ok "no engine pod of the late key exists"
+	fi
 
 	wait_for 60 "two replicas with one leader" one_leader || return 1
 	expect_eq "$LEADER" "$takeover" "$takeover still leads" || return 1
@@ -1280,9 +1574,11 @@ if [ -n "$ENGINE_POD" ]; then
 	run_scenario h4 "a rollout completes on its own with one handover" scenario_rollout
 	run_scenario h4b "a rollout of pods that could never lead stalls; the old pods keep serving" scenario_broken_rollout
 	run_scenario h5 "the PodDisruptionBudget lets the leader go while the follower is ready" scenario_pdb
+	run_scenario h7 "a query of about a minute survives the deletion of the leader" scenario_long_query
+	run_scenario h8 "an ATTACH whose engine starts survives the deletion of the leader" scenario_attach_during_start
 else
-	bad "h3-h5 need the attachments of h2"
-	SCENARIOS_FAILED="$SCENARIOS_FAILED h3 h4 h4b h5"
+	bad "h3-h8 need the attachments of h2"
+	SCENARIOS_FAILED="$SCENARIOS_FAILED h3 h4 h4b h5 h7 h8"
 fi
 if [ -n "$HA_PERSISTENT" ]; then
 	run_scenario h6 "persistence: a frozen leader starts no second engine of a key" scenario_persistent_failover

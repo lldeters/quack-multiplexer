@@ -25,10 +25,16 @@ import (
 // answer: the gateway reads all of the message.
 func (h *harness) postAndLeave(msg []byte) {
 	h.t.Helper()
-	addr := strings.TrimPrefix(h.srv.URL, "http://")
+	postAndLeave(h.t, h.srv.URL, msg)
+}
+
+// postAndLeave does the same for the gateway at url.
+func postAndLeave(t *testing.T, url string, msg []byte) {
+	t.Helper()
+	addr := strings.TrimPrefix(url, "http://")
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		h.t.Fatal(err)
+		t.Fatal(err)
 	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "POST /quack HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
@@ -36,7 +42,7 @@ func (h *harness) postAndLeave(msg []byte) {
 	b.Write(msg)
 	b.WriteString("\r\n0\r\n\r\n")
 	if _, err := conn.Write(b.Bytes()); err != nil {
-		h.t.Fatal(err)
+		t.Fatal(err)
 	}
 	_ = conn.Close()
 }
