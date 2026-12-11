@@ -47,9 +47,9 @@ import (
 //     then answers it, and it did not run.
 //
 // The receiving gateway trusts the client address the relay forwards in
-// RelayHeader only when the header carries a valid HMAC of the shared
-// session key, and a request that carries the header is never relayed
-// again (hop limit 1).
+// RelayHeader only when the header carries a valid HMAC under a key derived
+// from the shared session key, and a request that carries the header is
+// never relayed again (hop limit 1).
 
 // RelayHeader is the header a relaying gateway adds to the request:
 //
@@ -662,13 +662,13 @@ func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest)
 				return "", fmt.Errorf("%w: %w", ErrRelayNotSent, err)
 			}
 			last = err
-			g.log.Debug("relay attempt failed, trying again", "peer", addr, "err", err)
 		}
 		left := time.Until(rq.Deadline)
 		if rq.Deadline.IsZero() || left <= 0 {
 			result = relayNotSent
 			return "", fmt.Errorf("%w: %w", ErrRelayNotSent, last)
 		}
+		g.log.Debug("relay attempt went nowhere, trying again", "peer", addr, "err", last)
 		t := time.NewTimer(min(wait, left))
 		var abort <-chan struct{}
 		if p.abortable() {
@@ -751,7 +751,7 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 		// Quack gateways answer every message with 200; the client reports
 		// anything else only as "Failed to send message".
 		g.log.Warn("the serving gateway answered a relayed request with an unexpected status", "peer", addr, "status", resp.StatusCode)
-		writeError(w, fmt.Sprintf("quackmux: the serving gateway answered HTTP %d%s", resp.StatusCode, mayHaveRun(b.n.Load() > 0)),
+		writeError(w, fmt.Sprintf("quackmux: the serving gateway answered HTTP %d%s", resp.StatusCode, mayHaveRun(b.settle() != 0)),
 			wire.ExceptionConnection, false)
 		return metrics.OutcomeRelayFailed, stepAnswered, nil
 	}
