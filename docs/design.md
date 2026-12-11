@@ -534,8 +534,8 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   zuerst alles Laufende ab; erst danach endet es. Nach dem Schließen des Listeners wartet es bis zu
   `server.drainTimeout` auf laufende Requests (Default 30 s, mit `ha.enabled` 9 min; der frühere Name
   `server.shutdownTimeout` gilt, wenn `drainTimeout` fehlt). Die Frist zählt ab dem Schließen, mit HA also erst
-  nach Übergabe und `ha.deregistrationDelay`. Mit HA bedient währenddessen schon der Nachfolger; ohne HA
-  (`Recreate`) startet das neue Gateway erst danach, und jede Sekunde des Drains ist Ausfall.
+  nach Übergabe und `ha.deregistrationDelay`. Mit HA bedient währenddessen schon der Nachfolger. Ohne HA startet
+  ein Rollout (`Recreate`) das neue Gateway erst danach, und jede Sekunde des Drains ist Ausfall.
   * Bei `drainTimeout − min(drainTimeout/4, 5 s)` nach dem Schließen beantwortet das Gateway Queries, die noch
     auf ihre Engine warten, mit einem Fehler („the gateway is shutting down; the query was cancelled and may not
     have run“) und bricht sie auf der Engine per CANCEL ab. Was am Ende der Frist noch läuft, bricht ab.
