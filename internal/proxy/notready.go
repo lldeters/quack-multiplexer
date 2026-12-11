@@ -22,9 +22,10 @@ const notLeaderWarnInterval = time.Minute
 
 // refuseNotReady answers a request on a replica that does not serve. It does
 // not read the body: the request did not run, and the client may send it
-// again. As always, the answer is an ERROR_RESPONSE with HTTP 200.
+// again (a relaying gateway does, see notReadyPrefix). As always, the answer
+// is an ERROR_RESPONSE with HTTP 200.
 func (g *Gateway) refuseNotReady(w http.ResponseWriter, r *http.Request, why string, start time.Time) {
-	writeError(w, "quackmux: gateway is not ready: "+why, wire.ExceptionConnection, false)
+	writeError(w, notReadyPrefix+": "+why, wire.ExceptionConnection, false)
 	outcome := "not_ready"
 	if why == ReasonNotLeader {
 		outcome = "not_leader"
