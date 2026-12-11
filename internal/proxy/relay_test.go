@@ -439,6 +439,57 @@ func TestAttributeRelayed(t *testing.T) {
 	}
 }
 
+// During a rotation of the session key (server.previousSessionKeyFiles),
+// replicas sign relay headers with different keys: a header signed under a
+// previous key is accepted, one under a key this replica does not hold is
+// not, and a stale header stays stale under any key.
+func TestAttributeRelayedDuringKeyRotation(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	oldKey := []byte("the old session key, 32 bytes...")
+	newKey := []byte("the new session key, 32 bytes...")
+	cfg, err := config.Parse([]byte(relayBaseConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	g := New(Options{Config: cfg, Log: slog.New(slog.NewTextHandler(logs, nil)),
+		SessionKey: newKey, PreviousSessionKeys: [][]byte{[]byte("short"), oldKey}})
+	g.SetClock(func() time.Time { return now })
+	if len(g.relayPreviousKeys) != 1 || !strings.Contains(logs.String(), "a previous session key cannot authenticate relay headers") {
+		t.Fatalf("previous keys %d, want 1 (the short key is skipped with a warning):\n%s", len(g.relayPreviousKeys), logs)
+	}
+	derive := func(k []byte) []byte {
+		d, err := deriveRelayKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	req := func(v string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/quack", nil)
+		r.RemoteAddr = "10.1.2.3:4444"
+		r.Header.Set(RelayHeader, v)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		header string
+		want   string
+	}{
+		"current key":  {signRelay(derive(newKey), now, "POST", "/quack", "203.0.113.7:1"), "203.0.113.7:1"},
+		"previous key": {signRelay(derive(oldKey), now, "POST", "/quack", "203.0.113.8:2"), "203.0.113.8:2"},
+		"unknown key":  {signRelay(derive([]byte("a key nobody here holds, 32 bytes")), now, "POST", "/quack", "203.0.113.9:3"), "10.1.2.3:4444"},
+		"stale under the previous key": {signRelay(derive(oldKey), now.Add(-2*time.Minute), "POST", "/quack", "203.0.113.9:4"),
+			"10.1.2.3:4444"},
+	} {
+		if got := g.attributeRelayed(req(tc.header)).RemoteAddr; got != tc.want {
+			t.Errorf("%s: RemoteAddr %q, want %q", name, got, tc.want)
+		}
+	}
+	if _, err := g.verifyRelay("POST", "/quack", signRelay(derive(oldKey), now.Add(-2*time.Minute), "POST", "/quack", "203.0.113.9:4")); !errors.Is(err, errRelayStale) {
+		t.Errorf("stale header under the previous key: %v, want %v", err, errRelayStale)
+	}
+}
+
 // The relay sends the request byte for byte with the routing headers, the
 // Origin, the content type and length, and a relay header that names the
 // client; the peer's answer (status, headers, body) reaches the client.

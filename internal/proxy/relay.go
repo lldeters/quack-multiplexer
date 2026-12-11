@@ -258,7 +258,7 @@ func (g *Gateway) attributeRelayed(r *http.Request) *http.Request {
 	case len(vals) != 1:
 		err = errRelayDuplicated
 	default:
-		addr, err = verifyRelay(g.relayKey, g.now(), r.Method, r.URL.Path, vals[0])
+		addr, err = g.verifyRelay(r.Method, r.URL.Path, vals[0])
 	}
 	if err != nil {
 		g.warnRelay(&g.relayHeaderWarned, "ignoring an invalid "+RelayHeader+" header: the request counts as coming from the address it came from",
@@ -269,6 +269,21 @@ func (g *Gateway) attributeRelayed(r *http.Request) *http.Request {
 	r2 := r.WithContext(r.Context()) // a shallow copy: handlers must not modify r
 	r2.RemoteAddr = addr
 	return r2
+}
+
+// verifyRelay checks a relay header under the current key and, if its
+// signature does not match, under each previous one (a rotation of the
+// session key).
+func (g *Gateway) verifyRelay(method, path, value string) (string, error) {
+	now := g.now()
+	addr, err := verifyRelay(g.relayKey, now, method, path, value)
+	for _, key := range g.relayPreviousKeys {
+		if !errors.Is(err, errRelayMAC) {
+			break
+		}
+		addr, err = verifyRelay(key, now, method, path, value)
+	}
+	return addr, err
 }
 
 // warnRelay logs a warning at most once per relayWarnInterval per clock.
@@ -426,8 +441,9 @@ func (p *certPins) verify(cs tls.ConnectionState) error {
 	return ErrPeerCertificate
 }
 
-// initRelay sets up both sides of the relay from the session key.
-func (g *Gateway) initRelay(sessionKey []byte) {
+// initRelay sets up both sides of the relay from the session key and the
+// previous ones (which only authenticate relay headers).
+func (g *Gateway) initRelay(sessionKey []byte, previous [][]byte) {
 	if len(sessionKey) == 0 {
 		g.relayErr = errors.New("no session key")
 		return
@@ -437,6 +453,14 @@ func (g *Gateway) initRelay(sessionKey []byte) {
 		g.relayErr = err
 		g.log.Warn("relaying between gateway replicas is disabled", "err", err)
 		return
+	}
+	for _, p := range previous {
+		pk, err := deriveRelayKey(p)
+		if err != nil {
+			g.log.Warn("a previous session key cannot authenticate relay headers", "err", err)
+			continue
+		}
+		g.relayPreviousKeys = append(g.relayPreviousKeys, pk)
 	}
 	g.relayKey = key
 	t, err := newRelayTransport(g.cfg)

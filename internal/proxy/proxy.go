@@ -84,9 +84,14 @@ type Gateway struct {
 	// Quack traffic reached it (UnixNano, see warnNotLeader).
 	notLeaderWarned atomic.Int64
 
-	// relayKey authenticates relay headers (relay.go); nil without a
-	// session key: no forwarded client address is trusted.
-	relayKey []byte
+	// relayKey signs and authenticates relay headers (relay.go); nil
+	// without a session key: no forwarded client address is trusted.
+	// relayPreviousKeys, derived from the previous session keys, only
+	// authenticate: during a rotation of the session key, a peer may still
+	// sign with a key that this replica holds as a previous one, or the
+	// other way round.
+	relayKey          []byte
+	relayPreviousKeys [][]byte
 	// relay sends requests to other replicas (Relay); nil when relayErr
 	// says why it cannot.
 	relay    *relayTransport
@@ -125,6 +130,11 @@ type Options struct {
 	// (Relay), and trusts the client address a peer forwards. Without it,
 	// neither.
 	SessionKey []byte
+	// PreviousSessionKeys are earlier session keys
+	// (server.previousSessionKeyFiles): relay headers signed under them are
+	// accepted too, so that replicas relay to each other throughout a
+	// rotation of the session key.
+	PreviousSessionKeys [][]byte
 }
 
 // New creates the gateway handler.
@@ -139,7 +149,7 @@ func New(o Options) *Gateway {
 	if o.Config.Audit.Enabled {
 		g.audit = o.Log.With("component", "audit")
 	}
-	g.initRelay(o.SessionKey)
+	g.initRelay(o.SessionKey, o.PreviousSessionKeys)
 	if g.ready == nil {
 		g.ready = func() (bool, string) { return o.Engines.Synced(), "starting up" }
 	}

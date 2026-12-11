@@ -421,7 +421,7 @@ func cmdServe(args []string) error {
 		fence = elector.Fresh // the query time limit cancels queries on engines
 	}
 	gw := proxy.New(proxy.Options{Config: cfg, Auth: authn, Engines: engines, Sessions: sessions, Upstream: up, Log: log, Metrics: met,
-		Ready: serving, Fence: fence, SessionKey: key})
+		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys})
 
 	adminToken, err := readTokenFile(cfg.Admin.TokenFile)
 	if err != nil {
