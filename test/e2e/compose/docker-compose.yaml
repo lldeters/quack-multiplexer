@@ -6,7 +6,16 @@
 #                      hardened like a shared engine (authorization macro in
 #                      the variant quackmux_authorize_listing and post-start
 #                      settings, images/engine/README.md)
-#   gateway            quackmux in front of both (provider static, auth static)
+#   engine-views, engine-views-hardened, engine-views-listing
+#                      engines with catalogViews (scenario n): the init SQL the
+#                      gateway renders for config/catalogviews.yaml, without
+#                      and with the authorization macro; the clients attach
+#                      them directly
+#   engine-views-custom
+#                      catalogViews with a function of its own, which must
+#                      not start (profile "views-custom", "docker compose run")
+#   gateway            quackmux in front of engine-shared and engine-analytics
+#                      (provider static, auth static)
 #   gateway-idle       the same with session.idleTimeout 15s
 #   gateway-tls        the same with server.tls (profile "tls": run.sh creates
 #                      the certificate in E2E_TLS_DIR)
@@ -70,6 +79,59 @@ services:
       QUACKMUX_SUBDOMAIN: "default"
       QUACKMUX_PROFILE: "default"
       QUACK_CLIENT_ID: "quackmux-engine:analytics"
+
+  # Scenario n: engines with catalogViews. Each runs the init SQL that the
+  # gateway renders for a profile of config/catalogviews.yaml (macros, the
+  # profile's own SQL, the selection of the authorization function); "go test
+  # ./test/e2e/" checks that the files are current. No gateway routes to them:
+  # the static provider cannot apply catalogViews, so the clients attach them
+  # directly with E2E_ENGINE_VIEWS_TOKEN.
+  engine-views:
+    <<: *engine
+    environment:
+      QUACK_TOKEN: "${E2E_ENGINE_VIEWS_TOKEN:?run run.sh or pass --env-file e2e.env}"
+      QUACKMUX_DATABASE: ":memory:"
+      QUACKMUX_PORT: "9494"
+      QUACKMUX_INIT_SQL_FILE: /etc/quackmux/init.sql
+    volumes:
+      - ./config/catalogviews-views.sql:/etc/quackmux/init.sql:ro
+
+  # Hardened with quackmux_authorize (profile hardened).
+  engine-views-hardened:
+    <<: *engine
+    environment:
+      QUACK_TOKEN: "${E2E_ENGINE_VIEWS_TOKEN:?run run.sh or pass --env-file e2e.env}"
+      QUACKMUX_DATABASE: ":memory:"
+      QUACKMUX_PORT: "9494"
+      QUACKMUX_INIT_SQL_FILE: /etc/quackmux/init.sql
+      QUACKMUX_POST_START_SQL: "SET enable_external_access = false; SET lock_configuration = true;"
+    volumes:
+      - ./config/catalogviews-hardened.sql:/etc/quackmux/init.sql:ro
+
+  # Hardened with quackmux_authorize_listing (profile listing).
+  engine-views-listing:
+    <<: *engine
+    environment:
+      QUACK_TOKEN: "${E2E_ENGINE_VIEWS_TOKEN:?run run.sh or pass --env-file e2e.env}"
+      QUACKMUX_DATABASE: ":memory:"
+      QUACKMUX_PORT: "9494"
+      QUACKMUX_INIT_SQL_FILE: /etc/quackmux/init.sql
+      QUACKMUX_POST_START_SQL: "SET enable_external_access = false; SET lock_configuration = true;"
+    volumes:
+      - ./config/catalogviews-listing.sql:/etc/quackmux/init.sql:ro
+
+  # An authorization function of its own in settings (profile custom): the
+  # engine must not start. Only for "docker compose run" (scenario n).
+  engine-views-custom:
+    <<: *engine
+    profiles: [views-custom]
+    environment:
+      QUACK_TOKEN: "${E2E_ENGINE_VIEWS_TOKEN:?run run.sh or pass --env-file e2e.env}"
+      QUACKMUX_DATABASE: ":memory:"
+      QUACKMUX_PORT: "9494"
+      QUACKMUX_INIT_SQL_FILE: /etc/quackmux/init.sql
+    volumes:
+      - ./config/catalogviews-custom.sql:/etc/quackmux/init.sql:ro
 
   gateway:
     image: ${E2E_GATEWAY_IMAGE:-quackmux/quackmux:e2e}

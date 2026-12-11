@@ -427,9 +427,10 @@ Warum G und nicht A, C oder H:
 ### 4.2 Langfristig
 
 1. **G als Produktfunktion** (5.2, umgesetzt): `catalogViews` pro Profil, Prüfungen in `validate`, Doku im
-   Abschnitt „Kataloge, die Sessions anhängen“. Offen: Compose-Szenario `n` und kind-Szenario `k13` (6.2) als
-   automatische End-to-End-Tests; bisher im Labor geprüft (Anhang). Später als Default für alle Profile prüfen;
-   G kostet nichts.
+   Abschnitt „Kataloge, die Sessions anhängen“. Ohne Iceberg läuft Compose-Szenario `n` schon: Es prüft Makros,
+   Funktionswahl und das Umschreiben der Tabellenabfrage eines echten Clients 2.0.0 (6.2, „Stand der Tests“).
+   Offen: `n` mit Iceberg und kind-Szenario `k14` (6.2) als automatische End-to-End-Tests; mit Iceberg bisher im
+   Labor geprüft (Anhang). Später als Default für alle Profile prüfen; G kostet nichts.
 2. **Drift-Wächter im Gateway** (5.4, umgesetzt): Katalogabfragen mit `query_uuid {0,0}` klassifizieren und
    unbekannte mit der Client-Version melden.
 3. **Feature-Request an duckdb-quack** einreichen (8.1). Sobald alle Clients eine Version mit dieser Funktion haben,
@@ -544,15 +545,19 @@ Anders als zuerst skizziert, braucht G kein neues Engine-Image und keine Umgebun
 |---|---|
 | Client schickt eine unbekannte Tabellenabfrage (neue Version) | Das Makro gibt sie unverändert zurück: Verhalten wie heute; der Drift-Wächter meldet Version und Text |
 | Makro fehlt oder Fehler im `initSQL` | Die Engine startet nicht (`-bail`), der Fehler steht im Engine-Log und in der Admin-API |
-| eigene `quack_authorization_function` | Start scheitert mit `catalogViews: the init SQL sets quack_authorization_function = '…', which catalog views cannot extend …`; eigene Funktion um `quackmux_catalog_views(sql)` ergänzen wie in 5.1 und `catalogViews` ausschalten |
+| eigene `quack_authorization_function` im `initSQL` oder in `settings` | Start scheitert mit `catalogViews: the init SQL sets quack_authorization_function = '…', which catalog views cannot extend …`; `validate` warnt bei beiden (bei `settings` nur, wenn das `initSQL` die Funktion nicht selbst setzt oder `authorize.sql` liest); eigene Funktion um `quackmux_catalog_views(sql)` ergänzen wie in 5.1 und `catalogViews` ausschalten |
+| `QUACKMUX_INIT_SQL_FILE` oder `QUACKMUX_POST_START_SQL_FILE` über `env` des Profils (oder den Container `engine` im `podTemplate`) | Das Image führt die Datei nach dem `initSQL` des Gateways aus, also nach der Funktionswahl. Setzt sie die Funktion oder liest sie `authorize.sql`, ersetzt sie die Variante mit Views ohne Fehler, und `ATTACH`s scheitern wieder wie ohne G. Den Inhalt sieht `validate` nicht; es warnt bei jedem Profil mit `catalogViews`, das eine der Variablen setzt (Provider `kubernetes`; `process` übernimmt `QUACKMUX_*` aus `env` nicht) |
 | `lock_configuration` in `settings` oder `initSQL` | Start scheitert mit `Cannot change configuration option "quack_authorization_function" - the configuration has been locked`; gehört ins `postStartSQL` |
 | Tabelle lässt sich nicht laden | Sie erscheint als View; eine Abfrage liefert den Fehler von Iceberg (`Table with name … does not exist`, 403 o. ä.) |
 | REST-Katalog nicht erreichbar | Die Katalogabfrage scheitert mit dem Fehler des Katalogs, wie ohne G |
-| Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Ausgeschlossen durch Aufbau (nur `CASE`, `regexp`, Vergleich) und Selbsttest |
+| Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Vermieden durch den Aufbau (nur `CASE`, `regexp`, Vergleich). Compose-Szenario `n` führt `catalogviews.sql` in DuckDB 2.0.0 aus: ohne Autorisierungsfunktion, mit `quackmux_authorize` und mit `quackmux_authorize_listing`, die gehärteten mit allen Fällen von `authorize-cases.tsv` (6.2, „Stand der Tests“). Der Selbsttest des Engine-Images nutzt die Datei nicht |
 
-Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros und Einstellung leben in der Engine und
-überstehen jeden Neustart des Gateways; übernommene Sessions sind nicht betroffen. Der Drift-Wächter zählt pro
-Replik; Alarme summieren über alle.
+Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros
+und Einstellung leben in der Engine und überstehen jeden Neustart des Gateways; für übernommene Sessions schreibt
+die Engine weiter um. Ihre Client-Version kennt das Gateway aber nicht, die Connection-ID enthält keine: Der
+Drift-Wächter zählt sie unter `client_version="adopted"` (nicht unter `none`, das für Clients ohne Version steht)
+und loggt die erste unbekannte Abfrage für sie alle zusammen nur einmal. Er zählt pro Replik; Alarme summieren über
+alle.
 
 ### 5.4 Drift-Wächter im Gateway (umgesetzt)
 
@@ -563,7 +568,8 @@ Replik; Alarme summieren über alle.
   bekannten gleicht, ist `unknown`; alles andere (`BEGIN`, DDL des Clients) zählt nicht. Ein Test prüft, dass
   `catalogviews.sql` denselben Tabellentext enthält.
 - **Metrik:** `quackmux_catalog_queries_total{profile,kind,client_version}`; höchstens 32 Client-Versionen, der Rest
-  unter `other`.
+  unter `other`; ohne Version `none`, übernommene Sessions `adopted` (5.3). Meldet ein Client einen dieser Namen als
+  Version, zählt er unter `other`.
 - **Log:** Für `unknown` einmal pro Client-Version eine Warnung mit bis zu 300 Zeichen des Textes (redigiert, wenn
   er nach Credentials aussieht).
 - **Alarm:** `kind="unknown"` > 0. Der Text geht dann in `catalogviews.sql` und den Klassifizierer ein.
@@ -587,7 +593,8 @@ Replik; Alarme summieren über alle.
 
 ### 6.2 Szenarien
 
-Compose-Szenario `n` deckt T1 bis T9 ab, kind-Szenario `k13` die Fälle mit Pods und HA.
+Compose-Szenario `n` soll T1 bis T9 abdecken, kind-Szenario `k14` die Fälle mit Pods und HA; was `n` heute prüft,
+steht unter der Tabelle („Stand der Tests“).
 
 | # | Ablauf | Erwartung |
 |---|---|---|
@@ -603,6 +610,16 @@ Compose-Szenario `n` deckt T1 bis T9 ab, kind-Szenario `k13` die Fälle mit Pods
 | T10 | `catalogViews` mit einer eigenen Autorisierungsfunktion im `initSQL` | Engine startet nicht, Meldung `catalogViews: the init SQL sets quack_authorization_function = '…'`; `validate` warnt vorab |
 | T11 (kind) | Profil mit `catalogViews` und lazy `ATTACH` im `initSQL`; zwei Sessions desselben Benutzers; dann `kubectl rollout restart` des Gateways bzw. HA-Übernahme (`ha.sh`); dann eine dritte Session | Alle Sessions hängen an und fragen ab; nach der Übernahme werden Sessions übernommen, und ein neues `ATTACH` gelingt |
 | T12 (Unit) | Go-Tests des Drift-Klassifizierers mit den Aufnahmen in `internal/wire/testdata/duckdb-v2.0.0` (`prepare-catalog-request.bin`) und neuen Aufnahmen der Tabellenabfrage von 2.0.0 und 2.0.1 | Schemas- und Tabellenabfrage erkannt, andere `{0,0}`-PREPAREs (`quack_active_connections`) nicht |
+
+**Stand der Tests:** Compose-Szenario `n` läuft bisher ohne Iceberg ([test/e2e/README.md](../test/e2e/README.md)).
+Drei Engines führen das `initSQL` aus, das das Gateway für Profile mit `catalogViews` rendert (ohne
+Autorisierungsfunktion, gehärtet mit `quackmux_authorize` und mit `quackmux_authorize_listing`); `go test
+./test/e2e/` hält diese Dateien auf dem Stand des Codes. Statt einer ungelösten Iceberg-Tabelle hat jede Engine eine
+Tabelle, deren `CREATE`-Text ` UNKNOWN,` enthält (als Default-Wert). Ein Client 2.0.0 hängt jede Engine direkt an:
+Seine echte Tabellenabfrage kommt umgeschrieben zurück (die Ersatztabelle ist im Client eine `VIEW` und liefert ihre
+Daten), die Funktionswahl trifft die richtige Variante, und die gehärteten Varianten bestehen alle Fälle von
+`authorize-cases.tsv` (T7 ohne Iceberg). Eine vierte Engine setzt die Funktion in `settings` und startet nicht
+(T10). Offen bleiben T1 bis T6, T8 und T9 mit Iceberg-REST-Katalog und S3 sowie das kind-Szenario.
 
 ## 7. Vor der Entscheidung messen
 

@@ -1,5 +1,5 @@
 # Slow checks that do not run for every pull request: the high availability
-# scenarios in kind (test/e2e/kind/ha.sh, about 5 minutes), the tests with
+# scenarios in kind (test/e2e/kind/ha.sh, about 10 minutes), the tests with
 # the race detector repeated, to find flaky tests, and govulncheck, for
 # vulnerabilities published since the last change. Scheduled runs use the
 # default branch; start a run for another branch with "Run workflow".
@@ -41,7 +41,7 @@ jobs:
         run: bash test/e2e/kind/setup.sh
       - name: Scenarios k1-k13 (dev overlay)
         run: bash test/e2e/kind/test.sh
-      - name: Scenarios h1-h6 (HA overlay)
+      - name: Scenarios h1-h8 (HA overlay)
         run: bash test/e2e/kind/ha.sh
 
   race-repeated:

@@ -455,12 +455,12 @@ profiles:
     # extends: s
     # Engine container image: DuckDB 2.0 with the quack and httpfs extensions
     # (images/engine). Without it, the image of the podTemplate's engine
-    # container applies, else ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0. The engine
+    # container applies, else ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0. The engine
     # container contract: the gateway sets QUACK_TOKEN, QUACKMUX_DATABASE,
     # QUACKMUX_INIT_SQL, QUACKMUX_POST_START_SQL, QUACKMUX_PORT (9494),
     # QUACKMUX_ENGINE_ID, QUACKMUX_SHARE_LEVEL, QUACKMUX_OWNER,
     # QUACKMUX_SUBDOMAIN, QUACKMUX_PROFILE and QUACKMUX_STOP_TIMEOUT.
-    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0
+    image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0
     # Always | IfNotPresent | Never (without it: the podTemplate's, else
     # IfNotPresent)
     imagePullPolicy: IfNotPresent
@@ -630,6 +630,17 @@ profiles:
     # fails. Providers kubernetes and process. A gateway policy that does
     # not shape the pod.
     resetOnIdle: false
+    # List the tables that a Quack client cannot bind (Iceberg tables not
+    # loaded yet, with a column of type UNKNOWN) as views, so that its
+    # ATTACH does not fail on them. The gateway puts the macros of
+    # internal/engine/catalogviews.sql before initSQL and selects the
+    # authorization function after it: lock_configuration belongs in
+    # postStartSQL, and initSQL may set no authorization function other
+    # than those of images/engine/authorize.sql (or none). Providers
+    # kubernetes and process. Changes the init SQL and with it the spec hash
+    # (engine.replaceOnSpecChange). See deploy/kubernetes/README.md,
+    # "Ungelöste Tabellen als Views".
+    catalogViews: false
 
     # Kubernetes pod shaping (provider kubernetes only).
     # Resources of the engine container. Keep settings.memory_limit below

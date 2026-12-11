@@ -318,8 +318,9 @@ mitgelieferten Konfiguration weg, das sonst Vorrang hätte. Setzen die Werte bei
 
 Mit `ha.enabled` übergibt beim ersten Upgrade von 0.2.x noch das alte Gateway, nach seinem Ablauf: Es entfernt sein
 Label, bevor es die Lease freigibt, der Service hat einige Sekunden keinen Endpunkt, und neue Verbindungen
-scheitern in dieser Zeit. Alte Follower antworten `not the leader`, statt weiterzuleiten. Ab dem nächsten Upgrade
-übergibt das Gateway ohne Lücke ([Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha)).
+scheitern in dieser Zeit. Alte Follower gibt es dann nicht mehr (der Rollout entfernt sie vor dem Leader), und
+Requests, die das alte Gateway noch erreichen, bekommen `quackmux: gateway is not ready: shutting down`. Ab dem
+nächsten Upgrade übergibt das Gateway ohne Lücke ([Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha)).
 
 Ein neues Chart bringt das Gateway-Image seines Releases und dessen Konfiguration mit. Laufende Engines behalten
 ihr Image, bis sie enden; ändert sich ihr Profil, ersetzt das Gateway sie (`engine.replaceOnSpecChange`). Werden

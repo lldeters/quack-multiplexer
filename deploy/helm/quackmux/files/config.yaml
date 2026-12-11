@@ -145,7 +145,7 @@ provider:
 # the inherited ones, and null removes them. Set the engine image, the
 # service account or labels of your cluster here, once for all sizes.
 profileDefaults:
-  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0
+  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0
   imagePullPolicy: IfNotPresent
 
 profiles:

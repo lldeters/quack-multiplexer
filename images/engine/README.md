@@ -31,10 +31,10 @@ Basis ist `debian:bookworm-slim`; das offizielle `duckdb/duckdb`-Image ist distr
 |---|---|---|
 | `QUACK_TOKEN` | – (Pflicht) | Token, das Clients vorlegen müssen, normalerweise das Gateway. Mindestens 16 Zeichen. Es erscheint weder in Prozessargumenten noch im Log. |
 | `QUACKMUX_DATABASE` | `:memory:` | Datenbank, die DuckDB öffnet: `:memory:` oder ein Dateipfad, z. B. `/data/engine.duckdb`. |
-| `QUACKMUX_INIT_SQL` | – | SQL, das vor dem Start des Servers läuft (`ATTACH`, `CREATE SECRET`, `SET` …). Das Gateway übergibt hier `settings` und `initSQL` des Profils. |
-| `QUACKMUX_INIT_SQL_FILE` | – | Datei mit weiterem Init-SQL. Sie läuft nach `QUACKMUX_INIT_SQL`, z. B. aus einer ConfigMap oder einem Secret. |
+| `QUACKMUX_INIT_SQL` | – | SQL, das vor dem Start des Servers läuft (`ATTACH`, `CREATE SECRET`, `SET` …). Das Gateway übergibt hier `settings` und `initSQL` des Profils, mit `catalogViews` auch die Makros vor dem `initSQL` und die Wahl der Autorisierungsfunktion danach ([deploy/kubernetes/README.md](../../deploy/kubernetes/README.md#ungelöste-tabellen-als-views-catalogviews)). |
+| `QUACKMUX_INIT_SQL_FILE` | – | Datei mit weiterem Init-SQL. Sie läuft nach `QUACKMUX_INIT_SQL`, z. B. aus einer ConfigMap oder einem Secret. Mit `catalogViews` läuft sie also nach der Wahl der Autorisierungsfunktion: Sie darf dann weder `quack_authorization_function` setzen noch `authorize.sql` lesen, sonst ersetzt sie die Variante mit Views. |
 | `QUACKMUX_POST_START_SQL` | – | SQL, das direkt nach dem Start des Servers läuft, etwa `SET enable_external_access = false;` (siehe „Hinweise zum Post-Start-SQL“). Das Gateway übergibt hier `postStartSQL` des Profils. |
-| `QUACKMUX_POST_START_SQL_FILE` | – | Datei mit weiterem Post-Start-SQL. Sie läuft nach `QUACKMUX_POST_START_SQL`. |
+| `QUACKMUX_POST_START_SQL_FILE` | – | Datei mit weiterem Post-Start-SQL. Sie läuft nach `QUACKMUX_POST_START_SQL`. Mit `catalogViews` darf sie weder `quack_authorization_function` setzen noch `authorize.sql` lesen, sonst ersetzt sie die Variante mit Views. |
 | `QUACKMUX_PORT` | `9494` | Port des Quack-Servers. |
 | `QUACKMUX_BIND` | `0.0.0.0` | Adresse, an die der Server bindet. |
 | `QUACKMUX_EXTENSION_DIR` | `/opt/duckdb/extensions` | Verzeichnis, aus dem DuckDB Extensions lädt. |
@@ -117,7 +117,10 @@ Prozessargumenten. Das Token liest DuckDB selbst per `getenv('QUACK_TOKEN')`. Vo
   selbst Dateizugriff (`$HOME/.duckdb/stored_secrets`). Es gehört ins Post-Start-SQL.
 * `SET lock_configuration = true` als letzte Anweisung des Init-SQL funktioniert: Clients verbinden sich und fragen
   ab, nur ihre eigenen `SET`s schlagen fehl („the configuration has been locked“). Zusammen mit
-  `enable_external_access = false` gehört es ans Ende des Post-Start-SQL.
+  `enable_external_access = false` gehört es ans Ende des Post-Start-SQL. Mit `catalogViews` gehört es immer
+  dorthin: In `settings` oder im `initSQL` des Profils hält es die Engine an, weil das Gateway die
+  Autorisierungsfunktion erst danach wählt
+  ([deploy/kubernetes/README.md](../../deploy/kubernetes/README.md#ungelöste-tabellen-als-views-catalogviews)).
 
 ### Hinweise zum Post-Start-SQL
 
