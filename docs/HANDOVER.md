@@ -198,9 +198,10 @@ Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders
   Engines und startet keine; nur Keep-Alives für Sessions mit laufenden Requests gehen weiter. Sonst konnte ein
   auslaufender alter Prozess Sessions schließen oder Engines beenden, die der neue schon bediente.
 * **Geprüft:** Unit-Tests (`go test ./...`, auch `-race`) und kind (`test/e2e/kind/ha.sh`, Kubernetes 1.37,
-  kube-proxy): Ein Client, der ohne Pause fragt, sah beim Löschen des Leaders (h2, 131 Queries), beim
-  `kubectl rollout restart` (h4, 334 Queries) und bei der Eviction (h5, 148 Queries) keinen Fehler; die
-  langsamste Antwort brauchte 1,3–2,3 s (die Zeit, in der der alte Leader hält). Der Service hatte nie keinen
+  kube-proxy), zweimal, vor und nach den Review-Fixes: Ein Client, der ohne Pause fragt, sah beim Löschen des
+  Leaders (h2, 131 und 145 Queries), beim `kubectl rollout restart` (h4, 334 und 344 Queries) und bei der
+  Eviction (h5, 148 und 138 Queries) keinen Fehler; die langsamste Antwort brauchte 1,1–3,8 s (die Zeit, in der
+  der alte Leader hält; 3,8 s unter zusätzlicher CPU-Last auf dem Host). Der Service hatte nie keinen
   bedienenden Endpunkt. Eine Query von etwa einer Minute über das Löschen des Leaders hinweg (h7) und ein
   `ATTACH`, dessen Engine beim Löschen noch startete (h8, keine zweite Engine), kamen durch; ein Follower leitet
   einen direkt verbundenen Client an den Leader weiter (h1).

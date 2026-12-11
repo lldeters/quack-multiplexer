@@ -17,7 +17,11 @@ import (
 //     stays ready. Clients keep reaching it, through the Service and on
 //     their keep-alive connections. It starts no new work: it holds their
 //     requests and relays them to its successor once one serves (package
-//     proxy, hold.go), and answers the heartbeats of its own sessions.
+//     proxy, hold.go). It answers the heartbeats and DISCONNECTs of its own
+//     sessions itself while no other replica serves. Afterwards they are
+//     relayed too, and answered here only if the relay does not get through
+//     within 1s or fails, or, for a DISCONNECT, while the query time limit
+//     still has to cancel a query of the session.
 //  2. The lease is released at once: release ends the election, and
 //     released is closed once it is over (normally within milliseconds,
 //     waited for at most releaseTimeout, and never past timeout after the

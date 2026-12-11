@@ -891,7 +891,7 @@ Weitere Provider:
   * `quackmux_orphan_sweeps_total{result}` (je wiedergefundener Engine `ok`, `failed` oder `skipped`) und
     `quackmux_orphaned_connections_closed_total`
   * `quackmux_requests_total{type,outcome}`, `quackmux_request_seconds{type}`, `quackmux_bytes_total{direction}`
-  * `quackmux_auth_failures_total{reason}`
+  * `quackmux_auth_failures_total{method}`
   * `quackmux_query_timeouts_total{profile,result}`: Queries, die das Zeitlimit abgebrochen hat (Abschnitt 5.3)
   * mit HA: `quackmux_is_leader`, `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}`.
     Gehaltene Requests zählt die haltende Replika in `quackmux_requests_total` mit `outcome="relayed"` (an die
