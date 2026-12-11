@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -354,41 +355,19 @@ func cmdServe(args []string) error {
 		if err := elector.CheckAccess(ctx, namespace); err != nil {
 			return err
 		}
-		// Background work that acts on engines runs only while this process
-		// holds a fresh lease: a leader that resumes after a freeze must not
-		// close sessions or stop engines that the new leader serves by now.
-		sessions.SetFence(elector.Fresh)
-		engines.SetFence(elector.Fresh)
 		if kprov != nil {
 			// Renewing the gateway deadlines of the engines, too: a former
 			// leader must not keep engines alive that the new leader stops.
 			kprov.SetFence(elector.Fresh)
 		}
-	} else {
-		// Without leader election the background work is fenced once the
-		// shutdown begins. A deleted or evicted pod is replaced at once
-		// (Recreate only governs rollouts), so a new gateway process may
-		// serve while this one drains: it adopts the sessions and launches
-		// engines that this process registers as adopted, long after their
-		// recovery grace. This process must then neither close sessions
-		// (their heartbeats reach the new process) nor stop engines (a
-		// CONNECTION engine of a session the new process opened looks idle
-		// here), and it starts no engine. Reap keeps the engine leases of
-		// the sessions whose requests still drain alive.
-		//
-		// The gateway deadlines of the engines (Kubernetes provider) stay
-		// unfenced: a renewal only moves a deadline out and never stops or
-		// changes an engine, and two processes renewing during the overlap
-		// do no harm. Under Recreate this process is often the only gateway
-		// while it drains, and a fenced renewal would let engines with a
-		// short engine.gatewayTimeout stop themselves under the requests
-		// that still run. The query time limit (proxy Options.Fence) stays
-		// unfenced as well: it cancels only the queries whose requests this
-		// process still forwards, by their query uuid.
-		notStopping := func() bool { return !stopping.Load() }
-		sessions.SetFence(notStopping)
-		engines.SetFence(notStopping)
 	}
+	var fresh func() bool
+	if elector != nil {
+		fresh = elector.Fresh
+	}
+	bgFence := backgroundFence(fresh, &stopping)
+	sessions.SetFence(bgFence)
+	engines.SetFence(bgFence)
 
 	var leading atomic.Bool
 	var started atomic.Bool
@@ -442,12 +421,22 @@ func cmdServe(args []string) error {
 		Live: func() bool { return true }, Log: log, Version: version,
 	})
 
+	// The session reaper outlives the leadership: it starts with the first
+	// leadership and stops only once the requests have drained (below).
+	// While its fence reports false (with HA after the lease was released,
+	// without HA from the start of the shutdown) it closes nothing and only
+	// keeps the engine leases of the sessions whose requests still drain
+	// alive (session.Manager.Reap).
+	reapCtx, stopReaping := context.WithCancel(context.Background())
+	defer stopReaping()
+	var reaping sync.Once
+
 	// run starts the serving machinery; with HA it runs only while leading.
 	run := func(ctx context.Context) error {
 		if err := engines.Start(ctx); err != nil {
 			return err
 		}
-		go sessions.Run(ctx)
+		reaping.Do(func() { go sessions.Run(reapCtx) })
 		// The connections that the recovered engines hold as this process
 		// takes over: the sweep probes those that no session adopts once
 		// their engine lease has run out.
@@ -565,7 +554,9 @@ func cmdServe(args []string) error {
 		// waiting for the readiness probe), hand the lease over and keep
 		// answering until kube-proxy has caught up (see handover). The
 		// background work ends with the leadership (and is fenced by its
-		// freshness anyway).
+		// freshness anyway), except the session keep-alives of the requests
+		// that still drain (reapCtx). Handshakes that wait for an engine to
+		// start give up at the release (engine.ErrNotLeader).
 		handover{
 			keepAlives: quackSrv.SetKeepAlivesEnabled,
 			unlabel:    labeler.Close, unlabelTimeout: labelCloseTimeout,
@@ -580,13 +571,50 @@ func cmdServe(args []string) error {
 	// Without HA, the background work (engine events, session keep-alives)
 	// stops only once the in-flight requests are done; since stopping was
 	// set, it closes no session and stops or starts no engine (see the
-	// fences above).
+	// fences above). With HA, only the session keep-alives ran until now.
 	cancelRun()
+	stopReaping()
 	sessions.Shutdown()
 	if errors.Is(runErr, http.ErrServerClosed) {
 		runErr = nil
 	}
 	return runErr
+}
+
+// backgroundFence returns the fence of the session and engine managers
+// (session.Manager.SetFence, engine.Manager.SetFence): while it reports
+// false, Reap closes no session, Reconcile stops no engine, and no engine is
+// launched or claimed.
+//
+// With leader election it is fresh (ha.Elector.Fresh): background work that
+// acts on engines runs only while this process holds a fresh lease, since a
+// leader that resumes after a freeze must not close sessions or stop
+// engines that the new leader serves by now.
+//
+// Without it, the fence reports false once the shutdown begins (stopping).
+// A deleted or evicted pod is replaced at once (Recreate only governs
+// rollouts), so a new gateway process may serve while this one drains: it
+// adopts the sessions and launches engines that this process registers as
+// adopted, long after their recovery grace (NHA-4). This process must then
+// neither close sessions (their heartbeats reach the new process) nor stop
+// engines (a CONNECTION engine of a session the new process opened looks
+// idle here), and it starts no engine. Reap still keeps the engine leases
+// of the sessions whose requests drain alive.
+//
+// Without leader election two other fences stay unset. The gateway
+// deadlines of the engines (Kubernetes provider): a renewal only moves a
+// deadline out and never stops or changes an engine, and two processes
+// renewing during the overlap do no harm; under Recreate this process is
+// often the only gateway while it drains, and fenced renewals would let
+// engines with a short engine.gatewayTimeout stop themselves under the
+// requests that still run. The query time limit (proxy Options.Fence): it
+// cancels only queries whose requests this process still forwards, by
+// their query uuid.
+func backgroundFence(fresh func() bool, stopping *atomic.Bool) func() bool {
+	if fresh != nil {
+		return fresh
+	}
+	return func() bool { return !stopping.Load() }
 }
 
 // serverErrorLog is the error log of the Quack listener. Most of its lines
