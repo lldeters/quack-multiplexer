@@ -555,6 +555,18 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s
     (`--max-graceful-termination-sec`); `quackmux validate` warnt, wenn die Summe plus 10 s darüber liegt, und ohne
     HA bei einem Drain über einer Minute.
+* **Hintergrundarbeit beim Shutdown:** Ohne HA ersetzt Kubernetes einen gelöschten oder evakuierten Pod sofort
+  (`Recreate` gilt nur für Rollouts); ein neuer Prozess kann also schon bedienen, während der alte seine Requests
+  auslaufen lässt. Sobald der Shutdown beginnt, schließt der Reaper deshalb keine Sessions mehr, der Reconciler
+  beendet keine Engines, und das Gateway startet keine Engine und übernimmt keine aus dem Warm-Pool (derselbe
+  Fence wie mit HA, dort `ha.Elector.Fresh`). Nur für Sessions mit laufenden Requests schickt der Reaper weiter
+  Keep-Alives an die Engine, mit HA auch nach der Freigabe der Lease, damit ein langer Drain die Engine-Lease
+  (`session.backendHeartbeatTimeout`) nicht verliert. Meldet die Engine eine Verbindung als verschwunden, endet
+  die Session nur lokal, ohne `DISCONNECT`. Die Deadlines der Engines (`engine.gatewayTimeout`) erneuert ein
+  Gateway ohne HA weiter: Das schiebt sie nur hinaus. Jeder Engine-Start prüft den Fence direkt vor dem Anlegen,
+  nicht nur der persistenter Profile. Ein `ATTACH`, das beim Ende der Leader-Rolle noch auf den Start seiner
+  Engine wartet, bekommt sofort „could not provide an engine: this gateway is handing over to another gateway or
+  shutting down; … try again shortly“; die Engine startet weiter, und der nächste Leader übernimmt sie.
 * Das Gateway beendet beim eigenen Shutdown **keine** Engines.
 
 ## 7. Engines in Kubernetes

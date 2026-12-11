@@ -16,8 +16,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	kclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 
 	"quackmux/internal/config"
 	"quackmux/internal/engine"
@@ -241,3 +243,47 @@ func TestFenceTransport(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The fence of a launch applies to every profile, warm engines included, not
+// only to persistent ones: a launch whose fence reports false writes
+// nothing, and one whose fence turns false after the token secret was
+// written creates no pod and removes the secret again.
+func TestLaunchFenceEveryProfile(t *testing.T) {
+	ctx := context.Background()
+	for _, warm := range []bool{false, true} {
+		e := newTestEnv(t, testConfig(t, ""))
+		key := keyFor("alice")
+		if warm {
+			key = engine.Key{ShareLevel: engine.ShareConnection, Profile: "default"}
+		}
+		req := launchRequest(e.p, key, warm, "alice", "tok-123")
+		req.Fence = func() bool { return false }
+		if _, err := e.p.Launch(ctx, req); !errors.Is(err, engine.ErrNotLeader) {
+			t.Fatalf("launch (warm %v) with the fence false: %v, want ErrNotLeader", warm, err)
+		}
+		if a := actionsOf(e); len(a) != 0 {
+			t.Fatalf("a launch (warm %v) that its fence refused sent %v", warm, a)
+		}
+		if _, ok := e.p.cachedToken(req.ID); ok {
+			t.Fatalf("the token of a fenced launch (warm %v) is cached", warm)
+		}
+	}
+
+	e := newTestEnv(t, testConfig(t, ""))
+	var fresh atomic.Bool
+	fresh.Store(true)
+	e.client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		fresh.Store(false) // the lease goes stale, or the shutdown begins
+		return false, nil, nil
+	})
+	req := launchRequest(e.p, keyFor("bob"), false, "bob", "tok-456")
+	req.Fence = fresh.Load
+	if _, err := e.p.Launch(ctx, req); !errors.Is(err, engine.ErrNotLeader) {
+		t.Fatalf("launch whose fence turned false: %v, want ErrNotLeader", err)
+	}
+	pods, _ := e.client.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{})
+	secrets, _ := e.client.CoreV1().Secrets(testNamespace).List(ctx, metav1.ListOptions{})
+	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
+		t.Fatalf("left behind: %d pods, %d secrets", len(pods.Items), len(secrets.Items))
+	}
+}

@@ -73,10 +73,12 @@ type LaunchRequest struct {
 	Token    string
 	SpecHash string
 	// Fence, if set, must report true right before the provider creates the
-	// instance; otherwise Launch fails with ErrNotLeader. The manager sets
-	// it for persistent keys with leader election: a leader that resumes
-	// after a freeze must not start a second engine on a data volume next
-	// to the one the new leader started meanwhile (see persistence.go).
+	// instance; otherwise Launch fails with ErrNotLeader and creates
+	// nothing. The manager sets it for every launch (Manager.SetFence): a
+	// leader that resumes after a freeze, or a gateway that shuts down, must
+	// never create an engine, least of all a second one on the data volume
+	// of a persistent key next to the one the gateway serving now started
+	// (see persistence.go).
 	Fence func() bool
 }
 

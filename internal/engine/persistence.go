@@ -52,9 +52,6 @@ var (
 	ErrHandover = errors.New("the previous engine of this key still holds its data volume")
 	// ErrVolumeDeleting: the data volume of the key is being deleted.
 	ErrVolumeDeleting = errors.New("the data volume of this engine key is being deleted, try again shortly")
-	// ErrNotLeader: engines of persistent keys are only launched with a fresh
-	// leader lease.
-	ErrNotLeader = errors.New("this gateway does not hold a fresh leader lease")
 	// ErrVolumeNotFound: no data volume of this gateway instance has that name.
 	ErrVolumeNotFound = errors.New("data volume not found")
 	// ErrVolumeInUse: an engine of the volume's key exists.
@@ -192,7 +189,8 @@ func (m *Manager) holderLocked(key Key) *engine {
 
 // waitHolder waits, with m.mu held on entry and released on return, until
 // the engine h is gone or holderRecheck passed. It fails when ctx ends or
-// the deadline passes first.
+// the deadline passes first, and with ErrNotLeader when the context of
+// Start ends (see wait).
 func (m *Manager) waitHolder(ctx context.Context, h *engine, deadline time.Time) error {
 	gone, id, state := h.gone, h.ID, h.State
 	m.mu.Unlock()
@@ -207,6 +205,8 @@ func (m *Manager) waitHolder(ctx context.Context, h *engine, deadline time.Time)
 	case <-t.C:
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-m.stopped:
+		return ErrNotLeader
 	}
 	return nil
 }
@@ -221,7 +221,7 @@ func (m *Manager) persistentLaunchAllowedLocked(key Key) error {
 	// A leader that resumes after a freeze must not start a second writer
 	// next to the engine the new leader started meanwhile, nor stop an
 	// engine the new leader serves.
-	if m.fence != nil && !m.fence() {
+	if !m.mayLaunch() {
 		return ErrNotLeader
 	}
 	return nil

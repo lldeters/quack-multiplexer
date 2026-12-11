@@ -37,6 +37,13 @@ var (
 	ErrEngineFailed = errors.New("engine failed")
 	ErrCannotLaunch = errors.New("no engine is available for this key and the provider cannot launch one")
 	ErrNotSynced    = errors.New("engine registry is not initialized yet")
+	// ErrNotLeader: this gateway may not create or claim engines (any
+	// more), and a session that waits for an engine to start gives up: the
+	// fence (SetFence) reports false - with leader election the lease is not
+	// fresh, without it the gateway is shutting down - or the context of
+	// Start ended (the leadership ended). Another gateway serves the key, or
+	// will. Nothing was attached; the client may connect again.
+	ErrNotLeader = errors.New("this gateway does not hold a fresh leader lease or is shutting down")
 )
 
 // SessionCloser is implemented by the session manager. The engine manager
@@ -101,6 +108,10 @@ type engine struct {
 	// launched is closed when the provider's Launch call returned; nil for
 	// engines this process did not launch (see terminateLocked).
 	launched chan struct{}
+	// launchFenced is set when the provider refused the launch because the
+	// fence reported false by then (ErrNotLeader): its waiters get
+	// ErrNotLeader, not ErrEngineFailed.
+	launchFenced bool
 }
 
 func (e *engine) touch(now time.Time) { e.lastUsed.Store(now.UnixNano()) }
@@ -203,8 +214,12 @@ type Manager struct {
 	log  *slog.Logger
 	met  *metrics.Metrics
 	now  func() time.Time
-	// fence, if set, must report true for Reconcile to act (see SetFence).
+	// fence, if set, must report true for Reconcile to act and for engines
+	// to be launched or claimed (see SetFence).
 	fence func() bool
+	// stopped is closed once the context of Start ended (see Start).
+	stopped  chan struct{}
+	stopOnce sync.Once
 
 	mu            sync.RWMutex
 	engines       map[string]*engine
@@ -243,6 +258,7 @@ func NewManager(cfg *config.Config, prov Provider, log *slog.Logger, met *metric
 		warmRetryAt:  map[string]time.Time{},
 		volumeOps:    map[Key]int{},
 		synced:       make(chan struct{}),
+		stopped:      make(chan struct{}),
 	}
 }
 
@@ -252,19 +268,49 @@ func (m *Manager) SetClock(now func() time.Time) { m.now = now }
 // SetSessionCloser wires the session manager.
 func (m *Manager) SetSessionCloser(c SessionCloser) { m.closer = c }
 
-// SetFence makes Reconcile do nothing while fence reports false. With leader
-// election it reports whether this process still holds a fresh lease
+// SetFence makes Reconcile do nothing while fence reports false, and Acquire
+// neither launch nor claim an engine then (ErrNotLeader); it still hands out
+// engines that serve the key. The provider checks the fence once more right
+// before it creates an instance (LaunchRequest.Fence). With leader election
+// fence reports whether this process still holds a fresh lease
 // (ha.Elector.Fresh): a leader that resumes after a freeze must not stop or
-// launch engines on its outdated view. Call it before Start.
+// launch engines on its outdated view. Without it, fence reports false once
+// the gateway shuts down: a replacement may run already (an evicted pod),
+// and the engines it launched or serves are not this process's to stop.
+// Call it before Start.
 func (m *Manager) SetFence(fence func() bool) { m.fence = fence }
+
+// stoppedNow reports whether the context of Start ended. The provider's
+// events and the reconcile loop have stopped then, and the registry is no
+// longer kept up to date.
+func (m *Manager) stoppedNow() bool {
+	select {
+	case <-m.stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// mayLaunch reports whether this manager may create or claim engines: the
+// context of Start has not ended, and the fence (SetFence) reports true. It
+// is the fence of every launch (LaunchRequest.Fence).
+func (m *Manager) mayLaunch() bool { return !m.stoppedNow() && m.leaseFresh() }
 
 // Provider returns the underlying provider.
 func (m *Manager) Provider() Provider { return m.prov }
 
 // Start runs the provider, recovers existing engines and starts the
 // reconcile loop. It returns once the registry is initialized; background
-// work stops when ctx is cancelled.
+// work stops when ctx is cancelled. With leader election ctx is the context
+// of the leadership: once it ended, sessions that wait for an engine to
+// start give up with ErrNotLeader (the provider's events no longer reach
+// the registry), and no engine is launched or claimed any more.
 func (m *Manager) Start(ctx context.Context) error {
+	go func() {
+		<-ctx.Done()
+		m.stopOnce.Do(func() { close(m.stopped) })
+	}()
 	go func() {
 		if err := m.prov.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			m.log.Error("engine provider stopped", "err", err)
@@ -595,6 +641,13 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 			if waited {
 				continue
 			}
+		}
+		if !m.mayLaunch() {
+			// A deposed leader, or a gateway that shuts down, must neither
+			// create an engine nor take a warm one: the gateway that serves
+			// next manages the engines (see SetFence).
+			m.mu.Unlock()
+			return nil, ErrNotLeader
 		}
 		if key.ShareLevel == ShareConnection && !claimFailed {
 			// A claimed warm engine becomes the user's: the user limits
@@ -929,11 +982,11 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 		Profile:     prof,
 		Token:       e.Token,
 		SpecHash:    e.SpecHash,
-	}
-	if prof.Persistence != nil {
-		// Checked once more right before the instance is created: the lease
-		// may have gone stale since reserve checked it (persistence.go).
-		req.Fence = m.fence
+		// Checked once more right before the instance is created, for every
+		// profile: the lease may have gone stale, or the shutdown begun,
+		// since reserve or Reconcile checked it. For a persistent key a
+		// second engine would also open the data volume (persistence.go).
+		Fence: m.mayLaunch,
 	}
 	m.log.Info("launching engine", "engine", e.ID, "key", e.Key.String(), "warm", e.Warm, "user", e.User)
 	go func() {
@@ -945,6 +998,7 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 			m.mu.Lock()
 			if m.engines[e.ID] == e && e.State == StateStarting {
 				msg := "launch failed: " + err.Error()
+				e.launchFenced = errors.Is(err, ErrNotLeader)
 				m.setFailedLocked(e, m.now(), msg)
 				// Remove whatever may have been half created.
 				m.terminateLocked(e, msg)
@@ -958,7 +1012,10 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 
 // wait blocks until a reserved engine is ready, at most until deadline if
 // that is set. On failure the reservation is dropped. errRetry asks Acquire
-// to pick another engine.
+// to pick another engine. Once the context of Start ends (the leadership
+// ended), it gives up at once with ErrNotLeader: the provider's events no
+// longer reach the registry, so it would never see the engine become ready.
+// The engine itself keeps starting; the gateway that serves next adopts it.
 func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lease, error) {
 	timeout := m.cfg.EngineStartupTimeout(e.ProfileName)
 	remaining := timeout - m.now().Sub(e.startedAt())
@@ -975,6 +1032,9 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 	case <-ctx.Done():
 		m.release(e.ID)
 		return nil, ctx.Err()
+	case <-m.stopped:
+		m.release(e.ID)
+		return nil, ErrNotLeader
 	case <-timer.C:
 		m.release(e.ID)
 		// Why it is not ready, if the engine says (a pending pod, a
@@ -998,6 +1058,9 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 		case <-ctx.Done():
 			m.release(e.ID)
 			return nil, ctx.Err()
+		case <-m.stopped:
+			m.release(e.ID)
+			return nil, ErrNotLeader
 		}
 		m.mu.Lock()
 	}
@@ -1009,6 +1072,11 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 	e.touch(m.now())
 	if e.State == StateDraining || e.resetFailed {
 		return nil, errRetry
+	}
+	if e.launchFenced {
+		// The fence turned false while the launch was under way: nothing
+		// was created, and the engine did not fail.
+		return nil, ErrNotLeader
 	}
 	msg := e.Message
 	if msg == "" {
@@ -1296,7 +1364,7 @@ func (m *Manager) reconcileLoop(ctx context.Context) {
 // periodically and may be called directly (tests).
 func (m *Manager) Reconcile() {
 	if m.fence != nil && !m.fence() {
-		m.log.Debug("not reconciling engines: the leader lease is not fresh")
+		m.log.Debug("not reconciling engines: the leader lease is not fresh, or the gateway is shutting down")
 		return
 	}
 	now := m.now()

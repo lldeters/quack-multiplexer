@@ -740,6 +740,31 @@ func TestLaunchErrorLeavesNothingBehind(t *testing.T) {
 	h.rec.wait(t, ok.ID, engine.PhaseReady)
 }
 
+// A launch whose fence reports false (engine.LaunchRequest.Fence) starts no
+// process and leaves nothing behind: no work directory, no port, no event.
+func TestLaunchFence(t *testing.T) {
+	h := newHarness(t, 1)
+	req := h.request(t, config.Profile{})
+	req.Fence = func() bool { return false }
+	if _, err := h.p.Launch(context.Background(), req); !errors.Is(err, engine.ErrNotLeader) {
+		t.Fatalf("launch with the fence false: %v, want ErrNotLeader", err)
+	}
+	if list, _ := h.p.List(context.Background()); len(list) != 0 {
+		t.Fatalf("List: %+v", list)
+	}
+	entries, err := os.ReadDir(h.cfg.Provider.Process.WorkDir)
+	if (err != nil && !errors.Is(err, os.ErrNotExist)) || len(entries) != 0 {
+		t.Fatalf("work directory: %v %v", entries, err)
+	}
+	if got := h.rec.phases(req.ID); len(got) != 0 {
+		t.Fatalf("a fenced launch must not emit events, got %v", got)
+	}
+	// The only port of the range is still free, and the id still usable.
+	req.Fence = func() bool { return true }
+	h.launch(t, req)
+	h.rec.wait(t, req.ID, engine.PhaseReady)
+}
+
 func TestRunStopsAllEngines(t *testing.T) {
 	h := newHarness(t, 4)
 	var ids, endpoints []string

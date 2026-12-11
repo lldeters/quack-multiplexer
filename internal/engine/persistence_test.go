@@ -664,7 +664,7 @@ func TestPersistentLaunchNeedsFreshLease(t *testing.T) {
 
 // The fence travels with the launch of a persistent key: a lease that goes
 // stale while the launch waits for the API server stops it before the
-// instance is created. Launches for other profiles carry no fence.
+// instance is created. Launches for other profiles carry it as well.
 func TestPersistentLaunchFencedUntilCreate(t *testing.T) {
 	g := newGuarded()
 	gate := make(chan struct{})
@@ -701,8 +701,8 @@ func TestPersistentLaunchFencedUntilCreate(t *testing.T) {
 	l.Commit()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.fenced[l.ID] {
-		t.Error("the launch of a profile without persistence carried a fence")
+	if !g.fenced[l.ID] {
+		t.Error("the launch of a profile without persistence carried no fence")
 	}
 }
 
