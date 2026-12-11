@@ -76,6 +76,18 @@ type Gateway struct {
 	// notLeaderWarned is when a replica that does not lead last logged that
 	// Quack traffic reached it (UnixNano, see warnNotLeader).
 	notLeaderWarned atomic.Int64
+
+	// relayKey authenticates relay headers (relay.go); nil without a
+	// session key: no forwarded client address is trusted.
+	relayKey []byte
+	// relay sends requests to other replicas (Relay); nil when relayErr
+	// says why it cannot.
+	relay    *relayTransport
+	relayErr error
+	// relayHeaderWarned and relayPinWarned rate-limit the warnings about
+	// invalid relay headers and peer certificates (UnixNano).
+	relayHeaderWarned atomic.Int64
+	relayPinWarned    atomic.Int64
 }
 
 // Options wires a Gateway.
@@ -99,6 +111,13 @@ type Options struct {
 	// limit cancels queries only while it reports true: a leader that
 	// resumes after a freeze must not cancel what the new leader serves.
 	Fence func() bool
+	// SessionKey is the secret that seals connection ids, shared by all
+	// replicas (server.sessionKeyFile or QUACKMUX_SESSION_KEY). A key
+	// derived from it signs and checks the relay header (relay.go): with
+	// it, the gateway can relay requests to the replica that serves
+	// (Relay), and trusts the client address a peer forwards. Without it,
+	// neither.
+	SessionKey []byte
 }
 
 // New creates the gateway handler.
@@ -113,6 +132,7 @@ func New(o Options) *Gateway {
 	if o.Config.Audit.Enabled {
 		g.audit = o.Log.With("component", "audit")
 	}
+	g.initRelay(o.SessionKey)
 	if g.ready == nil {
 		g.ready = func() (bool, string) { return o.Engines.Synced(), "starting up" }
 	}
@@ -141,6 +161,9 @@ func (g *Gateway) InFlight() int64 { return g.inFlight.Load() }
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/quack" && r.Method == http.MethodPost:
+		// A request a peer relayed (relay.go) counts as coming from the
+		// client it names, if its signature is valid.
+		r = g.attributeRelayed(r)
 		g.setCORS(w, r)
 		if origin := r.Header.Get("Origin"); origin != "" && !g.originAllowed(origin) {
 			// Browsers send Origin with every POST, DuckDB's own clients
