@@ -602,11 +602,11 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		e, err := m.reserve(ctx, key, user, prof, deadline)
+		e, owned, err := m.reserve(ctx, key, user, prof, deadline)
 		if err != nil {
 			return nil, err
 		}
-		lease, err := m.wait(ctx, e, deadline)
+		lease, err := m.wait(ctx, e, deadline, owned)
 		if err == nil {
 			return lease, nil
 		}
@@ -621,14 +621,16 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 var errRetry = errors.New("engine left service while waiting")
 
 // reserve finds, claims or launches the engine for key and reserves it.
-func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config.Profile, deadline time.Time) (*engine, error) {
+// owned reports whether this call claimed or launched it (rather than found
+// it serving the key).
+func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config.Profile, deadline time.Time) (*engine, bool, error) {
 	claimFailed, waitLogged := false, false
 	for {
 		m.mu.Lock()
 		if e := m.findLocked(key); e != nil {
 			e.Reserved++
 			m.mu.Unlock()
-			return e, nil
+			return e, false, nil
 		}
 		if prof.Persistence != nil {
 			// Only one engine may use the data volume of the key (see
@@ -636,7 +638,7 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 			// the key may get a new engine now.
 			waited, err := m.awaitPredecessorLocked(ctx, key, deadline, &waitLogged)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if waited {
 				continue
@@ -647,14 +649,14 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 			// create an engine nor take a warm one: the gateway that serves
 			// next manages the engines (see SetFence).
 			m.mu.Unlock()
-			return nil, ErrNotLeader
+			return nil, false, ErrNotLeader
 		}
 		if key.ShareLevel == ShareConnection && !claimFailed {
 			// A claimed warm engine becomes the user's: the user limits
 			// apply, the profile's and the global engine count stay.
 			if err := m.checkUserLimitLocked(key.Profile, user); err != nil {
 				m.mu.Unlock()
-				return nil, err
+				return nil, false, err
 			}
 			if w := m.claimWarmLocked(key, user); w != nil {
 				w.Reserved++
@@ -674,27 +676,27 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 					m.terminateLocked(w, "warm claim failed")
 					m.mu.Unlock()
 					if ctx.Err() != nil {
-						return nil, ctx.Err()
+						return nil, false, ctx.Err()
 					}
 					claimFailed = true
 					continue
 				}
-				return w, nil
+				return w, true, nil
 			}
 		}
 		if !m.prov.CanLaunch() {
 			m.mu.Unlock()
-			return nil, ErrCannotLaunch
+			return nil, false, ErrCannotLaunch
 		}
 		if err := m.checkLimitsLocked(key, user); err != nil {
 			m.mu.Unlock()
-			return nil, err
+			return nil, false, err
 		}
 		e := m.newEngineLocked(key, user, false)
 		e.Reserved = 1
 		m.mu.Unlock()
 		m.launch(e, prof)
-		return e, nil
+		return e, true, nil
 	}
 }
 
@@ -1015,52 +1017,84 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 // to pick another engine. Once the context of Start ends (the leadership
 // ended), it gives up at once with ErrNotLeader: the provider's events no
 // longer reach the registry, so it would never see the engine become ready.
-// The engine itself keeps starting; the gateway that serves next adopts it.
-func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lease, error) {
-	timeout := m.cfg.EngineStartupTimeout(e.ProfileName)
-	remaining := timeout - m.now().Sub(e.startedAt())
-	if !deadline.IsZero() {
-		remaining = min(remaining, time.Until(deadline))
-	}
-	if remaining < time.Second {
-		remaining = time.Second
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
+// An engine that is ready by then is used all the same.
+//
+// The engine itself keeps starting; the gateway that serves next finds it by
+// its key. Not so the CONNECTION engine that this call launched or claimed
+// (owned): its key names a session id that only this process knows (the
+// handshake goes to the next gateway, which opens a session of its own), so
+// nobody would ever use it, and it would count against the user's engine
+// limits there. It is terminated instead (giveUpLocked).
+func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time, owned bool) (*Lease, error) {
+	// An engine that is ready already is used: select would pick at random
+	// between e.ready and m.stopped (a warm engine claimed while the
+	// leadership ended).
+	ready := false
 	select {
 	case <-e.ready:
-	case <-ctx.Done():
-		m.release(e.ID)
-		return nil, ctx.Err()
-	case <-m.stopped:
-		m.release(e.ID)
-		return nil, ErrNotLeader
-	case <-timer.C:
-		m.release(e.ID)
-		// Why it is not ready, if the engine says (a pending pod, a
-		// listing that failed so far, see takeBaseline).
-		m.mu.RLock()
-		why := e.Message
-		m.mu.RUnlock()
-		if why != "" {
-			return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+		ready = true
+	default:
+	}
+	if !ready {
+		timeout := m.cfg.EngineStartupTimeout(e.ProfileName)
+		remaining := timeout - m.now().Sub(e.startedAt())
+		if !deadline.IsZero() {
+			remaining = min(remaining, time.Until(deadline))
 		}
-		return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
+		if remaining < time.Second {
+			remaining = time.Second
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-e.ready:
+		case <-ctx.Done():
+			m.release(e.ID)
+			return nil, ctx.Err()
+		case <-m.stopped:
+			m.mu.Lock()
+			m.giveUpLocked(e, owned)
+			m.mu.Unlock()
+			return nil, ErrNotLeader
+		case <-timer.C:
+			m.release(e.ID)
+			// Why it is not ready, if the engine says (a pending pod, a
+			// listing that failed so far, see takeBaseline).
+			m.mu.RLock()
+			why := e.Message
+			m.mu.RUnlock()
+			if why != "" {
+				return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+			}
+			return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
+		}
 	}
 	m.mu.Lock()
 	// A reset of the engine (reset.go) ends within resetTimeout.
 	for e.resetDone != nil && m.engines[e.ID] == e {
 		done := e.resetDone
 		m.mu.Unlock()
+		over := false
 		select {
 		case <-done:
+			over = true
 		case <-e.gone:
-		case <-ctx.Done():
-			m.release(e.ID)
-			return nil, ctx.Err()
-		case <-m.stopped:
-			m.release(e.ID)
-			return nil, ErrNotLeader
+			over = true
+		default:
+		}
+		if !over {
+			select {
+			case <-done:
+			case <-e.gone:
+			case <-ctx.Done():
+				m.release(e.ID)
+				return nil, ctx.Err()
+			case <-m.stopped:
+				m.mu.Lock()
+				m.giveUpLocked(e, owned)
+				m.mu.Unlock()
+				return nil, ErrNotLeader
+			}
 		}
 		m.mu.Lock()
 	}
@@ -1075,7 +1109,8 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 	}
 	if e.launchFenced {
 		// The fence turned false while the launch was under way: nothing
-		// was created, and the engine did not fail.
+		// was created (launch removed the record), and the engine did not
+		// fail.
 		return nil, ErrNotLeader
 	}
 	msg := e.Message
@@ -1090,10 +1125,35 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 func (m *Manager) release(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.releaseLocked(id)
+}
+
+func (m *Manager) releaseLocked(id string) {
 	if e := m.engines[id]; e != nil {
 		e.Reserved--
 		e.touch(m.now())
 	}
+}
+
+// reasonHandover is why a session's own CONNECTION engine is terminated when
+// the leadership ends while the session waits for it (see wait).
+const reasonHandover = "handover: the leadership ended while a session waited for its CONNECTION engine; " +
+	"its handshake goes to the gateway that serves next"
+
+// giveUpLocked drops the reservation of a session that stops waiting for e
+// because the leadership ended (wait). If e is the CONNECTION engine that
+// this session launched or claimed (owned), it is terminated: it belongs to
+// a session id that only this process knows. Terminating it touches nothing
+// of the gateway that serves next (Provider.Terminate is not fenced, and no
+// other session can use the engine). Engines of other share levels keep
+// starting: the gateway that serves next finds them by their key.
+func (m *Manager) giveUpLocked(e *engine, owned bool) {
+	m.releaseLocked(e.ID)
+	if !owned || e.Key.ShareLevel != ShareConnection || m.engines[e.ID] != e ||
+		e.Warm || e.Sessions > 0 || e.Reserved > 0 || e.State == StateTerminating {
+		return
+	}
+	m.terminateLocked(e, reasonHandover)
 }
 
 // Lookup returns the routing target of an engine. Sessions may keep using
@@ -1300,7 +1360,7 @@ func terminationLabel(reason string) string {
 	if strings.Contains(reason, GatewayDeadlinePassed) {
 		return "expired"
 	}
-	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset"} {
+	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset", "handover"} {
 		if len(reason) >= len(p) && reason[:len(p)] == p {
 			return p
 		}
