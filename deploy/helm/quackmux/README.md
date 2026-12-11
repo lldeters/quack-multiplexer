@@ -233,7 +233,10 @@ helm template quackmux deploy/helm/quackmux -n quackmux -f meine-werte.yaml --ku
 
   Ebenso der Admin-Token (Schlüssel `token`). Der neue Name rollt das Gateway aus; der Wert ist derselbe, die
   Sessions bleiben.
-* Änderungen: Ein neuer Session-Key beendet alle Sessions (die Clients müssen neu attachen). Session-Key und
+* Änderungen: Ein einfach ausgetauschter Session-Key beendet alle Sessions (die Clients müssen neu attachen). Ohne
+  Unterbrechung geht es mit einem eigenen Secret, das neben `key` einen früheren Key `previous` enthält, und
+  `server.previousSessionKeyFiles: [/etc/quackmux/session/previous]`; die drei Schritte stehen unter
+  [Session-Key wechseln](../../kubernetes/README.md#session-key-wechseln). Session-Key und
   Admin-Token liest das Gateway beim Start; nach einer Änderung an einem vorhandenen Secret
   `kubectl -n quackmux rollout restart deployment/quackmux`. Die Benutzer übernimmt es ohne Neustart (nach etwa
   einer Minute), auch nach `helm upgrade` mit geänderten `users`.

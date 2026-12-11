@@ -35,6 +35,10 @@ server:
   # and sessions do not survive a gateway restart. Required for ha.enabled.
   sessionKeyFile: ""
   # sessionKeyFile: /etc/quackmux/session/key
+  # Earlier session keys: ids sealed with them still open, new ids are
+  # sealed with the current key. Rotating the key without ending sessions:
+  # deploy/kubernetes/README.md, "Session-Key wechseln".
+  # previousSessionKeyFiles: [/etc/quackmux/session/previous]
   # Text returned on GET / (without authentication).
   banner: "This is a quackmux gateway for DuckDB Quack. Use ATTACH 'quack:...' to connect here.\n"
   # CORS origins for DuckDB-Wasm clients, like the stock Quack server.

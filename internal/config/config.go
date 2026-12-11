@@ -52,6 +52,10 @@ type ServerConfig struct {
 	// the file. Without either, a random key is generated and sessions do not
 	// survive a gateway restart.
 	SessionKeyFile string `json:"sessionKeyFile,omitempty"`
+	// PreviousSessionKeyFiles hold earlier session keys: connection ids
+	// sealed with them still open, new ones are sealed with the current key.
+	// For rotating the key without ending sessions.
+	PreviousSessionKeyFiles []string `json:"previousSessionKeyFiles,omitempty"`
 	// Banner is returned on GET /.
 	Banner string `json:"banner,omitempty"`
 	// AllowedOrigins for CORS (DuckDB-Wasm clients). Default ["*"] like the
@@ -964,6 +968,14 @@ func (c *Config) Validate() error {
 
 	if c.HA.Enabled && c.Provider.Type != "kubernetes" {
 		add("ha.enabled requires provider.type=kubernetes")
+	}
+	if len(c.Server.PreviousSessionKeyFiles) > 0 && c.Server.SessionKeyFile == "" && os.Getenv("QUACKMUX_SESSION_KEY") == "" {
+		add("server.previousSessionKeyFiles needs a current session key (server.sessionKeyFile or QUACKMUX_SESSION_KEY)")
+	}
+	for i, f := range c.Server.PreviousSessionKeyFiles {
+		if strings.TrimSpace(f) == "" {
+			add("server.previousSessionKeyFiles[%d] is empty", i)
+		}
 	}
 	if c.HA.Enabled && c.Server.SessionKeyFile == "" && os.Getenv("QUACKMUX_SESSION_KEY") == "" {
 		add("ha.enabled requires a shared session key (server.sessionKeyFile or QUACKMUX_SESSION_KEY)")

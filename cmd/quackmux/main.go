@@ -174,6 +174,24 @@ func sessionKey(cfg *config.Config, log *slog.Logger) ([]byte, error) {
 	return k, nil
 }
 
+// previousSessionKeys reads server.previousSessionKeyFiles: ids sealed with
+// these keys still open (key rotation).
+func previousSessionKeys(cfg *config.Config) ([][]byte, error) {
+	var keys [][]byte
+	for _, f := range cfg.Server.PreviousSessionKeyFiles {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("read previous session key: %w", err)
+		}
+		k := strings.TrimSpace(string(b))
+		if k == "" {
+			return nil, fmt.Errorf("previous session key file %s is empty", f)
+		}
+		keys = append(keys, []byte(k))
+	}
+	return keys, nil
+}
+
 // cmdHashToken prints the sha256 of a token given as the argument or, to
 // keep it out of process listings and shell histories, on stdin.
 func cmdHashToken(args []string) error {
@@ -256,7 +274,11 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	sealer, err := session.NewSealer(key)
+	previousKeys, err := previousSessionKeys(cfg)
+	if err != nil {
+		return err
+	}
+	sealer, err := session.NewSealer(key, previousKeys...)
 	if err != nil {
 		return err
 	}

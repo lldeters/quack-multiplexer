@@ -150,8 +150,9 @@ kubectl apply -k meine-umgebung
 ```
 
 * **Session-Key:** mindestens 16 Bytes, besser 32 Zufallsbytes (`quackmux token` liefert 32). Alle Replikas
-  brauchen denselben. Ein neuer Key beendet alle Sessions: Die Clients bekommen „Invalid connection id“ und
-  müssen neu attachen.
+  brauchen denselben. Einfach ausgetauscht beendet ein neuer Key alle Sessions: Die Clients bekommen „Invalid
+  connection id“ und müssen neu attachen. Ohne Unterbrechung geht es in drei Rollouts, siehe
+  [Session-Key wechseln](#session-key-wechseln).
 * **Admin-Token:** schützt `/api/v1/…`. Eine Änderung erzeugt einen neuen Secret-Namen und rollt das Gateway
   neu aus.
 * **users.yaml:** Dieses Secret hat keinen Hash-Suffix. `kubectl apply` aktualisiert es an Ort und Stelle;
@@ -168,6 +169,53 @@ kubectl apply -k meine-umgebung
 * Leerzeichen und Zeilenumbrüche am Dateiende ignoriert das Gateway.
 * Die Base lässt sich auch remote einbinden, z. B.
   `https://github.com/<org>/quack-multiplexer//deploy/kubernetes/base?ref=<tag>`.
+
+### Session-Key wechseln
+
+Das Gateway versiegelt jede Connection-ID mit dem Session-Key. Neben dem aktuellen Key nimmt es frühere Keys
+an (`server.previousSessionKeyFiles`): IDs, die mit ihnen versiegelt sind, öffnet es weiter; neue IDs versiegelt es
+nur mit dem aktuellen. So lässt sich der Key wechseln, ohne dass ein Client neu attachen muss. Das Secret wird
+komplett nach `/etc/quackmux/session/` gemountet, ein zweiter Eintrag `previous` liegt also unter
+`/etc/quackmux/session/previous`.
+
+1. **Neuen Key verteilen.** Neuen Key erzeugen und zunächst nur als früheren Key eintragen; versiegelt wird noch
+   mit dem alten. Rollout abwarten. Erst danach können alle Replikas IDs mit dem neuen Key öffnen, auch die, die
+   während des nächsten Rollouts noch laufen.
+
+   ```sh
+   quackmux token | sed -n 's/^token: *//p' > meine-umgebung/secrets/session-key-neu
+   ```
+
+   ```yaml
+   # kustomization.yaml
+   secretGenerator:
+     - name: quackmux-session-key
+       behavior: replace
+       files: [key=secrets/session-key, previous=secrets/session-key-neu]
+   ```
+
+   ```yaml
+   # config.yaml (und overlays/ha/config.yaml)
+   server:
+     sessionKeyFile: /etc/quackmux/session/key
+     previousSessionKeyFiles: [/etc/quackmux/session/previous]
+   ```
+
+2. **Tauschen.** `key=secrets/session-key-neu, previous=secrets/session-key`, die Konfiguration bleibt. Rollout
+   abwarten. Neue Sessions bekommen IDs mit dem neuen Key, laufende behalten ihre alten.
+3. **Alten Key entfernen,** sobald keine Session von vor Schritt 2 mehr offen ist: `previous` aus dem Secret und
+   `previousSessionKeyFiles` aus der Konfiguration streichen. Welche Sessions noch laufen, zeigt
+   `GET /api/v1/sessions` (Feld `createdAt`, siehe [Admin-API](#admin-api)). Sessions ohne Queries schließt das
+   Gateway nach `session.idleTimeout` (6 h); aktive Sessions laufen ohne `session.maxLifetime` unbegrenzt. Wer
+   nicht warten will, entfernt den Key trotzdem: Die übrigen Clients bekommen dann „Invalid connection id“ und
+   attachen neu.
+
+Mit Helm gilt dasselbe für ein eigenes Secret (`secrets.sessionKey.existingSecret`, siehe
+[Helm-Chart](../helm/quackmux/README.md#secrets)). Der Secret-Name ändert sich dort nicht; nach jeder Änderung
+`kubectl -n quackmux rollout restart deployment/quackmux`.
+
+Ein geleakter Key gehört nicht in `previousSessionKeyFiles`, denn mit ihm versiegelte IDs nähme das Gateway
+weiter an. Nach einem Leak den Key deshalb direkt austauschen, ohne früheren Key; die Clients attachen neu.
 
 ## Verbinden
 
