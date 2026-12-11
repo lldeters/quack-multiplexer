@@ -211,6 +211,13 @@ var (
 	notReadyMsg   = wire.ErrorResponse{Message: notReadyPrefix + ": starting up", ExceptionType: wire.ExceptionConnection}.Encode()
 )
 
+// writeNotReadyMsg answers like a gateway that does not serve
+// (refuseNotReady): notReadyMsg, marked with NotReadyHeader.
+func writeNotReadyMsg(w http.ResponseWriter) {
+	w.Header().Set(NotReadyHeader, "1")
+	writeBody(w, notReadyMsg)
+}
+
 func prepareMsg(sql string) []byte {
 	return wire.PrepareRequest{SQL: sql, QueryUUID: wire.Hugeint{Upper: 7, Lower: 9}}.Encode(wire.Header{ConnectionID: "qmTestConnection"})
 }
@@ -568,7 +575,7 @@ func TestRelayRetriesBufferedBodyAfterNotReady(t *testing.T) {
 					if readFirst {
 						b = readBody(t, r)
 					}
-					writeBody(w, notReadyMsg)
+					writeNotReadyMsg(w)
 					return b
 				}
 				b := readBody(t, r)
@@ -601,7 +608,7 @@ func TestRelayRetriesBufferedBodyAfterNotReady(t *testing.T) {
 func TestRelayNotReadyWithoutDeadlineIsNotSent(t *testing.T) {
 	g, _ := newRelayGateway(t, nil)
 	peer := newRelayPeer(t, func(_ int, w http.ResponseWriter, r *http.Request) []byte {
-		writeBody(w, notReadyMsg)
+		writeNotReadyMsg(w)
 		return nil
 	})
 	front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
@@ -639,7 +646,7 @@ func TestRelayStreamedBodyIsNotRetried(t *testing.T) {
 			g, _ := newRelayGateway(t, tc.mut)
 			peer := newRelayPeer(t, func(_ int, w http.ResponseWriter, r *http.Request) []byte {
 				b := readBody(t, r) // the body went out
-				writeBody(w, notReadyMsg)
+				writeNotReadyMsg(w)
 				return b
 			})
 			front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
@@ -670,7 +677,7 @@ func TestRelayRetriesStreamedBodyThePeerDidNotRead(t *testing.T) {
 	msg := uploadMsg(256 << 10)
 	peer := newRelayPeer(t, func(call int, w http.ResponseWriter, r *http.Request) []byte {
 		if call == 1 {
-			writeBody(w, notReadyMsg) // like refuseNotReady: the body is never read
+			writeNotReadyMsg(w) // like refuseNotReady: the body is never read
 			return nil
 		}
 		b := readBody(t, r)
@@ -818,7 +825,7 @@ func TestRelayHopLimit(t *testing.T) {
 			hopErrs.Add(1)
 		}
 		if err != nil {
-			writeError(w, notReadyPrefix+": "+ReasonNotLeader, wire.ExceptionConnection, false)
+			writeNotReady(w, notReadyPrefix+": "+ReasonNotLeader)
 		}
 	}))
 	defer second.Close()
@@ -979,6 +986,9 @@ func TestRelayTLSPin(t *testing.T) {
 		out, body, err := relay(g, peer.addr())
 		if !errors.Is(err, ErrPeerCertificate) || !errors.Is(err, ErrRelayNotSent) || out != "" {
 			t.Fatalf("outcome %q, %v", out, err)
+		}
+		if errors.Is(err, errRelayDeadline) || errors.Is(err, errRelayStopped) {
+			t.Fatalf("a certificate that does not match reads as no peer in time: %v", err)
 		}
 		if !strings.HasPrefix(errorMessage(t, body), "local answer: ") || peer.calls.Load() != before {
 			t.Fatal("the request reached the peer")
@@ -1147,7 +1157,7 @@ func TestRelayMessageInMemoryAndStatus(t *testing.T) {
 		b := readBody(t, r)
 		switch call {
 		case 1:
-			writeBody(w, notReadyMsg)
+			writeNotReadyMsg(w)
 		case 2:
 			http.Error(w, "nope", http.StatusBadGateway)
 		}
@@ -1165,4 +1175,203 @@ func TestRelayMessageInMemoryAndStatus(t *testing.T) {
 		t.Fatalf("peer saw %d requests", peer.calls.Load())
 	}
 	waitBudgetFree(t, g, "")
+}
+
+// Only an answer that the peer marked out of band (NotReadyHeader) as its own
+// "not ready" makes the relay send a request again. The same text in an
+// ERROR_RESPONSE of an engine (SELECT error('quackmux: gateway is not
+// ready')) is the answer to a request that ran: it goes to the client, once.
+// The marker never reaches the client.
+func TestRelayRetriesOnlyMarkedNotReady(t *testing.T) {
+	engineErr := wire.ErrorResponse{Message: notReadyPrefix + ": from an engine", ExceptionType: "Invalid Input"}.Encode()
+	for name, tc := range map[string]struct {
+		answer  func(w http.ResponseWriter)
+		retried bool
+	}{
+		"marked":                      {writeNotReadyMsg, true},
+		"same text without the mark":  {func(w http.ResponseWriter) { writeBody(w, notReadyMsg) }, false},
+		"engine error with that text": {func(w http.ResponseWriter) { writeBody(w, engineErr) }, false},
+		"mark on another message": {func(w http.ResponseWriter) {
+			w.Header().Set(NotReadyHeader, "1")
+			writeError(w, "quackmux: something else", wire.ExceptionConnection, false)
+		}, false},
+		"mark on a result": {func(w http.ResponseWriter) {
+			w.Header().Set(NotReadyHeader, "1")
+			writeBody(w, successAnswer)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := newRelayGateway(t, nil)
+			var first []byte
+			peer := newRelayPeer(t, func(call int, w http.ResponseWriter, r *http.Request) []byte {
+				b := readBody(t, r) // the request ran
+				if call == 1 {
+					tc.answer(w)
+					return b
+				}
+				writeBody(w, successAnswer)
+				return b
+			})
+			front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
+				return RelayRequest{Peer: StaticPeer(peer.addr()), User: "alice", Deadline: deadlineIn(10 * time.Second)}
+			})
+			msg := prepareMsg("SELECT error('quackmux: gateway is not ready')")
+			resp, body, err := clientPost(t, context.Background(), front.URL, msg, int64(len(msg)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Header.Get(NotReadyHeader) != "" {
+				t.Fatalf("the client got %s", NotReadyHeader)
+			}
+			wantCalls := int32(1)
+			if tc.retried {
+				wantCalls = 2
+				first = successAnswer
+			} else {
+				rec := httptest.NewRecorder()
+				tc.answer(rec)
+				first = rec.Body.Bytes()
+			}
+			if n := peer.calls.Load(); n != wantCalls {
+				t.Fatalf("peer saw %d requests, want %d", n, wantCalls)
+			}
+			if !bytes.Equal(body, first) {
+				t.Fatalf("client got %x, want %x", body, first)
+			}
+			if out, err := front.result(t, 0); out != metrics.OutcomeRelayed || err != nil {
+				t.Fatalf("outcome %q, %v", out, err)
+			}
+		})
+	}
+}
+
+// A streamed body that went out is not sent again after a marked "not
+// ready" either: the client gets that answer, without the marker.
+func TestRelayStripsTheMarkFromAnAnswerItPasses(t *testing.T) {
+	g, _ := newRelayGateway(t, func(c *config.Config) { c.Server.Upstream.MaxBufferedRequestBytes = 1 << 10 })
+	peer := newRelayPeer(t, func(_ int, w http.ResponseWriter, r *http.Request) []byte {
+		b := readBody(t, r)
+		writeNotReadyMsg(w)
+		return b
+	})
+	front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
+		return RelayRequest{Peer: StaticPeer(peer.addr()), User: "alice", Deadline: deadlineIn(10 * time.Second)}
+	})
+	msg := uploadMsg(64 << 10)
+	resp, body, err := clientPost(t, context.Background(), front.URL, msg, int64(len(msg)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := errorMessage(t, body); !strings.HasPrefix(m, notReadyPrefix) || resp.Header.Get(NotReadyHeader) != "" {
+		t.Fatalf("client got %q with %s %q", m, NotReadyHeader, resp.Header.Get(NotReadyHeader))
+	}
+	if out, _ := front.result(t, 0); out != metrics.OutcomeRelayFailed {
+		t.Fatalf("outcome %q, want %q", out, metrics.OutcomeRelayFailed)
+	}
+}
+
+// Once RelayRequest.Local reports that this gateway serves, Relay stops
+// retrying and hands the request back to be served here: with the message,
+// if it read the body into memory; without, if it did not read the body (a
+// message the caller holds, a stream the peer did not ask for), which the
+// caller can then read whole.
+func TestRelayHandsTheRequestBackOnceThisGatewayServes(t *testing.T) {
+	upload := uploadMsg(64 << 10)
+	hs := wire.ConnectionRequest{AuthString: "tok", MinSupportedVersion: 3, MaxSupportedVersion: 3, ClientID: "c",
+		HeartbeatTimeoutSeconds: 60}.Encode(wire.Header{})
+	for name, tc := range map[string]struct {
+		msg      []byte
+		mut      func(*config.Config)
+		inMemory bool // the caller holds the message (RelayRequest.Message)
+		wantMsg  bool // Relay hands back the message it read
+	}{
+		"buffered":          {msg: prepareMsg("SELECT 1"), wantMsg: true},
+		"message in memory": {msg: hs, inMemory: true},
+		"unread stream":     {msg: upload, mut: func(c *config.Config) { c.Server.Upstream.MaxBufferedRequestBytes = 1 << 10 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := newRelayGateway(t, tc.mut)
+			var local atomic.Bool
+			peer := newRelayPeer(t, func(call int, w http.ResponseWriter, r *http.Request) []byte {
+				if call == 2 {
+					local.Store(true) // this gateway took over meanwhile
+				}
+				writeNotReadyMsg(w) // like refuseNotReady: the body is never read
+				return nil
+			})
+			var got []byte
+			var gotErr error
+			var rest []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rq := RelayRequest{Peer: StaticPeer(peer.addr()), User: "alice", Deadline: deadlineIn(10 * time.Second), Local: local.Load}
+				if tc.inMemory {
+					rq.Message, _ = io.ReadAll(r.Body)
+				}
+				_, gotErr = g.Relay(w, r, rq)
+				got, _ = serveHere(gotErr)
+				rest, _ = io.ReadAll(r.Body)
+				writeError(w, "served here", wire.ExceptionConnection, false)
+			}))
+			defer srv.Close()
+			if m := errorMessage(t, mustPost(t, srv.URL, tc.msg, int64(len(tc.msg)), nil)); m != "served here" {
+				t.Fatalf("client got %q", m)
+			}
+			if _, ok := serveHere(gotErr); !ok || !errors.Is(gotErr, ErrRelayNotSent) {
+				t.Fatalf("Relay: %v, want the request handed back", gotErr)
+			}
+			if n := peer.calls.Load(); n != 2 {
+				t.Fatalf("peer saw %d requests, want 2 (no attempt once this gateway serves)", n)
+			}
+			switch {
+			case tc.wantMsg:
+				if !bytes.Equal(got, tc.msg) {
+					t.Fatalf("handed back %d bytes, want the message", len(got))
+				}
+			case got != nil:
+				t.Fatalf("handed back %d bytes, want none", len(got))
+			case !tc.inMemory && !bytes.Equal(rest, tc.msg):
+				t.Fatalf("the caller could read %d bytes of the body afterwards, want %d", len(rest), len(tc.msg))
+			}
+			waitBudgetFree(t, g, "alice")
+		})
+	}
+}
+
+// Once RelayRequest.Hold reports false (the handover gave up), Relay tries no
+// further attempt. Only a request that waited until its deadline, or was
+// stopped so, reports errRelayDeadline or errRelayStopped; a peer that
+// presents another certificate does not.
+func TestRelayStopsWhenRequestsAreNoLongerHeld(t *testing.T) {
+	g, _ := newRelayGateway(t, nil)
+	var holding atomic.Bool
+	holding.Store(true)
+	peer := newRelayPeer(t, func(call int, w http.ResponseWriter, r *http.Request) []byte {
+		if call == 2 {
+			holding.Store(false)
+		}
+		writeNotReadyMsg(w)
+		return nil
+	})
+	front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
+		return RelayRequest{Peer: StaticPeer(peer.addr()), User: "alice", Deadline: deadlineIn(10 * time.Second), Hold: holding.Load}
+	})
+	msg := prepareMsg("SELECT 1")
+	start := time.Now()
+	mustPost(t, front.URL, msg, int64(len(msg)), nil)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("relay went on for %s after holding ended", d)
+	}
+	if _, err := front.result(t, 0); !errors.Is(err, errRelayStopped) {
+		t.Fatalf("Relay: %v, want errRelayStopped", err)
+	}
+	if n := peer.calls.Load(); n != 2 {
+		t.Fatalf("peer saw %d requests, want 2", n)
+	}
+
+	// Without a peer until the deadline: errRelayDeadline.
+	_, err := g.Relay(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/quack", bytes.NewReader(msg)),
+		RelayRequest{Peer: func() (string, bool) { return "", false }, Deadline: deadlineIn(50 * time.Millisecond)})
+	if !errors.Is(err, ErrRelayNotSent) || !errors.Is(err, errRelayDeadline) || !errors.Is(err, errNoPeer) {
+		t.Fatalf("Relay without a peer: %v", err)
+	}
 }

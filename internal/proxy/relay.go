@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
@@ -45,6 +46,9 @@ import (
 //   - Before any byte of the body went out, the relay may try again (until
 //     the caller's deadline), or report the request as not sent: the caller
 //     then answers it, and it did not run.
+//   - It sends a request that went out again only after the peer said, out of
+//     band (NotReadyHeader), that it did not serve it: the text of an
+//     ERROR_RESPONSE can come from an engine (error('...') in a query).
 //
 // The receiving gateway trusts the client address the relay forwards in
 // RelayHeader only when the header carries a valid HMAC under a key derived
@@ -95,8 +99,8 @@ const (
 )
 
 // notReadyPrefix starts the message of the answer of a gateway that does
-// not serve (refuseNotReady). The relay tries again after such an answer:
-// the request did not run.
+// not serve (refuseNotReady, refuseHeld). With NotReadyHeader such an answer
+// makes the relay try again: the request did not run.
 const notReadyPrefix = "quackmux: gateway is not ready"
 
 // Results of a relay, as quackmux_relay_seconds counts them (besides
@@ -123,6 +127,8 @@ var (
 	errNoPeer          = errors.New("no gateway serves")
 	errRelayDisabled   = errors.New("relaying is not available")
 	errRelayShutdown   = errors.New("the gateway is shutting down")
+	errRelayDeadline   = errors.New("no gateway took the request before the deadline")
+	errRelayStopped    = errors.New("requests are no longer held (RelayRequest.Hold)")
 	errRelayHeader     = errors.New("malformed relay header")
 	errRelayMAC        = errors.New("relay header with an invalid signature (another session key?)")
 	errRelayStale      = errors.New("relay header outside the allowed clock skew of 60s (clocks of the replicas apart?)")
@@ -160,6 +166,41 @@ type RelayRequest struct {
 	// or a failure before the body went out, Relay tries again until then.
 	// Zero: one attempt.
 	Deadline time.Time
+	// Local, if set, reports whether this gateway serves now. Before every
+	// attempt Relay asks it, and once it reports true, Relay stops and
+	// returns an error that serveHere matches, if the request can still be
+	// served here: its body is in memory or was not read at all.
+	Local func() bool
+	// Hold, if set, reports whether the request may still wait for a
+	// gateway that serves (Options.MayHold). Once it reports false, Relay
+	// tries no further attempt.
+	Hold func() bool
+}
+
+// serveHereError is what Relay returns when RelayRequest.Local reported that
+// this gateway serves now: the request went nowhere, nothing was written,
+// and the caller serves it here.
+type serveHereError struct {
+	// msg is the whole message if Relay read it from the body into memory
+	// (the body is consumed); nil if Relay did not read the body (a message
+	// the caller holds, or a stream of which nothing was read).
+	msg []byte
+}
+
+func (e *serveHereError) Error() string {
+	return ErrRelayNotSent.Error() + ": this gateway serves now"
+}
+
+func (e *serveHereError) Unwrap() error { return ErrRelayNotSent }
+
+// serveHere reports whether err asks the caller of Relay to serve the
+// request here, and returns the message Relay read (see serveHereError).
+func serveHere(err error) (msg []byte, ok bool) {
+	var e *serveHereError
+	if errors.As(err, &e) {
+		return e.msg, true
+	}
+	return nil, false
 }
 
 // StaticPeer returns a RelayRequest.Peer that always names addr.
@@ -266,9 +307,22 @@ func (g *Gateway) attributeRelayed(r *http.Request) *http.Request {
 		return r
 	}
 	g.log.Debug("request relayed by a peer gateway", "peer", r.RemoteAddr, "remote", addr)
-	r2 := r.WithContext(r.Context()) // a shallow copy: handlers must not modify r
+	// A shallow copy (handlers must not modify r) that remembers the valid
+	// header (relayedByPeer).
+	r2 := r.WithContext(context.WithValue(r.Context(), relayedKey{}, true))
 	r2.RemoteAddr = addr
 	return r2
+}
+
+// relayedKey marks the context of a request with a valid relay header.
+type relayedKey struct{}
+
+// relayedByPeer reports whether r carries a valid relay header: a peer
+// gateway relayed it (attributeRelayed). IsRelayed also reports invalid
+// headers.
+func relayedByPeer(r *http.Request) bool {
+	v, _ := r.Context().Value(relayedKey{}).(bool)
+	return v
 }
 
 // verifyRelay checks a relay header under the current key and, if its
@@ -497,10 +551,26 @@ func (h *budgetHold) drop() {
 // relayPayload is the message Relay sends, as often as it may.
 type relayPayload struct {
 	buf    []byte    // the whole message in memory; nil: stream
+	read   bool      // buf was read from the request's body (not handed in)
 	stream io.Reader // the message, read at most once
-	size   int64     // its length; -1: unknown
-	typ    wire.MessageType
-	hold   *budgetHold // the budget of buf; nil: none
+	// streamed counts what was read of stream.
+	streamed *countingReader
+	size     int64 // its length; -1: unknown
+	typ      wire.MessageType
+	hold     *budgetHold // the budget of buf; nil: none
+}
+
+// local returns what the caller needs to serve the request here instead,
+// and whether it can: the message in memory, or a stream of which nothing
+// was read (msg nil, like a message the caller handed in).
+func (p *relayPayload) local() (msg []byte, ok bool) {
+	switch {
+	case p.buf != nil && p.read:
+		return p.buf, true
+	case p.buf != nil:
+		return nil, true
+	}
+	return nil, p.streamed.n.Load() == 0
 }
 
 // abortable reports whether AbortQueries cuts the relay off with an answer.
@@ -604,12 +674,13 @@ func (g *Gateway) relayPayloadOf(r *http.Request, rq RelayRequest) (*relayPayloa
 				p.hold.drop()
 				return nil, err
 			}
-			p.buf, p.size = buf, size
+			p.buf, p.size, p.read = buf, size, true
 		} else {
 			if size >= 0 {
 				src = io.LimitReader(src, size) // the transport never reads past the message
 			}
-			p.stream, p.size = src, size
+			p.streamed = &countingReader{r: src}
+			p.stream, p.size = p.streamed, size
 		}
 	}
 	if p.typ == wire.TypeInvalid && p.buf != nil {
@@ -632,14 +703,16 @@ func (g *Gateway) relayPayloadOf(r *http.Request, rq RelayRequest) (*relayPayloa
 // It returns an error wrapping ErrRelayNotSent when the request went
 // nowhere: no peer until the deadline, no connection, the peer's
 // certificate did not match, every answer was "not ready", the gateway
-// shuts down, or the request was relayed already (ErrRelayHopLimit). The
+// shuts down, rq.Hold reported false, rq.Local reported true (see
+// serveHere), or the request was relayed already (ErrRelayHopLimit). The
 // request did not run, nothing was written to w, and the caller must
 // answer it. A streamed body is then still unread; a buffered one may have
-// been read.
+// been read. An error that wraps errRelayDeadline or errRelayStopped means
+// that no peer took the request in time; others, that relaying failed.
 //
-// An answer "not ready" from the peer, and a failure before any byte of
-// the body went out, are retried until rq.Deadline (the peer is asked
-// again each time). A body that went out is never sent again.
+// An answer "not ready" from the peer (NotReadyHeader), and a failure
+// before any byte of the body went out, are retried until rq.Deadline (the
+// peer is asked again each time). A body that went out is never sent again.
 func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest) (outcome string, err error) {
 	start := g.now()
 	result := metrics.OutcomeRelayFailed // what an aborted answer (a panic) leaves
@@ -669,6 +742,22 @@ func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest)
 			result = relayNotSent
 			return "", fmt.Errorf("%w: %w", ErrRelayNotSent, errRelayShutdown)
 		}
+		if rq.Local != nil && rq.Local() {
+			// This gateway serves now (a follower that took over): the
+			// request is served here, unless a streamed body went out in
+			// part (which Relay never sends again; a retry implies that
+			// nothing of it went out).
+			result = relayNotSent
+			if msg, ok := p.local(); ok {
+				return "", &serveHereError{msg: msg}
+			}
+			return "", fmt.Errorf("%w: %w: this gateway serves now, but part of the streamed body went out",
+				ErrRelayNotSent, errRelayStopped)
+		}
+		if rq.Hold != nil && !rq.Hold() {
+			result = relayNotSent
+			return "", fmt.Errorf("%w: %w: %w", ErrRelayNotSent, errRelayStopped, cmp.Or(last, errNoPeer))
+		}
 		addr, ok := "", false
 		if rq.Peer != nil {
 			addr, ok = rq.Peer()
@@ -690,7 +779,7 @@ func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest)
 		left := time.Until(rq.Deadline)
 		if rq.Deadline.IsZero() || left <= 0 {
 			result = relayNotSent
-			return "", fmt.Errorf("%w: %w", ErrRelayNotSent, last)
+			return "", fmt.Errorf("%w: %w: %w", ErrRelayNotSent, errRelayDeadline, last)
 		}
 		g.log.Debug("relay attempt went nowhere, trying again", "peer", addr, "err", last)
 		t := time.NewTimer(min(wait, left))
@@ -803,7 +892,7 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 		return metrics.OutcomeRelayFailed, stepAnswered, nil
 	}
 	outcome := metrics.OutcomeRelayed
-	if msg, ok := notReadyAnswer(head, resp.ContentLength); ok {
+	if msg, ok := notReadyAnswer(head, resp.ContentLength, resp.Header); ok {
 		if p.buf != nil || b.settle() == 0 {
 			// It did not run, and its body can go out (again).
 			return "", stepRetry, errors.New(msg)
@@ -842,10 +931,13 @@ func mayHaveRun(sent bool) string {
 }
 
 // notReadyAnswer reports whether head, the start of an answer of
-// contentLength bytes, is the whole answer of a gateway that does not
-// serve, and returns its message.
-func notReadyAnswer(head []byte, contentLength int64) (string, bool) {
-	if messageType(head) != wire.TypeErrorResponse || contentLength != int64(len(head)) {
+// contentLength bytes with header, is the whole answer of a gateway that did
+// not serve the request, and returns its message. The marker is
+// NotReadyHeader, which only the gateway sets; the message must also be an
+// ERROR_RESPONSE that starts with notReadyPrefix, so that nothing but the
+// gateway's own refusals (writeNotReady) is ever taken for one.
+func notReadyAnswer(head []byte, contentLength int64, header http.Header) (string, bool) {
+	if header.Get(NotReadyHeader) != "1" || messageType(head) != wire.TypeErrorResponse || contentLength != int64(len(head)) {
 		return "", false
 	}
 	e, err := wire.DecodeErrorResponse(head)
@@ -856,10 +948,11 @@ func notReadyAnswer(head []byte, contentLength int64) (string, bool) {
 }
 
 // hopHeaders are not copied from the peer's answer (Content-Length is set
-// from the answer's length).
+// from the answer's length). Nor is NotReadyHeader: it is meant for the
+// relay, and a client has no use for it.
 var hopHeaders = map[string]bool{
 	"Connection": true, "Keep-Alive": true, "Proxy-Connection": true, "Transfer-Encoding": true,
-	"Upgrade": true, "Te": true, "Trailer": true, "Content-Length": true,
+	"Upgrade": true, "Te": true, "Trailer": true, "Content-Length": true, NotReadyHeader: true,
 }
 
 // relayRequest builds the request to the peer at addr.

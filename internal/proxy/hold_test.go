@@ -178,6 +178,11 @@ func TestHoldTimesOut(t *testing.T) {
 	if got := requestCount(t, f.met, metrics.OutcomeHeldTimeout); got != 2 {
 		t.Errorf("requests with outcome held_timeout: %v, want 2", got)
 	}
+	// The refused handshake counts as a failed connect, like one that
+	// handleConnect refuses because this gateway may no longer start engines.
+	if got := counter(t, f.met, "quackmux_connect_failures_total", "reason", "not_ready"); got != 1 {
+		t.Errorf("connect failures not_ready: %v, want 1", got)
+	}
 	// Nothing ran on the engine: the session still works on the leader.
 	mustType(t, h.query(connID, "SELECT 1"), wire.TypePrepareResponse)
 }
@@ -264,5 +269,299 @@ func TestHandshakeRelayedWhenTheLeadershipEnds(t *testing.T) {
 	}
 	if !strings.Contains(g.logs.String(), "handshake relayed to the gateway that serves now") {
 		t.Errorf("not logged:\n%s", g.logs)
+	}
+}
+
+// notServingPeer is a replica that does not serve and finds no other that
+// does (a leader that hands over): it answers every relayed request "not
+// ready" at once.
+func notServingPeer(t *testing.T, h *harness) *holdGW {
+	return newHoldGW(t, h, holdOpts{ready: notServing("handing over to another gateway"), peer: noPeer})
+}
+
+func (g *holdGW) addr() string { return g.srv.Listener.Addr().String() }
+
+// awaitRefused blocks until g has answered a request "not ready" (it may be
+// called outside the test's goroutine).
+func (g *holdGW) awaitRefused() {
+	for {
+		mfs, _ := g.met.Registry.Gather()
+		for _, mf := range mfs {
+			if mf.GetName() != "quackmux_requests_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "outcome" && lp.GetValue() == "not_ready" && m.GetCounter().GetValue() > 0 {
+						return
+					}
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A request that is in the relay when this replica begins to serve (its
+// peer finder still named the old leader, which answers "not ready") is
+// served here, also a handshake and a streamed upload the old leader did not
+// read, instead of waiting for the hold timeout.
+func TestHeldRequestInTheRelayIsServedHereOnceReady(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml string
+		msg  func(h *harness, connID string) []byte
+		want wire.MessageType
+	}{
+		"query": {msg: func(_ *harness, c string) []byte { return prepareMsg(c, "SELECT 1") }, want: wire.TypePrepareResponse},
+		"handshake": {msg: func(*harness, string) []byte { return connectMsg("tok?user=bob") },
+			want: wire.TypeConnectionResponse},
+		"streamed upload": {yaml: "server: {upstream: {maxBufferedRequestBytes: 1024}}\n", want: wire.TypeSendDataResponse,
+			msg: func(_ *harness, c string) []byte {
+				return append(wire.Header{Type: wire.TypeSendDataRequest, ConnectionID: c}.Encode(), bytes.Repeat([]byte{1}, 64<<10)...)
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, tc.yaml, nil)
+			connID := h.connect("tok?user=alice", nil)
+			old := notServingPeer(t, h)
+			var ready atomic.Bool
+			f := newHoldGW(t, h, holdOpts{sessions: h.sessions, hold: 10 * time.Second,
+				ready: func() (bool, string) { return ready.Load(), proxy.ReasonNotLeader },
+				peer:  proxy.StaticPeer(old.addr())}) // a cached answer: the old leader
+			go func() {
+				old.awaitRefused()
+				ready.Store(true) // this replica took over
+			}()
+			start := time.Now()
+			mustType(t, f.post(t, tc.msg(h, connID), nil), tc.want)
+			if d := time.Since(start); d > 3*time.Second {
+				t.Fatalf("served after %s: the request waited in the relay", d)
+			}
+			if got := counter(t, f.met, "quackmux_requests_total", "outcome", metrics.OutcomeHeldTimeout); got != 0 {
+				t.Fatalf("held_timeout counted %v times", got)
+			}
+		})
+	}
+}
+
+// Once the handover gives up (MayHold false), a request that is in the
+// relay is refused at once, not at the end of the hold timeout.
+func TestHoldInTheRelayEndsWhenTheHandoverGivesUp(t *testing.T) {
+	h := newHarness(t, "", nil)
+	connID := h.connect("tok?user=alice", nil)
+	old := notServingPeer(t, h)
+	var gaveUp atomic.Bool
+	f := newHoldGW(t, h, holdOpts{ready: notServing("handing over to another gateway"), hold: 10 * time.Second,
+		peer: proxy.StaticPeer(old.addr()), mayHold: func() bool { return !gaveUp.Load() }})
+	go func() {
+		old.awaitRefused()
+		gaveUp.Store(true)
+	}()
+	start := time.Now()
+	mustError(t, f.post(t, prepareMsg(connID, "SELECT 1"), nil), "no gateway served within ha.handoverTimeout")
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("refused after %s, want soon after the handover gave up", d)
+	}
+	if got := requestCount(t, f.met, metrics.OutcomeHeldTimeout); got != 1 {
+		t.Errorf("requests with outcome held_timeout: %v, want 1", got)
+	}
+}
+
+// A held request that could not be relayed for another reason than time
+// (here the shutdown, AbortQueries) is no held_timeout: it counts as
+// relay_failed, and its error says that relaying failed and that it did not
+// run.
+func TestHeldRequestWhoseRelayFailedIsNoTimeout(t *testing.T) {
+	h := newHarness(t, "", nil)
+	connID := h.connect("tok?user=alice", nil)
+	old := notServingPeer(t, h)
+	f := newHoldGW(t, h, holdOpts{ready: notServing("handing over to another gateway"), hold: 10 * time.Second,
+		peer: proxy.StaticPeer(old.addr())})
+	go func() {
+		old.awaitRefused()
+		f.gw.AbortQueries()
+	}()
+	e := mustError(t, f.post(t, prepareMsg(connID, "SELECT 1"), nil),
+		"quackmux: gateway is not ready: handing over to another gateway; relaying the request to the gateway that serves failed (")
+	if !strings.Contains(e.Message, "the request did not run, try again") || e.ExceptionType != wire.ExceptionConnection {
+		t.Fatalf("error %+v", e)
+	}
+	if got := requestCount(t, f.met, metrics.OutcomeRelayFailed); got != 1 {
+		t.Errorf("requests with outcome relay_failed: %v, want 1", got)
+	}
+	if got := requestCount(t, f.met, metrics.OutcomeHeldTimeout); got != 0 {
+		t.Errorf("requests with outcome held_timeout: %v, want 0", got)
+	}
+	// Nothing ran on the engine: the session still works on the leader.
+	mustType(t, h.query(connID, "SELECT 1"), wire.TypePrepareResponse)
+}
+
+// A relayed handshake whose engine the receiving gateway may no longer
+// provide (its leadership ended: engine.ErrNotLeader) is answered "not
+// ready", marked for the relay: the relaying gateway, which holds the whole
+// handshake, sends it on to the gateway that serves next, and the session
+// opens there. The receiving gateway counts it as not_ready.
+func TestRelayedHandshakeGoesOnWhenTheReceiverStopsLeading(t *testing.T) {
+	next := newHarness(t, "", nil) // serves next
+	stopping := newHarness(t, "", nil)
+	stopping.engines.SetFence(func() bool { return false }) // may start no engine
+	var stoppingServed atomic.Bool
+	stoppingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stopping.gw.ServeHTTP(w, r)
+		stoppingServed.Store(true)
+	}))
+	t.Cleanup(stoppingSrv.Close)
+	// The relaying gateway first finds the gateway that stops, then the next.
+	a := newHoldGW(t, next, holdOpts{ready: notServing("handing over to another gateway"), peer: func() (string, bool) {
+		if stoppingServed.Load() {
+			return next.srv.Listener.Addr().String(), true
+		}
+		return stoppingSrv.Listener.Addr().String(), true
+	}})
+
+	hdr, _, err := wire.DecodeConnectionResponse(a.post(t, connectMsg("tok?user=alice"), nil))
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	route, err := next.sealer.Open(hdr.ConnectionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := next.sessions.Get(route.SessionID); !ok {
+		t.Fatal("the gateway that serves next has no session for the handshake")
+	}
+	if got := counter(t, stopping.met, "quackmux_connect_failures_total", "reason", "not_ready"); got != 1 {
+		t.Errorf("connect failures not_ready on the stopping gateway: %v, want 1", got)
+	}
+	if got := requestCount(t, stopping.met, "not_ready"); got != 1 {
+		t.Errorf("requests with outcome not_ready on the stopping gateway: %v, want 1", got)
+	}
+	if got := requestCount(t, a.met, metrics.OutcomeRelayed); got != 1 {
+		t.Errorf("requests with outcome relayed: %v, want 1", got)
+	}
+	if stopping.prov.Launches() != 0 {
+		t.Fatal("the stopping gateway started an engine")
+	}
+
+	// The answer itself: marked, retryable, and not "could not provide an
+	// engine" (which the relay would pass to the client).
+	req, err := http.NewRequest(http.MethodPost, stoppingSrv.URL+"/quack", bytes.NewReader(connectMsg("tok?user=alice")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(proxy.RelayHeader, proxy.SignRelayHeader(testKey, time.Now(), http.MethodPost, "/quack", "203.0.113.7:1"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	e := mustError(t, body, "quackmux: gateway is not ready: this gateway may no longer start engines")
+	if resp.Header.Get(proxy.NotReadyHeader) != "1" || e.ExceptionType != wire.ExceptionConnection || e.MustInvalidate {
+		t.Fatalf("answer %+v with %s %q: want a marked, retryable error", e, proxy.NotReadyHeader, resp.Header.Get(proxy.NotReadyHeader))
+	}
+}
+
+// While another replica serves, a leader that hands over relays the
+// HEARTBEAT and the DISCONNECT of its own sessions there too: the successor
+// may have adopted the session (here: the relayed HEARTBEAT makes it), and
+// only it can close its copy. After the successor's success the old leader
+// closes its own copy without a second DISCONNECT to the engine.
+func TestOwnSessionsGoToTheReplicaThatServes(t *testing.T) {
+	h := newHarness(t, "", nil)
+	connID := h.connect("tok?user=alice", nil)
+	engineID := h.sessionEngine(connID)
+	succSessions := session.NewManager(h.cfg, h.engines, upstream.New(h.cfg.Server.Upstream), h.sealer,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	succ := newHoldGW(t, h, holdOpts{sessions: succSessions, ready: func() (bool, string) { return true, "" }})
+	old := newHoldGW(t, h, holdOpts{sessions: h.sessions, ready: notServing("handing over to another gateway"),
+		peer: proxy.StaticPeer(succ.addr())})
+
+	mustType(t, old.post(t, wire.EncodeEmpty(wire.Header{Type: wire.TypeHeartbeatRequest, ConnectionID: connID}), nil),
+		wire.TypeSuccessResponse)
+	if n := succSessions.Count(); n != 1 {
+		t.Fatalf("the successor has %d sessions after the relayed HEARTBEAT, want the adopted one", n)
+	}
+	mustType(t, old.post(t, wire.EncodeEmpty(wire.Header{Type: wire.TypeDisconnect, ConnectionID: connID}), nil),
+		wire.TypeSuccessResponse)
+	if n := succSessions.Count(); n != 0 {
+		t.Fatalf("the successor's copy of the session is still open (%d)", n)
+	}
+	if n := h.sessions.Count(); n != 0 {
+		t.Fatalf("the old leader's copy of the session is still open (%d)", n)
+	}
+	eventually(t, "the DISCONNECT on the engine", func() bool {
+		return h.prov.Server(engineID).CountType(wire.TypeDisconnect) == 1
+	})
+	h.sessions.Wait()
+	succSessions.Wait()
+	if n := h.prov.Server(engineID).CountType(wire.TypeDisconnect); n != 1 {
+		t.Fatalf("the engine got %d DISCONNECTs, want 1", n)
+	}
+	if got := requestCount(t, old.met, metrics.OutcomeRelayed); got != 2 {
+		t.Errorf("requests with outcome relayed: %v, want 2", got)
+	}
+	if got := requestCount(t, old.met, "ok_local"); got != 0 {
+		t.Errorf("requests answered locally: %v, want 0", got)
+	}
+	if v, ok := h.engines.Get(engineID); !ok || v.Sessions != 0 {
+		t.Fatalf("engine %+v (found %v): want no sessions left", v, ok)
+	}
+}
+
+// If the replica that serves cannot be reached within localAnswerAfter (here
+// it answers "not ready"), the HEARTBEAT and the DISCONNECT of an own session
+// are answered here after all, well within the 2s that the client's DETACH
+// waits.
+func TestOwnSessionsAreAnsweredHereIfTheRelayDoesNotGetThrough(t *testing.T) {
+	h := newHarness(t, "", nil)
+	connID := h.connect("tok?user=alice", nil)
+	engineID := h.sessionEngine(connID)
+	busy := notServingPeer(t, h)
+	old := newHoldGW(t, h, holdOpts{sessions: h.sessions, ready: notServing("handing over to another gateway"),
+		peer: proxy.StaticPeer(busy.addr())})
+
+	for _, typ := range []wire.MessageType{wire.TypeHeartbeatRequest, wire.TypeDisconnect} {
+		start := time.Now()
+		mustType(t, old.post(t, wire.EncodeEmpty(wire.Header{Type: typ, ConnectionID: connID}), nil), wire.TypeSuccessResponse)
+		if d := time.Since(start); d > 1800*time.Millisecond {
+			t.Fatalf("%s answered after %s", typ, d)
+		}
+	}
+	if requestCount(t, busy.met, "not_ready") == 0 {
+		t.Fatal("nothing was relayed")
+	}
+	if got := requestCount(t, old.met, "ok_local"); got != 2 {
+		t.Errorf("requests answered locally: %v, want 2", got)
+	}
+	if n := h.sessions.Count(); n != 0 {
+		t.Fatalf("%d sessions open after the DISCONNECT", n)
+	}
+	eventually(t, "the DISCONNECT on the engine", func() bool {
+		return h.prov.Server(engineID).CountType(wire.TypeDisconnect) == 1
+	})
+}
+
+// A request that a peer relayed (valid relay header) to a replica that no
+// longer leads is a change of leader, no misrouted Service: no warning that
+// the Service must select the leader label. A forged header is warned about
+// as before.
+func TestRelayedRequestAtAFollowerIsNoMisroutedService(t *testing.T) {
+	h := newHarness(t, "", nil)
+	connID := h.connect("tok?user=alice", nil)
+	f := newHoldGW(t, h, holdOpts{ready: notServing(proxy.ReasonNotLeader), peer: noPeer})
+	valid := proxy.SignRelayHeader(testKey, time.Now(), http.MethodPost, "/quack", "203.0.113.7:1")
+	mustError(t, f.post(t, prepareMsg(connID, "SELECT 1"), map[string]string{proxy.RelayHeader: valid}),
+		"quackmux: gateway is not ready: "+proxy.ReasonNotLeader)
+	if strings.Contains(f.logs.String(), "does not lead") {
+		t.Fatalf("warned about a misrouted Service for a relayed request:\n%s", f.logs)
+	}
+	if got := requestCount(t, f.met, "not_leader"); got != 1 {
+		t.Errorf("requests with outcome not_leader: %v, want 1", got)
+	}
+	mustError(t, f.post(t, prepareMsg(connID, "SELECT 1"), map[string]string{proxy.RelayHeader: "forged"}),
+		"quackmux: gateway is not ready: "+proxy.ReasonNotLeader)
+	if n := strings.Count(f.logs.String(), "does not lead"); n != 1 {
+		t.Fatalf("logged the follower warning %d times, want 1:\n%s", n, f.logs)
 	}
 }

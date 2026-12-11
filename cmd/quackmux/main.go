@@ -452,7 +452,11 @@ func cmdServe(args []string) error {
 	}
 	gw := proxy.New(proxy.Options{Config: cfg, Auth: authn, Engines: engines, Sessions: sessions, Upstream: up, Log: log, Metrics: met,
 		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys,
-		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() }})
+		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() },
+		// The query time limit keeps cancelling this process's own queries
+		// by their uuid while it drains after the handover (fresh ||
+		// stopping); a cancel of whatever runs still needs a fresh lease.
+		DrainFence: func() bool { return (fence != nil && fence()) || stopping.Load() }})
 
 	adminToken, err := readTokenFile(cfg.Admin.TokenFile)
 	if err != nil {

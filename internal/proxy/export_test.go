@@ -19,6 +19,9 @@ func TrackedQueries(g *Gateway) (sessions, queries int) {
 // SetFence replaces Options.Fence.
 func SetFence(g *Gateway, fence func() bool) { g.fence = fence }
 
+// SetDrainFence replaces Options.DrainFence.
+func SetDrainFence(g *Gateway, fence func() bool) { g.drainFence = fence }
+
 // MaxSessionQueries is the bound of the queries followed per session.
 const MaxSessionQueries = maxSessionQueries
 

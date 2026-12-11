@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"quackmux/internal/metrics"
@@ -21,17 +22,28 @@ import (
 // (Relay), or serves them itself once it does. So a client notices neither
 // a handover nor a request that reached the wrong replica, only a delay.
 //
-// Two exceptions keep the hold short and the client's background threads
-// unblocked: a HEARTBEAT and a DISCONNECT of a session that this process
-// knows (it served it) are answered here at once, as the serving gateway
-// would (handleRouted). A request with an id that no key opens is answered
-// "Invalid connection id" here: every replica holds the same keys.
+// Two exceptions keep the client's background threads unblocked: a
+// HEARTBEAT and a DISCONNECT of a session that this process knows (it served
+// it) are answered here at once, as the serving gateway would
+// (handleRouted), while no other replica serves. Once one does, they are
+// relayed there like every other request: it may have adopted the session
+// (a request of it was relayed there before), and only its copy of the
+// session can close; a relayed DISCONNECT that it answered with success
+// closes the copy here without a second DISCONNECT to the engine. If the
+// relay does not get through within localAnswerAfter, they are answered here
+// after all. A request with an id that no key opens is answered "Invalid
+// connection id" here: every replica holds the same keys.
 //
 // Nothing is adopted while holding: a replica that does not serve must not
 // attach engines (session.Manager.Peek).
 
 // holdPoll is how often a held request checks whether a replica serves.
 const holdPoll = 50 * time.Millisecond
+
+// localAnswerAfter bounds how long a HEARTBEAT or a DISCONNECT of a session
+// that this process knows tries to reach the replica that serves before it
+// is answered here: the client's DETACH waits only 2s for its DISCONNECT.
+const localAnswerAfter = time.Second
 
 // mayRelay reports whether a request that this replica cannot serve is held
 // and relayed rather than refused: relaying is set up (leader election, a
@@ -64,7 +76,10 @@ func (g *Gateway) holdQuack(w http.ResponseWriter, r *http.Request, why string, 
 		writeError(w, "Unsupported message type for server", wire.ExceptionInvalidInput, false)
 		return wire.TypeInvalid, "unsupported"
 	}
-	rq := RelayRequest{Peer: g.peer, Type: h.Type, Body: br, ContentLength: r.ContentLength}
+	rq := RelayRequest{Peer: g.peer, Type: h.Type, Body: br, ContentLength: r.ContentLength, Deadline: start.Add(g.holdTimeout)}
+	// own is a session of this process whose HEARTBEAT or DISCONNECT is
+	// relayed, and answered here if that does not get through in time.
+	var own *session.Session
 	if h.Type == wire.TypeConnectionRequest {
 		// The handshake is read whole before anything waits, so that an
 		// unauthenticated client cannot park a request. It is small
@@ -95,19 +110,48 @@ func (g *Gateway) holdQuack(w http.ResponseWriter, r *http.Request, why string, 
 				return h.Type, "session_closed"
 			}
 			if sess != nil {
-				return h.Type, g.answerLocally(w, sess, h.Type)
+				if _, serving := g.peer(); !serving {
+					return h.Type, g.answerLocally(w, sess, h.Type)
+				}
+				own = sess
+				rq.Deadline = start.Add(min(g.holdTimeout, localAnswerAfter))
 			}
 		}
 		rq.User = user
 	}
 	liftReadDeadline(w) // a session's request, or a whole handshake
 
-	result, outcome := g.hold(w, r, why, start, rq, func() string {
-		if h.Type == wire.TypeConnectionRequest {
-			return g.handleConnect(w, r, br, h)
+	serve := func(msg []byte) string {
+		in := br
+		if msg != nil {
+			// Relay read the body into memory before this replica began to
+			// serve.
+			in = bufio.NewReaderSize(bytes.NewReader(msg), g.readBufferSize())
 		}
-		return g.handleRouted(w, r, br, h, hlen)
-	})
+		if h.Type == wire.TypeConnectionRequest {
+			return g.handleConnect(w, r, in, h)
+		}
+		return g.handleRouted(w, r, in, h, hlen)
+	}
+	var fallback func() string
+	var answer *answerRecorder
+	out := w
+	if own != nil {
+		fallback = func() string { return g.answerLocally(w, own, h.Type) }
+		if h.Type == wire.TypeDisconnect {
+			answer = &answerRecorder{ResponseWriter: w}
+			out = answer
+		}
+	}
+	result, outcome := g.hold(out, r, why, rq, serve, fallback)
+	if answer != nil && result == "relayed" {
+		g.closeRelayedDisconnect(own, answer.messageType())
+	}
+	if h.Type == wire.TypeConnectionRequest && (result == "timeout" || result == metrics.OutcomeRelayFailed) && g.met != nil {
+		// Like a handshake that handleConnect refuses because this gateway
+		// may no longer start engines: nothing was opened, try again.
+		g.met.ConnectFailures.WithLabelValues("not_ready").Inc()
+	}
 	if g.met != nil {
 		g.met.HoldSeconds.WithLabelValues(result).Observe(g.now().Sub(start).Seconds())
 	}
@@ -115,23 +159,28 @@ func (g *Gateway) holdQuack(w http.ResponseWriter, r *http.Request, why string, 
 }
 
 // hold waits until a replica serves: this one (then serve handles the
-// request here) or another one (then the request is relayed there). It
-// gives up when the hold timeout passes or mayHold says so, and answers
-// "not ready". It returns the result for quackmux_hold_seconds and the
-// outcome for quackmux_requests_total.
-func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, start time.Time, rq RelayRequest,
-	serve func() string) (result, outcome string) {
-	deadline := start.Add(g.holdTimeout)
-	rq.Deadline = deadline
+// request here) or another one (then the request is relayed there). Until
+// rq.Deadline it waits for one, and the relay retries; a request that is in
+// the relay when this replica begins to serve is served here (serve gets
+// the message, if the relay read it into memory). It gives up when the
+// deadline passes or mayHold says so: fallback, if set, answers the request
+// then, and otherwise it is refused (refuseHeld; refuseRelayFailed when
+// relaying failed for another reason). It returns the result for
+// quackmux_hold_seconds and the outcome for quackmux_requests_total.
+func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, rq RelayRequest,
+	serve func(msg []byte) string, fallback func() string) (result, outcome string) {
 	for {
 		if ok, _ := g.ready(); ok {
-			return "local", serve()
+			return "local", serve(nil)
 		}
 		if _, ok := g.peer(); ok {
 			break
 		}
-		left := deadline.Sub(g.now())
+		left := rq.Deadline.Sub(g.now())
 		if left <= 0 || !g.holding() {
+			if fallback != nil {
+				return "local", fallback()
+			}
 			g.refuseHeld(w, why)
 			return "timeout", metrics.OutcomeHeldTimeout
 		}
@@ -143,15 +192,27 @@ func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, start
 		case <-t.C:
 		}
 	}
+	rq.Local = func() bool { ok, _ := g.ready(); return ok }
+	rq.Hold = g.holding
 	outcome, err := g.Relay(w, r, rq)
-	if err != nil {
-		// Not sent: nothing ran and nothing was written. A buffered body may
-		// have been read, so the request cannot be served here any more.
-		g.log.Info("could not relay a request to the gateway that serves", "type", rq.Type.String(), "remote", r.RemoteAddr, "err", err)
+	if err == nil {
+		return "relayed", outcome
+	}
+	if msg, ok := serveHere(err); ok {
+		return "local", serve(msg)
+	}
+	// Not sent: nothing ran and nothing was written. A buffered body may
+	// have been read: from here on, only the answer of this replica is left.
+	g.log.Info("could not relay a request to the gateway that serves", "type", rq.Type.String(), "remote", r.RemoteAddr, "err", err)
+	if fallback != nil {
+		return "local", fallback()
+	}
+	if errors.Is(err, errRelayDeadline) || errors.Is(err, errRelayStopped) {
 		g.refuseHeld(w, why)
 		return "timeout", metrics.OutcomeHeldTimeout
 	}
-	return "relayed", outcome
+	g.refuseRelayFailed(w, why, err)
+	return metrics.OutcomeRelayFailed, metrics.OutcomeRelayFailed
 }
 
 // holding reports whether requests may still be held (Options.MayHold).
@@ -162,7 +223,55 @@ func (g *Gateway) holding() bool {
 // refuseHeld answers a held request for which no replica served in time.
 // The request did not run; the client may send it again.
 func (g *Gateway) refuseHeld(w http.ResponseWriter, why string) {
-	writeError(w, notReadyPrefix+": "+why+"; no gateway served within ha.handoverTimeout", wire.ExceptionConnection, false)
+	writeNotReady(w, notReadyPrefix+": "+why+"; no gateway served within ha.handoverTimeout")
+}
+
+// refuseRelayFailed answers a held request that could not be relayed to the
+// replica that serves for another reason than time (a peer certificate that
+// does not match, the shutdown). The request did not run; the client may
+// send it again.
+func (g *Gateway) refuseRelayFailed(w http.ResponseWriter, why string, err error) {
+	writeNotReady(w, notReadyPrefix+": "+why+"; relaying the request to the gateway that serves failed ("+
+		strings.TrimPrefix(err.Error(), ErrRelayNotSent.Error()+": ")+"); the request did not run, try again")
+}
+
+// closeRelayedDisconnect closes this process's copy of a session whose
+// DISCONNECT went to the replica that serves. If that replica answered with
+// success, it closed the session and its engine connection (it adopted it):
+// the copy here closes without a second DISCONNECT to the engine. Otherwise
+// (an error, or no complete answer) the copy closes as a local answer would
+// close it, with the DISCONNECT, which frees the engine connection.
+func (g *Gateway) closeRelayedDisconnect(sess *session.Session, answer wire.MessageType) {
+	if answer == wire.TypeSuccessResponse {
+		g.sessions.ClosedByClient(sess)
+		return
+	}
+	g.sessions.Close(sess.ID, "client disconnect", session.CloseMode{Disconnect: true, Force: true})
+}
+
+// answerRecorder notes the message type an answer starts with (the answer
+// of the replica that serves to a relayed DISCONNECT).
+type answerRecorder struct {
+	http.ResponseWriter
+	head [3]byte
+	n    int
+}
+
+func (a *answerRecorder) Write(p []byte) (int, error) {
+	if a.n < len(a.head) {
+		a.n += copy(a.head[a.n:], p)
+	}
+	return a.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the server's ResponseWriter.
+func (a *answerRecorder) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+func (a *answerRecorder) messageType() wire.MessageType {
+	if a.n < len(a.head) {
+		return wire.TypeInvalid
+	}
+	return messageType(a.head[:])
 }
 
 // answerLocally answers a HEARTBEAT or a DISCONNECT of a session that this

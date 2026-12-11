@@ -20,16 +20,40 @@ const ReasonNotLeader = "not the leader"
 // reach a replica that does not lead.
 const notLeaderWarnInterval = time.Minute
 
+// NotReadyHeader marks an answer that the gateway gave itself because it
+// did not serve the request: the request did not run, and may be sent again.
+// A relaying gateway sends a request again only after an answer that carries
+// it (relay.go): engines cannot set it, since the gateway never passes the
+// headers of an engine's answer on, and the relay removes it from the
+// answers it copies to the client.
+const NotReadyHeader = "X-Quackmux-Not-Ready"
+
+// writeNotReady answers with an ERROR_RESPONSE (HTTP 200) that the gateway
+// gives itself for a request that did not run (NotReadyHeader). msg starts
+// with notReadyPrefix.
+func writeNotReady(w http.ResponseWriter, msg string) {
+	w.Header().Set(NotReadyHeader, "1")
+	writeError(w, msg, wire.ExceptionConnection, false)
+}
+
 // refuseNotReady answers a request on a replica that does not serve. It does
 // not read the body: the request did not run, and the client may send it
-// again (a relaying gateway does, see notReadyPrefix). As always, the answer
+// again (a relaying gateway does, see NotReadyHeader). As always, the answer
 // is an ERROR_RESPONSE with HTTP 200.
 func (g *Gateway) refuseNotReady(w http.ResponseWriter, r *http.Request, why string, start time.Time) {
-	writeError(w, notReadyPrefix+": "+why, wire.ExceptionConnection, false)
+	writeNotReady(w, notReadyPrefix+": "+why)
 	outcome := "not_ready"
 	if why == ReasonNotLeader {
 		outcome = "not_leader"
-		g.warnNotLeader(r, false)
+		if relayedByPeer(r) {
+			// A peer relayed it here as to the replica that serves, and this
+			// one no longer leads (a change of leader): no Service routes
+			// Quack traffic to a follower. The peer sends it again.
+			g.log.Debug("a relayed request reached this replica, which does not lead (a change of leader); "+
+				"the relaying gateway sends it again", "remote", r.RemoteAddr)
+		} else {
+			g.warnNotLeader(r, false)
+		}
 	}
 	g.count(wire.TypeInvalid, outcome, start)
 }

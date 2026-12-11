@@ -505,8 +505,10 @@ Mindestens diese Alarme:
 * `max(quackmux_leader_label)` länger als 1 min 0 oder fehlend: Kein Gateway bedient, der Service hat keinen
   Endpunkt.
 * Mit HA jeder Anstieg von `quackmux_requests_total{outcome=~"held_timeout|relay_failed"}`: Ein Request wartete
-  vergeblich auf ein bedienendes Gateway (`held_timeout`, lief nicht) oder brach beim Weiterleiten ab
-  (`relay_failed`, kann gelaufen sein). Bei einer Übergabe sollte keins von beiden vorkommen.
+  vergeblich auf ein bedienendes Gateway (`held_timeout`, lief nicht) oder scheiterte beim Weiterleiten
+  (`relay_failed`: brach er ab, nachdem er hinausging, kann er gelaufen sein; scheiterte das Weiterleiten vorher,
+  etwa an einem anderen TLS-Zertifikat, lief er nicht, und die Meldung sagt das). Bei einer Übergabe sollte keins
+  von beiden vorkommen.
 * Jeder Anstieg von `quackmux_query_timeouts_total{result="failed"}`: Eine Query lief über ihr Zeitlimit und
   konnte nicht abgebrochen werden.
 * Auffällig steigende `quackmux_auth_failures_total`.
@@ -622,6 +624,7 @@ Admin-Token. `kubectl delete namespace quackmux` entfernt alles.
 | `SSL peer certificate or SSH remote key was not OK` | Zertifikat nicht vertrauenswürdig (`ca_cert_file` fehlt oder ohne `GLOBAL`) oder Hostname nicht im Zertifikat. |
 | `gateway is not ready: not the leader` | Ein Gateway bis 0.2.x und ein Port-Forward auf einen Follower statt auf `svc/quackmux` (neuere Follower leiten weiter und warnen nur im Log). |
 | `gateway is not ready: …; no gateway served within ha.handoverTimeout` | Mit HA bediente binnen `ha.handoverTimeout` kein Gateway, meist weil kein Follower bereit war; der Request lief nicht. Siehe „Fehlersuche“ in `deploy/kubernetes/README.md`. |
+| `gateway is not ready: …; relaying the request to the gateway that serves failed (…)` | Mit HA scheiterte das Weiterleiten an das bedienende Gateway, bevor etwas hinausging, etwa weil die Replikas verschiedene TLS-Zertifikate ausliefern; der Request lief nicht. Siehe „Fehlersuche“ in `deploy/kubernetes/README.md`. |
 | `quackmux: not permitted: …` | Share-Level, Profil, Subdomain oder Gruppe für den Benutzer nicht erlaubt. |
 | `quackmux: could not provide an engine: engine limit reached …` | `limits.maxEngines`, `maxEnginesPerUser` oder `maxStartingEngines` erreicht, oder die Grenzen der Größe (`profiles.<name>.maxEngines`, `maxEnginesPerUser`; die Meldung nennt das Feld, [Grenzen pro Größe](../deploy/kubernetes/README.md#grenzen-pro-größe)); `GET /api/v1/engines` zeigt, wer sie belegt. |
 
