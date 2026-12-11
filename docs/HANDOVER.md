@@ -269,8 +269,10 @@ Offen:
    ein Request für sie auf die Engine wartet. Eine beantwortete Query, deren Ergebnis niemand abholt
    (`inline_rows 0`, die späteren Anweisungen eines PREPARE mit mehreren Anweisungen), kann auf der Engine
    weiterlaufen; der DuckDB-Client holt sein Ergebnis ab und bleibt unter der Uhr. Eine harte Grenze setzt
-   `SET GLOBAL max_execution_time` mit `lock_configuration` im `initSQL`. Alles in [docs/design.md](design.md),
-   Abschnitt 5.3.
+   `SET GLOBAL max_execution_time` mit `lock_configuration` im `initSQL`; mit `catalogViews` gehört
+   `lock_configuration` ins `postStartSQL`
+   ([deploy/kubernetes/README.md](../deploy/kubernetes/README.md#ungelöste-tabellen-als-views-catalogviews)). Alles
+   in [docs/design.md](design.md), Abschnitt 5.3.
 8. **Helm-Chart:** Ein Gateway pro Namespace. Erzeugte Secrets und die Prüfungen beim Umstieg auf HA beruhen auf
    `lookup`: `helm template`, `--dry-run=client` und GitOps-Werkzeuge erzeugen die Secrets bei jedem Rendern neu
    (dort `existingSecret` nehmen), und `helm rollback`, `--atomic` und Argo CD prüft das Chart über `ha.enabled`

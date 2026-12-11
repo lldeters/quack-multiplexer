@@ -548,11 +548,13 @@ Anders als zuerst skizziert, braucht G kein neues Engine-Image und keine Umgebun
 | `lock_configuration` in `settings` oder `initSQL` | Start scheitert mit `Cannot change configuration option "quack_authorization_function" - the configuration has been locked`; gehört ins `postStartSQL` |
 | Tabelle lässt sich nicht laden | Sie erscheint als View; eine Abfrage liefert den Fehler von Iceberg (`Table with name … does not exist`, 403 o. ä.) |
 | REST-Katalog nicht erreichbar | Die Katalogabfrage scheitert mit dem Fehler des Katalogs, wie ohne G |
-| Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Ausgeschlossen durch Aufbau (nur `CASE`, `regexp`, Vergleich) und Selbsttest |
+| Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Vermieden durch den Aufbau (nur `CASE`, `regexp`, Vergleich), geprüft bisher nur im Labor (Anhang). Kein automatischer Test führt `catalogviews.sql` aus: Die Go-Tests vergleichen nur den Text, der Selbsttest des Engine-Images nutzt die Datei nicht. Offen: Compose-Szenario `n` und kind-Szenario `k14` (6.2) |
 
-Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros und Einstellung leben in der Engine und
-überstehen jeden Neustart des Gateways; übernommene Sessions sind nicht betroffen. Der Drift-Wächter zählt pro
-Replik; Alarme summieren über alle.
+Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros
+und Einstellung leben in der Engine und überstehen jeden Neustart des Gateways; für übernommene Sessions schreibt
+die Engine weiter um. Ihre Client-Version kennt das Gateway aber nicht, die Connection-ID enthält keine: Der
+Drift-Wächter zählt sie unter `client_version="none"` und loggt eine unbekannte Abfrage für sie alle zusammen nur
+einmal. Er zählt pro Replik; Alarme summieren über alle.
 
 ### 5.4 Drift-Wächter im Gateway (umgesetzt)
 

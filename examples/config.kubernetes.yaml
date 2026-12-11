@@ -630,6 +630,17 @@ profiles:
     # fails. Providers kubernetes and process. A gateway policy that does
     # not shape the pod.
     resetOnIdle: false
+    # List the tables that a Quack client cannot bind (Iceberg tables not
+    # loaded yet, with a column of type UNKNOWN) as views, so that its
+    # ATTACH does not fail on them. The gateway puts the macros of
+    # internal/engine/catalogviews.sql before initSQL and selects the
+    # authorization function after it: lock_configuration belongs in
+    # postStartSQL, and initSQL may set no authorization function other
+    # than those of images/engine/authorize.sql (or none). Providers
+    # kubernetes and process. Changes the init SQL and with it the spec hash
+    # (engine.replaceOnSpecChange). See deploy/kubernetes/README.md,
+    # "Ungelöste Tabellen als Views".
+    catalogViews: false
 
     # Kubernetes pod shaping (provider kubernetes only).
     # Resources of the engine container. Keep settings.memory_limit below

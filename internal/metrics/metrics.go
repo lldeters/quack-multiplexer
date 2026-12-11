@@ -169,7 +169,7 @@ func New() *Metrics {
 		}, []string{"profile", "result"}),
 		CatalogQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_catalog_queries_total",
-			Help: "Catalog queries of Quack clients (at ATTACH and after DDL) on profiles with catalogViews, by profile, kind (schemas; tables: rewritten by catalog views; unknown: a query that lists the catalog but is not recognized, so tables the client cannot bind break its ATTACH again) and DuckDB version of the client (other beyond the first 32 versions).",
+			Help: "Catalog queries of Quack clients (at ATTACH and after DDL) on profiles with catalogViews, by profile, kind (schemas; tables: the table query that catalog views rewrite on engines started with catalogViews; unknown: a query that lists the catalog but is not recognized, so tables the client cannot bind break its ATTACH again) and DuckDB version of the client (other beyond the first 32 versions; none: no version known, also sessions adopted after a gateway restart or handover).",
 		}, []string{"profile", "kind", "client_version"}),
 		LeaderLabel: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "quackmux_leader_label", Help: "1 if this replica's pod carries the label quackmux.io/leader (as confirmed by the API server).",
