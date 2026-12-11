@@ -297,6 +297,15 @@ Sicherheitsmechanismus: `CLIENT_ID '…'` im `ATTACH` oder `SET quack_default_cl
 Engines brauchen die Variable selbst. Doku in `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“,
 verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
 
+Dazu **ungelöste Tabellen als Views** (`profiles.<name>.catalogViews`, Issue #15, Option G): Die
+Autorisierungsfunktion der Engine erkennt die Katalogabfrage des Quack-Clients und liefert ihm Tabellen mit
+`UNKNOWN`-Platzhalter als Views. Damit scheitern weder parallele noch spätere Quack-`ATTACH`s an lazy angehängten
+oder nicht ladbaren Iceberg-Tabellen, noch das Neuladen der anhängenden Session nach eigenem DDL. Das Gateway rendert
+Makros und Funktionswahl ins `initSQL` (kein neues Engine-Image), `validate` warnt bei Kombinationen, mit denen die
+Engine nicht startet, und `quackmux_catalog_queries_total` meldet Client-Versionen, deren Abfrage unbekannt ist.
+Analyse, Optionen und Laborergebnisse in [docs/iceberg-lazy-catalogs.md](iceberg-lazy-catalogs.md), Betrieb in
+`deploy/kubernetes/README.md`, „Ungelöste Tabellen als Views“.
+
 1. **Engine-Größen nachziehen:** Den Übergang von `default` und `large` erklären die Release-Notes von 0.2.0
    und `deploy/kubernetes/README.md`, „Übergang von `default` und `large`“. Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
    wann `default` und `large` aus der mitgelieferten Konfiguration fallen.
@@ -305,7 +314,11 @@ verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
    verzögert den Engine-Start nicht, ein eigener `startupTimeout` für Option A ist also unnötig; an fremden
    Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
    Quack-`ATTACH` gegen Glue im Zielcluster, Option D und ob auch Secrets aus Sessions entfernt werden sollen
-   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt und mit 0.2.0 ausgeliefert.
+   (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt und mit 0.2.0 ausgeliefert. Option G (`catalogViews`)
+   ist umgesetzt und im Labor gegen einen Iceberg-REST-Katalog geprüft. Offen dazu: Compose-Szenario `n` und
+   kind-Szenario `k13` mit Iceberg als automatische Tests, der Feature-Request an duckdb-quack
+   ([docs/upstream/duckdb-quack-unbindable-tables.md](upstream/duckdb-quack-unbindable-tables.md)) und die
+   Messungen M1 bis M5 aus der Analyse im Zielcluster.
 3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
    fertig, die Glue-Beispiele folgen der AWS-Doku. Offen und nur mit einem AWS-Konto zu prüfen: eine eingeschränkte
    Identität im Zielcluster (eager `ATTACH`, `information_schema.tables` und ein Quack-`ATTACH` zeigen nur die
