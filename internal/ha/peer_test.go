@@ -738,7 +738,7 @@ func TestPeerFinderLeaderBypassesCache(t *testing.T) {
 
 	// An older result does not replace a newer one.
 	old := peerLookup{at: time.Now().Add(-time.Minute), ok: true, peer: Peer{Name: otherPod, Addr: "10.0.0.2:9494"}}
-	f.store(old)
+	f.store(old, nil)
 	p, ok, err = f.Current(ctx)
 	wantLeader(t, "Current after storing an older result", p, ok, err, Peer{Name: thirdPod, Addr: "10.0.0.3:9494"})
 }

@@ -249,7 +249,7 @@ func (f *PeerFinder) Leader(ctx context.Context) (p Peer, ok bool, err error) {
 	if ctx.Err() == nil {
 		// A lookup that the end of ctx cut short says nothing about the
 		// lease.
-		f.store(r)
+		f.store(r, nil)
 	}
 	return r.peer, r.ok, r.err
 }
@@ -257,9 +257,9 @@ func (f *PeerFinder) Leader(ctx context.Context) (p Peer, ok bool, err error) {
 // Current is Leader from a cache, for callers that need the leader for many
 // requests (a follower that relays them): a serving leader is reused for
 // CacheTTL, and a result without one, or a failed lookup, for PollInterval
-// (see also Invalidate).
-// Concurrent callers share one lookup, which runs on even if the ctx of the
-// caller that started it ends; ctx only bounds how long Current waits for it.
+// (see also Invalidate). Concurrent callers share one lookup, which runs on
+// even if the ctx of the caller that started it ends; ctx only bounds how
+// long Current waits for it.
 func (f *PeerFinder) Current(ctx context.Context) (p Peer, ok bool, err error) {
 	r, err := f.get(ctx, f.ttl)
 	if err != nil {
@@ -325,9 +325,8 @@ func (f *PeerFinder) waitError(ctx context.Context, last peerLookup) error {
 }
 
 // get returns the cached lookup if it is younger than maxAge (PollInterval
-// at most without a serving leader), and otherwise
-// joins or starts a shared lookup. err is set only if ctx ended before the
-// lookup completed.
+// at most without a serving leader), and otherwise joins or starts a shared
+// lookup. err is set only if ctx ended before the lookup completed.
 func (f *PeerFinder) get(ctx context.Context, maxAge time.Duration) (peerLookup, error) {
 	f.mu.Lock()
 	if r := f.cached; r != nil {
@@ -360,16 +359,14 @@ func (f *PeerFinder) get(ctx context.Context, maxAge time.Duration) (peerLookup,
 // run performs the shared lookup c.
 func (f *PeerFinder) run(ctx context.Context, c *peerCall) {
 	c.res = f.lookup(ctx)
-	f.store(c.res)
-	f.mu.Lock()
-	f.inflight = nil
-	f.mu.Unlock()
+	f.store(c.res, c)
 	close(c.done)
 }
 
 // store caches r unless a newer lookup is cached already, and logs a change
-// of the serving leader.
-func (f *PeerFinder) store(r peerLookup) {
+// of the serving leader. done, if set, is the shared lookup that produced r
+// and ends with it.
+func (f *PeerFinder) store(r peerLookup, done *peerCall) {
 	var state string
 	switch {
 	case r.err != nil:
@@ -380,6 +377,9 @@ func (f *PeerFinder) store(r peerLookup) {
 		state = "none: " + r.reason
 	}
 	f.mu.Lock()
+	if done != nil && f.inflight == done {
+		f.inflight = nil
+	}
 	if f.cached != nil && r.at.Before(f.cached.at) {
 		f.mu.Unlock()
 		return
