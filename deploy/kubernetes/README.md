@@ -887,8 +887,12 @@ kubectl -n quackmux rollout status deployment/quackmux
      ohnehin zu ihm. Was dort ankommt, führt er nicht mehr aus, sondern hält es an. Heartbeats und `DISCONNECT`
      seiner eigenen Sessions beantwortet er sofort selbst; ein `ATTACH` liest er ganz und hält es ebenfalls an.
   2. **Lease freigeben:** gleich mit dem Signal. Der wartende Follower übernimmt bei seinem nächsten Versuch (alle
-     `ha.retryPeriod` plus Jitter, bis 4,4 s), synchronisiert die Engine-Registry und setzt sein Label. Ein frisch
-     gestarteter Pod bewirbt sich erst nach `3 × ha.retryPeriod`.
+     `ha.retryPeriod` plus Jitter, bis `2,2 × ha.retryPeriod`, mit den Defaults 4,4 s), synchronisiert die
+     Engine-Registry und setzt sein Label. Ein frisch gestarteter Pod bewirbt sich erst nach `3 × ha.retryPeriod`.
+     Das Warten auf die Freigabe zählt zu `ha.handoverTimeout` (höchstens `ha.renewDeadline` + 1 s, nie länger als
+     `ha.handoverTimeout`). Kommt die Freigabe nicht an (API-Server langsam), übernimmt der Follower erst, wenn die
+     Lease abgelaufen ist. Das Label des alten Leaders entfernt er dann erst, wenn er selbst bedient und sein
+     eigenes Label gesetzt ist: Bis dahin bleibt der alte Pod der Endpunkt, auf den der Service zurückfällt.
   3. **Weiterleiten:** Sobald der Nachfolger bedient (er hält die Lease, trägt das Label, ist ready und wird nicht
      gelöscht), leitet der alte Leader die gehaltenen und alle weiteren Requests an ihn weiter, an seine Pod-IP und
      den Port aus `server.listen`. Auch ein `ATTACH`, das noch auf den Start seiner Engine wartete, geht an den
@@ -909,7 +913,10 @@ kubectl -n quackmux rollout status deployment/quackmux
   (kein bereiter Follower, fehlende Rechte, kein Platz für einen neuen Pod), gibt der alte Leader auf: Die
   gehaltenen Requests bekommen `quackmux: gateway is not ready: handing over to another gateway; no gateway served
   within ha.handoverTimeout` (`outcome="held_timeout"`; sie liefen nicht), dann folgt Schritt 4. Bis ein Gateway
-  bedient, bekommen Clients Fehler.
+  bedient, bekommen Clients Fehler. `ha.handoverTimeout` sollte mindestens `2,2 × ha.retryPeriod` + 3 s betragen
+  (mit den Defaults 7,4 s): So lange kann es dauern, bis der Follower die freigegebene Lease übernommen hat und
+  bedient. Darunter gibt die Übergabe oft auf, und `quackmux validate` warnt. Ein `ha.retryPeriod` über etwa 12 s
+  passt deshalb nicht unter die 30 s.
 * **Voraussetzung für die Übergabe ohne Lücke:** Dass der terminierende Pod Endpunkt bleibt, solange kein bereiter
   da ist, leistet kube-proxy (iptables, ipvs, nftables) ab Kubernetes 1.28; die Voraussetzung 1.30 oben deckt das
   ab. Ohne diesen Rückfall (ein älterer kube-proxy, ein CNI, das kube-proxy ersetzt und terminierende Endpunkte
@@ -936,16 +943,19 @@ kubectl -n quackmux rollout status deployment/quackmux
   Query-Zeitlimit bricht auf dem alten Leader keine Query mehr ab (er hält keine frische Lease); eine Query läuft
   dort also höchstens bis kurz vor Ende von `server.drainTimeout`.
 * **Grace-Period:** `terminationGracePeriodSeconds: 600` (`overlays/ha/deployment-patch.yaml`) muss
-  `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` (20 s + 3 s + 9 min = 563 s) mit
-  Reserve abdecken, sonst beendet das Kubelet das Gateway mitten im Drain. Länger als 600 s hilft nicht: Der
-  Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, spätestens nach 600 s
-  (`--max-graceful-termination-sec`). `quackmux validate` warnt, wenn die Summe plus 10 s darüber liegt. Wer
-  `server.drainTimeout` ändert, ändert die Grace-Period mit.
+  `ha.handoverTimeout` + 2 s (Entfernen des Labels) + `ha.deregistrationDelay` + `server.drainTimeout`
+  (20 s + 2 s + 3 s + 9 min = 565 s) mit Reserve abdecken, sonst beendet das Kubelet das Gateway mitten im
+  Drain. Länger als 600 s hilft nicht: Der Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt,
+  spätestens nach 600 s (`--max-graceful-termination-sec`). `quackmux validate` warnt, wenn die Summe plus 10 s
+  darüber liegt. Wer `server.drainTimeout` ändert, ändert die Grace-Period mit.
 * **Ausfall des Leaders** (Node weg, Prozess hängt): Der Follower übernimmt, wenn die Lease abgelaufen ist
-  (`ha.leaseDuration`, 15 s, plus Retry; in kind gemessen: 16–20 s). Er entfernt das Label vom Pod des alten
-  Leaders, damit der Service diesen nicht weiter nennt, auch wenn dessen Node nicht mehr antwortet und der Pod
-  noch bis zu 50 s als ready gilt (`node-monitor-grace-period`). Kann ein Leader die Lease nicht verlängern,
-  beendet sich sein Prozess und startet als Follower neu. Wacht ein eingefrorener Leader wieder auf, tritt er
+  (`ha.leaseDuration`, 15 s, plus Retry; in kind gemessen: 16–20 s). Sobald er bedient (sein eigenes Label ist
+  gesetzt), entfernt er das Label vom Pod des alten Leaders, damit der Service diesen nicht weiter nennt, auch
+  wenn dessen Node nicht mehr antwortet und der Pod noch bis zu 50 s als ready gilt (`node-monitor-grace-period`).
+  Kann ein Leader die Lease nicht verlängern, beendet sich sein Prozess (Log `lost leadership`) und startet als
+  Follower neu. Anders als bei der geordneten Übergabe meldet er sich dabei nicht wieder ready und behält sein
+  Label nicht (`/readyz`: `shutting down`); Requests, die ihn noch erreichen, hält er bis `ha.handoverTimeout` an
+  und leitet sie an den neuen Leader weiter. Wacht ein eingefrorener Leader wieder auf, tritt er
   zurück, ohne Sessions zu schließen, die Lease des neuen Leaders anzutasten oder sein Label wieder zu setzen;
   bis zum Neustart meldet er sich nicht ready (nur kurz, während er den neuen Leader sucht, an den er weiterleitet),
   danach ist er ein bereiter Follower. Clients, deren Verbindung noch zum eingefrorenen Pod führt, warten, bis er
@@ -1080,17 +1090,19 @@ müssen neu attachen). Die End-to-End-Tests in [test/e2e/kind](../../test/e2e/ki
   siehe oben). Die alten ConfigMaps und Secrets mit Hash-Suffix bleiben liegen; `kubectl rollout undo` braucht
   sie. Löschen Sie sie erst, wenn Sie nicht mehr zurückrollen wollen.
 * Die Zeiten beim Herunterfahren, in ihrer Reihenfolge ([Hochverfügbarkeit](#hochverfügbarkeit-overlaysha)):
-  `ha.handoverTimeout` (nur HA, Default 20 s, muss unter 30 s bleiben): so lange hält ein Leader Requests an und
-  wartet auf einen Nachfolger, gezählt ab dem Signal; danach bekommen die gehaltenen Requests einen Fehler.
-  `ha.deregistrationDelay` (nur HA, Default 3 s, `0s` schaltet ab): so lange hält er seinen Port nach dem
-  Entfernen des Labels noch offen und leitet weiter, was ankommt. `server.drainTimeout` (Default 30 s, mit HA
-  9 min): so lange dürfen laufende Requests danach noch laufen, gezählt ab dem Schließen des Ports.
+  `ha.handoverTimeout` (nur HA, Default 20 s, muss unter 30 s bleiben, sollte mindestens
+  `2,2 × ha.retryPeriod` + 3 s sein): so lange hält ein Leader Requests an und wartet auf einen Nachfolger,
+  gezählt ab dem Signal, die Freigabe der Lease eingeschlossen; danach bekommen die gehaltenen Requests einen
+  Fehler. Dann entfernt er sein Label (höchstens 2 s). `ha.deregistrationDelay` (nur HA, Default 3 s, `0s`
+  schaltet ab): so lange hält er seinen Port danach noch offen und leitet weiter, was ankommt.
+  `server.drainTimeout` (Default 30 s, mit HA 9 min): so lange dürfen laufende Requests danach noch laufen,
+  gezählt ab dem Schließen des Ports.
 * `server.drainTimeout` und `terminationGracePeriodSeconds` gehören zusammen: Die Grace-Period muss
-  `server.drainTimeout` (mit HA zusätzlich `ha.handoverTimeout` und `ha.deregistrationDelay`) mit Reserve
-  abdecken. Die Base hat 30 s und 45 s (`base/deployment.yaml`), `overlays/ha` 9 min und 600 s. Ohne HA ist jede
-  Sekunde des Drains bei einem Rollout Ausfall für alle Clients; wer lange Queries auslaufen lassen will, nimmt
-  `overlays/ha`. Der frühere Name `server.shutdownTimeout` gilt weiter, wenn `server.drainTimeout` fehlt;
-  `validate` warnt dann und empfiehlt den neuen Namen.
+  `server.drainTimeout` (mit HA zusätzlich `ha.handoverTimeout`, 2 s für das Entfernen des Labels und
+  `ha.deregistrationDelay`) mit Reserve abdecken. Die Base hat 30 s und 45 s (`base/deployment.yaml`),
+  `overlays/ha` 9 min und 600 s. Ohne HA ist jede Sekunde des Drains bei einem Rollout Ausfall für alle Clients;
+  wer lange Queries auslaufen lassen will, nimmt `overlays/ha`. Der frühere Name `server.shutdownTimeout` gilt
+  weiter, wenn `server.drainTimeout` fehlt; `validate` warnt dann und empfiehlt den neuen Namen.
 * Mit `overlays/ha` ändern `ha.namespace`, `ha.leaseName`, `provider.kubernetes.instance` und, ohne
   `ha.namespace`, `provider.kubernetes.namespace` die Lease: nicht per Rollout, sondern wie beim Umstieg (siehe
   „Hochverfügbarkeit“, „Lease nicht per Rollout ändern“).

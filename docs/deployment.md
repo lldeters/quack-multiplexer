@@ -564,10 +564,10 @@ erreicht, und lässt seine laufenden Requests bis zu `server.drainTimeout` (mit 
 endet er. So lange bleibt sein Pod `Terminating`, und kurz laufen drei Gateway-Pods. Clients merken davon nur eine
 kurze Verzögerung; der erste Rollout von einem Gateway bis 0.2.x läuft noch nach dessen Ablauf, mit einer kurzen
 Lücke ([Hochverfügbarkeit](../deploy/kubernetes/README.md#hochverfügbarkeit-overlaysha)). Die Grace-Period
-(`terminationGracePeriodSeconds`) berechnet das Chart aus `config.server.drainTimeout`, `config.ha.handoverTimeout`
-und `config.ha.deregistrationDelay` (mit den Defaults 578 s). Bei mehr als 600 s warnen `helm install`/`helm
-upgrade` in ihrer Ausgabe: Der Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens
-600 s.
+(`terminationGracePeriodSeconds`) berechnet das Chart aus `config.server.drainTimeout`, `config.ha.handoverTimeout`,
+`config.ha.deregistrationDelay` und 2 s für das Entfernen des Labels (mit den Defaults 580 s). Bei mehr als 600 s
+warnen `helm install`/`helm upgrade` in ihrer Ausgabe: Der Cluster-Autoscaler beendet Pods auf einem Node, den er
+entfernt, nach höchstens 600 s.
 
 Wer das Engine-Image selbst setzt (`config.profileDefaults.image` oder `config.profiles.<name>.image`, etwa mit
 eigener Registry), hebt es dort vor dem Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen

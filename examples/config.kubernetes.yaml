@@ -61,8 +61,9 @@ server:
   # is cut off. Without ha.enabled a rollout (strategy Recreate) starts the
   # new gateway only once the old one has ended: every second of the drain
   # is an outage. terminationGracePeriodSeconds of the pod must exceed it
-  # (with ha.enabled: ha.handoverTimeout + ha.deregistrationDelay +
-  # drainTimeout) by a margin. With ha.enabled, raise it or leave it out.
+  # (with ha.enabled: ha.handoverTimeout + 2s for the label removal +
+  # ha.deregistrationDelay + drainTimeout) by a margin. With ha.enabled,
+  # raise it or leave it out.
   # The former name shutdownTimeout still works when drainTimeout is not
   # set; validate warns.
   drainTimeout: 30s
@@ -823,11 +824,15 @@ ha:
   # Bounds the handover of a leader that shuts down (make-before-break): it
   # releases the lease at once but keeps its label and readiness, holds the
   # requests that reach it and relays them once a successor serves, at most
-  # this long from the start of the shutdown; then it refuses them ("no
-  # gateway served within ha.handoverTimeout"). A follower holds the
-  # requests that reach it as long. Must be above 0 and below 30s, the
-  # http_timeout after which clients that pin ssl_fingerprint give up on a
-  # request.
+  # this long from the start of the shutdown (the release of the lease
+  # included); then it refuses them ("no gateway served within
+  # ha.handoverTimeout"). A follower holds the requests that reach it as
+  # long. Must be above 0 and below 30s, the http_timeout after which
+  # clients that pin ssl_fingerprint give up on a request. A follower takes
+  # a released lease over at its next attempt, up to 2.2 x retryPeriod
+  # later, and then needs a few seconds until it serves: below 2.2 x
+  # retryPeriod + 3s handovers often give up (validate warns), so a
+  # retryPeriod above about 12s does not fit.
   handoverTimeout: 20s
 
 # -----------------------------------------------------------------------------
