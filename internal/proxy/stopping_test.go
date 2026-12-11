@@ -109,8 +109,13 @@ func TestConnectRefusedWhileFenced(t *testing.T) {
 	if h.prov.Launches() != 0 || h.prov.FencedLaunches() != 0 {
 		t.Fatalf("Launch called while fenced: %d launched, %d refused", h.prov.Launches(), h.prov.FencedLaunches())
 	}
-	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "not_leader"); got != 1 {
-		t.Fatalf("connect failures with reason not_leader: %v, want 1", got)
+	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "not_ready"); got != 1 {
+		t.Fatalf("connect failures with reason not_ready: %v, want 1", got)
+	}
+	// outcome="not_leader" is the alarm for Quack traffic that reaches a
+	// follower; a gateway that hands over must not raise it.
+	if got := counter(t, h.met, "quackmux_requests_total", "outcome", "not_leader"); got != 0 {
+		t.Fatalf("requests with outcome not_leader: %v, want 0", got)
 	}
 	if vs := h.engines.List(); len(vs) != 0 {
 		t.Fatalf("engines registered: %+v", vs)
@@ -155,8 +160,8 @@ func TestConnectWaitingForEngineEndsWithLeadership(t *testing.T) {
 	if e.ExceptionType != wire.ExceptionConnection {
 		t.Fatalf("error %+v: want a connection error", e)
 	}
-	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "not_leader"); got != 1 {
-		t.Fatalf("connect failures with reason not_leader: %v, want 1", got)
+	if got := counter(t, h.met, "quackmux_connect_failures_total", "reason", "not_ready"); got != 1 {
+		t.Fatalf("connect failures with reason not_ready: %v, want 1", got)
 	}
 	if v, ok := h.engines.Get(id); !ok || v.Reserved != 0 || v.Sessions != 0 {
 		t.Fatalf("engine reservation not released: %+v (found %v)", v, ok)

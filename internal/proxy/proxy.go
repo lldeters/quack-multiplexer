@@ -403,10 +403,12 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 			// leadership ended while the handshake waited for an engine to
 			// start. No engine saw the handshake, so it can simply be sent
 			// again: the gateway that serves next finds the engine, also
-			// one that is still starting.
+			// one that is still starting. Like a leader that steps down
+			// (refuseNotReady), it counts as "not_ready": "not_leader" is
+			// the alarm for traffic that reaches a follower.
 			g.log.Info("connection refused: this gateway may no longer start engines (handover or shutdown)",
 				"user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr)
-			return g.connectFailed(w, "not_leader", connectNotLeaderMessage, wire.ExceptionConnection)
+			return g.connectFailed(w, "not_ready", connectNotLeaderMessage, wire.ExceptionConnection)
 		}
 		g.log.Warn("no engine for session", "user", id.User, "key", dec.Key.String(), "err", err)
 		reason := "engine"
