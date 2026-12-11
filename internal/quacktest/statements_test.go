@@ -242,3 +242,87 @@ func TestUploadStatement(t *testing.T) {
 		t.Fatal("the CANCEL did not interrupt the SEND_DATA")
 	}
 }
+
+// waitFor polls cond until it holds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Handling, HasStatement and Arriving show a request while the engine still
+// has it, which CountType does not: a PREPARE that waits out PrepareDelay is
+// handled but not the statement yet, one that runs is both, and a request
+// whose body is held back arrives until its last byte does.
+func TestRequestsInProgress(t *testing.T) {
+	s := NewServer("tok")
+	defer s.Close()
+	c := connect(t, s)
+	u := wire.Hugeint{Upper: 3, Lower: 3}
+	s.PrepareDelay = 300 * time.Millisecond
+	answer := make(chan []byte, 1)
+	go func() {
+		answer <- post(t, s, wire.PrepareRequest{SQL: "SLEEP 60000", QueryUUID: u}.Encode(wire.Header{ConnectionID: c}))
+	}()
+	waitFor(t, "the PREPARE handled", func() bool { return s.Handling(wire.TypePrepareRequest) == 1 })
+	if s.HasStatement(u) {
+		t.Fatal("a PREPARE within PrepareDelay is the statement already")
+	}
+	waitFor(t, "the PREPARE as the statement", func() bool { return s.HasStatement(u) })
+	if n := s.CountType(wire.TypePrepareRequest); n != 0 {
+		t.Fatalf("CountType counts %d PREPAREs while the only one runs", n)
+	}
+	if msg := errorText(t, post(t, s, wire.EncodeCancel(c, u))); msg != "" {
+		t.Fatalf("CANCEL refused: %s", msg)
+	}
+	if msg := errorText(t, <-answer); msg != MsgCancelled {
+		t.Fatalf("the cancelled PREPARE answered %q", msg)
+	}
+	if s.Handling(wire.TypePrepareRequest) != 0 || s.HasStatement(u) || s.CountType(wire.TypePrepareRequest) != 1 {
+		t.Fatalf("after the answer: handling %d, statement %v, counted %d; want 0, false, 1",
+			s.Handling(wire.TypePrepareRequest), s.HasStatement(u), s.CountType(wire.TypePrepareRequest))
+	}
+
+	msg := wire.EncodeEmpty(wire.Header{Type: wire.TypeHeartbeatRequest, ConnectionID: c})
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest(http.MethodPost, s.URL()+"/quack", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(msg))
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	wrote := make(chan struct{})
+	go func() {
+		defer close(wrote)
+		_, _ = pw.Write(msg[:len(msg)-1])
+	}()
+	waitFor(t, "the request arriving", func() bool { return s.Arriving() == 1 })
+	<-wrote
+	if n := s.Handling(wire.TypeHeartbeatRequest); n != 0 {
+		t.Fatalf("%d HEARTBEATs handled before the body arrived", n)
+	}
+	_, _ = pw.Write(msg[len(msg)-1:])
+	_ = pw.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Arriving(); n != 0 {
+		t.Fatalf("%d requests arriving after the answer", n)
+	}
+	if n := s.CountType(wire.TypeHeartbeatRequest); n != 1 {
+		t.Fatalf("%d HEARTBEATs handled, want 1", n)
+	}
+}

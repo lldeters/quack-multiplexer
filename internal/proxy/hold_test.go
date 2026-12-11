@@ -697,8 +697,10 @@ func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
 			// the gateway asks whether it serves. The handover once began at
 			// that point, and the DISCONNECT overtook the PREPARE, which then
 			// never reached the engine (it was held and relayed, or found its
-			// session closed).
-			eventually(t, "the old leader following the PREPARE", func() bool { _, q := proxy.TrackedQueries(old.gw); return q == 1 })
+			// session closed). At the engine, the PREPARE is past the old
+			// leader's readiness check (served there, not relayed), and the
+			// limit follows it.
+			eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 
 			// The handover: the successor serves, and the old leader drains.
 			leading.Store(false)

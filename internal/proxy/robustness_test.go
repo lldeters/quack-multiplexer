@@ -99,8 +99,7 @@ func TestAbortQueriesAnswersWaitingQueries(t *testing.T) {
 	srv := h.prov.Server(h.sessionEngine(c))
 	done := make(chan []byte, 1)
 	go func() { done <- h.query(c, "SLEEP 5000") }()
-	eventually(t, "query in flight", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(200 * time.Millisecond)
+	eventually(t, "the query at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	h.gw.AbortQueries()
 	select {
 	case body := <-done:

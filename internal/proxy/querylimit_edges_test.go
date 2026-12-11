@@ -258,9 +258,10 @@ func TestCommitHasNoLimit(t *testing.T) {
 func TestRejectedPrepareWithTheSameUUIDKeepsTheClock(t *testing.T) {
 	h := newHarness(t, "limits: {queryTimeout: 300ms}\n", nil)
 	c := h.connect("tok?user=alice", nil)
+	srv := h.prov.Server(h.sessionEngine(c))
 	first := make(chan []byte, 1)
 	go func() { first <- h.prepare(c, "SLEEP 5000", uuidA) }()
-	eventually(t, "the first PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the first PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	msg := wire.PrepareRequest{SQL: "SELECT 1", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c})
 	msg = append(msg[:len(msg)-2], 0x09, 0x00, 0xff, 0xff) // an unknown field instead of the end
 	mustError(t, h.post(msg, nil), "Failed to deserialize")
@@ -273,9 +274,10 @@ func TestRejectedPrepareWithTheSameUUIDKeepsTheClock(t *testing.T) {
 func TestFetchBeforeThePrepareAnswerKeepsTheClock(t *testing.T) {
 	h := newHarness(t, "limits: {queryTimeout: 300ms}\n", nil)
 	c := h.connect("tok?user=alice", nil)
+	srv := h.prov.Server(h.sessionEngine(c))
 	first := make(chan []byte, 1)
 	go func() { first <- h.prepare(c, "SLEEP 5000", uuidA) }()
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE as the engine's statement", func() bool { return srv.HasStatement(uuidA) })
 	f, err := wire.DecodeFetchResponseHead(h.fetch(c, uuidA, 1))
 	if err != nil || !f.Terminal() {
 		t.Fatalf("FETCH: %+v, %v (the fake engine answers terminal for a statement without a stream)", f, err)
