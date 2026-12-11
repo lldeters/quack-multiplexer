@@ -73,6 +73,11 @@ type Gateway struct {
 
 	inFlight atomic.Int64
 
+	// catalog follows the catalog queries of clients on the profiles in
+	// catalogViews, those with catalogViews (catalogviews.go).
+	catalog      catalogWatch
+	catalogViews map[string]bool
+
 	// notLeaderWarned is when a replica that does not lead last logged that
 	// Quack traffic reached it (UnixNano, see warnNotLeader).
 	notLeaderWarned atomic.Int64
@@ -110,6 +115,14 @@ func New(o Options) *Gateway {
 		buffers: newBufferBudget(uc.BufferBudgetBytes, uc.MaxBufferedBytesPerUser),
 	}
 	g.abortCtx, g.abort = context.WithCancel(context.Background())
+	for name, p := range o.Config.Profiles {
+		if p.CatalogViews {
+			if g.catalogViews == nil {
+				g.catalogViews = make(map[string]bool)
+			}
+			g.catalogViews[name] = true
+		}
+	}
 	if o.Config.Audit.Enabled {
 		g.audit = o.Log.With("component", "audit")
 	}
@@ -581,6 +594,9 @@ func (g *Gateway) handleRouted(w http.ResponseWriter, r *http.Request, br *bufio
 
 	if h.Type == wire.TypePrepareRequest && g.audit != nil {
 		g.auditQuery(br, hlen, h, sess, target)
+	}
+	if h.Type == wire.TypePrepareRequest {
+		g.watchCatalogQuery(br, hlen, sess)
 	}
 
 	newHeader := wire.Header{Type: h.Type, ConnectionID: sess.BackendConnID, ClientQueryID: h.ClientQueryID}.Encode()

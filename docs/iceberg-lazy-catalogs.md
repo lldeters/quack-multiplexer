@@ -6,6 +6,9 @@
 > DuckDB 2.0.0, Clients 2.0.0 und 2.0.1, ein lokaler Iceberg-REST-Katalog (`apache/iceberg-rest-fixture`) und
 > S3-kompatibler Speicher (moto). Was hier „gemessen“ heißt, lief in diesem Labor. Absolute Zeiten lassen sich nicht
 > auf Glue übertragen, Zahl und Art der REST-Aufrufe schon.
+>
+> **Umgesetzt:** Option G ist als Profiloption `catalogViews` umgesetzt, mit Drift-Wächter (5.2 bis 5.4).
+> Bedienung: [deploy/kubernetes/README.md, „Ungelöste Tabellen als Views“](../deploy/kubernetes/README.md#ungelöste-tabellen-als-views-catalogviews).
 
 ## Kurzfassung
 
@@ -16,11 +19,12 @@
   - **Gemessen:** Paralleles und späteres Quack-`ATTACH` gelingen mit Client 2.0.0 und 2.0.1, auch mit nicht
     ladbaren Tabellen. Auch die Session, die den Katalog selbst angehängt hat, arbeitet weiter. Filter und Aggregate
     gehen weiterhin vollständig an die Engine.
-  - **Aufwand und Kosten:** Reine Konfiguration (etwa zehn Zeilen `initSQL`), kein Gateway-Code, kein eager,
-    keine zusätzlichen Rechte, kein zusätzlicher Pod. Etwa 0,2 ms pro Query.
+  - **Aufwand und Kosten:** `catalogViews: true` im Profil, kein eager, keine zusätzlichen Rechte, kein
+    zusätzlicher Pod, kein neues Engine-Image. Etwa 0,2 ms pro Query.
 - **Empfehlung (langfristig):**
-  - G als Profiloption `catalogViews` mit einer SQL-Datei im Engine-Image, Prüfungen in `validate` und Tests.
-  - Ein Drift-Wächter im Gateway, der Katalogabfragen neuer Client-Versionen meldet, die G nicht erkennt.
+  - Umgesetzt: G als Profiloption `catalogViews`, deren SQL das Gateway ins `initSQL` setzt, mit Prüfungen in
+    `validate` und Tests.
+  - Umgesetzt: ein Drift-Wächter im Gateway, der Katalogabfragen neuer Client-Versionen meldet, die G nicht erkennt.
   - Ein Feature-Request an duckdb-quack ([Entwurf](upstream/duckdb-quack-unbindable-tables.md)): Der Client soll
     nicht bindbare Tabellen selbst als Remote-Views anlegen. Danach kann G entfallen.
   - `resetOnIdle` (B) bleibt für die Hygiene, F verkleinert den Katalog.
@@ -397,8 +401,8 @@ Annahmen über Client-SQL.
 
 ### 4.1 Kurzfristig: G per Konfiguration, B behalten, messen
 
-1. **G im Lakehouse-Profil** mit dem `initSQL` aus 5.1. Kein Release nötig; der Engine-Image-Stand `2.0.0-0.2.0`
-   reicht, sofern es die Iceberg-Extensions enthält.
+1. **G im Lakehouse-Profil:** `catalogViews: true` (5.2). Mit einem Gateway ohne die Option geht es von Hand mit
+   dem `initSQL` aus 5.1; der Engine-Image-Stand `2.0.0-0.2.0` reicht, sofern es die Iceberg-Extensions enthält.
    - **Optional:** den Katalog im `initSQL` gleich lazy anhängen. Dann ist er in jeder Session sofort da, und die
      Engine startet in unter einer Sekunde.
 2. **`resetOnIdle` behalten.** Es räumt Kataloge weg, die Sessions zur Laufzeit angehängt haben, und hält damit die
@@ -416,17 +420,18 @@ Warum G und nicht A, C oder H:
 - G ist die einzige Option, die alle fünf Fälle abdeckt: parallel, nacheinander, fremde Tabellen, lazy `ATTACH`
   zur Laufzeit und das eigene Neuladen der anhängenden Session.
 - Sie kostet keine Pods, keine Startzeit und keine Rechte.
-- Sie braucht keinen Gateway-Code.
+- Sie braucht keinen neuen Pfad im Gateway: Es setzt nur SQL ins `initSQL` und zählt mit.
 - Ihre einzige interne Abhängigkeit, der Text der Client-Abfrage, fällt sicher aus: Ändert er sich, verhält sich
   die Engine wie heute.
 
 ### 4.2 Langfristig
 
-1. **G als Produktfunktion** (5.2): `catalogViews` pro Profil, SQL-Datei im Image, gehärtete Varianten in
-   `authorize.sql`, Prüfungen in `validate`, Selbsttest des Images, Compose-Szenario `n`, kind-Szenario `k13`, Doku
-   im Abschnitt „Kataloge, die Sessions anhängen“. Später als Default für alle Profile prüfen; G kostet nichts.
-2. **Drift-Wächter im Gateway** (5.4): Katalogabfragen mit `query_uuid {0,0}` klassifizieren und unbekannte mit der
-   Client-Version melden.
+1. **G als Produktfunktion** (5.2, umgesetzt): `catalogViews` pro Profil, Prüfungen in `validate`, Doku im
+   Abschnitt „Kataloge, die Sessions anhängen“. Offen: Compose-Szenario `n` und kind-Szenario `k13` (6.2) als
+   automatische End-to-End-Tests; bisher im Labor geprüft (Anhang). Später als Default für alle Profile prüfen;
+   G kostet nichts.
+2. **Drift-Wächter im Gateway** (5.4, umgesetzt): Katalogabfragen mit `query_uuid {0,0}` klassifizieren und
+   unbekannte mit der Client-Version melden.
 3. **Feature-Request an duckdb-quack** einreichen (8.1). Sobald alle Clients eine Version mit dieser Funktion haben,
    G abschalten.
 4. **duckdb-iceberg:** den vorhandenen Entwurf (Namespace-Filter, nicht ladbare Tabellen überspringen) um die Punkte
@@ -437,7 +442,9 @@ Warum G und nicht A, C oder H:
 
 ## 5. Design-Skizze für G
 
-### 5.1 Konfiguration heute (ohne Release)
+### 5.1 Konfiguration von Hand (Gateway ohne `catalogViews`)
+
+Das ist der Stand vor 5.2. Für statische Engines gilt weiter das Muster aus 5.2 (Datei plus `SET GLOBAL`).
 
 Ungehärtetes Profil (typisch für USER-Engines):
 
@@ -490,40 +497,46 @@ Abfrage:        SELECT … FROM lake.lakehouse.ns.t WHERE … → ganze Query zu
 später:         Tabelle ist aufgelöst → nächstes ATTACH bekommt sie als Tabelle
 ```
 
-### 5.2 Als Produktfunktion
+### 5.2 Als Produktfunktion (umgesetzt)
 
-- **Engine-Image:**
-  - `/usr/local/share/quackmux/catalog-views.sql` legt `quackmux_catalog_views` und `quackmux_authorize_views` an.
-    Danach wählt es die Autorisierungsfunktion passend zur bisherigen:
+Anders als zuerst skizziert, braucht G kein neues Engine-Image und keine Umgebungsvariable: Das Gateway rendert das
+`initSQL` ohnehin selbst (`engine.RenderInitSQL`) und setzt die Teile von G dort hinein.
 
-    ```sql
-    SET GLOBAL quack_authorization_function = CASE current_setting('quack_authorization_function')
-        WHEN 'quack_nop_authorization'    THEN 'quackmux_authorize_views'
-        WHEN 'quackmux_authorize'         THEN 'quackmux_authorize_views_hardened'
-        WHEN 'quackmux_authorize_listing' THEN 'quackmux_authorize_listing_views'
-        ELSE error(concat('catalogViews: unknown quack_authorization_function ',
-                          current_setting('quack_authorization_function')))
-    END;
-    ```
+- **Konfiguration:** `profiles.<name>.catalogViews: true`, auch in `profileDefaults` und über `extends`; Default
+  `false`. Das gerenderte `initSQL` ändert die Pod-Spezifikation, `engine.replaceOnSpecChange` ersetzt die Engines
+  wie bei jeder Änderung des `initSQL`. Helm reicht die Konfiguration unverändert durch, das Schema zählt die Felder
+  der Profile nicht auf.
+- **Gerendertes `initSQL`:**
+  1. die Settings des Profils;
+  2. die Makros aus [internal/engine/catalogviews.sql](../internal/engine/catalogviews.sql):
+     `quackmux_catalog_views`, `quackmux_authorize_views`, `quackmux_authorize_views_hardened`,
+     `quackmux_authorize_listing_views` und ein Platzhalter `quackmux_check` (`CREATE MACRO IF NOT EXISTS`), der mit
+     einer klaren Meldung scheitert, falls `authorize.sql` fehlt. Sie stehen vor dem `initSQL`, also vor jedem `USE`:
+     Der Quack-Server sucht die Funktion in der Default-Datenbank.
+  3. das `initSQL` des Profils. Liest es `authorize.sql`, ersetzt dessen `quackmux_check` den Platzhalter. DuckDB
+     bindet Makro-Rümpfe bei jedem Aufruf neu (geprüft), die gehärteten Varianten rufen dann das echte
+     `quackmux_check` auf.
+  4. die Wahl der Funktion, passend zur bisherigen:
 
-    Geprüft: `SET GLOBAL` mit diesem Ausdruck funktioniert und bricht bei unbekannter Funktion mit der Meldung ab.
-  - Die gehärteten Varianten legt `authorize.sql` an, das dafür zuerst `catalog-views.sql` liest. Grund: DuckDB 2.0
-    bindet Makro-Rümpfe beim `CREATE`, `quackmux_check` muss also existieren.
-- **Entrypoint:** Ist `QUACKMUX_CATALOG_VIEWS=1` gesetzt, liest er `catalog-views.sql` nach dem `initSQL` und vor
-  `quack_serve`. So zählt eine Autorisierungsfunktion, die der `initSQL` gesetzt hat.
-- **Konfiguration:**
-  - `profiles.<name>.catalogViews: true`, auch in `profileDefaults`; Default `false`.
-  - Das Gateway setzt die Umgebungsvariable. Das ändert die Pod-Spezifikation, `engine.replaceOnSpecChange`
-    ersetzt die Engines wie bei jeder Image-Änderung.
-  - Helm-Chart und `values.schema.json` um das Feld ergänzen.
-- **`validate`:**
-  - Warnen bei `catalogViews` zusammen mit `provider: static`: Dort setzt man die Variable selbst.
-  - Warnen, wenn der `initSQL` eine andere `quack_authorization_function` setzt: Der Start würde scheitern.
-  - Die Warnung „Iceberg-`ATTACH` ohne eager“ unterdrücken, wenn `catalogViews` aktiv ist.
-- **Selbsttest des Images** (`selftest.sh`, Fälle wie in `authorize-cases.tsv`):
-  - Die bekannte Tabellenabfrage, auch mit anderen Leerzeichen, wird umgeschrieben. Benutzer-Queries, große Texte
-    und `UNKNOWN` in Spaltennamen bleiben unberührt.
-  - Ein ATTACH des Image-CLI auf eine Engine mit Platzhalter-Tabelle gelingt.
+     ```sql
+     SET GLOBAL quack_authorization_function = CASE current_setting('quack_authorization_function')
+         WHEN 'quack_nop_authorization'    THEN 'quackmux_authorize_views'
+         WHEN 'quackmux_authorize'         THEN 'quackmux_authorize_views_hardened'
+         WHEN 'quackmux_authorize_listing' THEN 'quackmux_authorize_listing_views'
+         -- … die Varianten mit Views bleiben, wie sie sind
+         ELSE error(concat('catalogViews: the init SQL sets quack_authorization_function = ''', …))
+     END;
+     ```
+
+- **`validate`** warnt bei:
+  - `catalogViews` mit `provider: static` (das Gateway startet diese Engines nicht);
+  - `lock_configuration` in `settings` oder `initSQL` (die Wahl der Funktion scheitert, die Engine startet nicht);
+  - einer anderen `quack_authorization_function` im `initSQL`;
+  - einem `postStartSQL`, das die Funktion setzt oder `authorize.sql` liest (es ersetzte die Variante mit Views).
+  - Die Warnung „Iceberg-`ATTACH` ohne eager“ entfällt mit `catalogViews` und nennt die Option sonst als Abhilfe.
+- **Tests:** Klassifizierer und Rendering (`internal/engine`), Warnungen (`internal/config`), Zählung und Begrenzung
+  der Client-Versionen im Gateway (`internal/proxy`). Der Text der Schemaabfrage wird gegen die Aufnahme
+  `internal/wire/testdata/duckdb-v2.0.0/prepare-catalog-request.bin` geprüft.
 
 ### 5.3 Fehlerbehandlung
 
@@ -531,24 +544,29 @@ später:         Tabelle ist aufgelöst → nächstes ATTACH bekommt sie als Tab
 |---|---|
 | Client schickt eine unbekannte Tabellenabfrage (neue Version) | Das Makro gibt sie unverändert zurück: Verhalten wie heute; der Drift-Wächter meldet Version und Text |
 | Makro fehlt oder Fehler im `initSQL` | Die Engine startet nicht (`-bail`), der Fehler steht im Engine-Log und in der Admin-API |
-| eigene `quack_authorization_function` | Start scheitert mit `catalogViews: unknown quack_authorization_function …`; kombinieren wie in 5.1 |
+| eigene `quack_authorization_function` | Start scheitert mit `catalogViews: the init SQL sets quack_authorization_function = '…', which catalog views cannot extend …`; eigene Funktion um `quackmux_catalog_views(sql)` ergänzen wie in 5.1 und `catalogViews` ausschalten |
+| `lock_configuration` in `settings` oder `initSQL` | Start scheitert mit `Cannot change configuration option "quack_authorization_function" - the configuration has been locked`; gehört ins `postStartSQL` |
 | Tabelle lässt sich nicht laden | Sie erscheint als View; eine Abfrage liefert den Fehler von Iceberg (`Table with name … does not exist`, 403 o. ä.) |
 | REST-Katalog nicht erreichbar | Die Katalogabfrage scheitert mit dem Fehler des Katalogs, wie ohne G |
 | Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Ausgeschlossen durch Aufbau (nur `CASE`, `regexp`, Vergleich) und Selbsttest |
 
-Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway. Makros und Einstellung leben in der Engine und
+Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros und Einstellung leben in der Engine und
 überstehen jeden Neustart des Gateways; übernommene Sessions sind nicht betroffen. Der Drift-Wächter zählt pro
 Replik; Alarme summieren über alle.
 
-### 5.4 Drift-Wächter im Gateway
+### 5.4 Drift-Wächter im Gateway (umgesetzt)
 
-- **Wo:** An der Stelle, an der das Gateway PREPARE-Requests schon für Audit und Zeitlimit liest
-  (`internal/proxy/proxy.go`). Für `query_uuid {0,0}` normalisiert es den SQL-Text (Leerzeichen) und vergleicht ihn
-  mit den bekannten Texten. Die bekannten Texte stehen einmal im Go-Code; ein Test prüft, dass `catalog-views.sql`
-  denselben Text enthält.
-- **Metrik:** `quackmux_catalog_queries_total{kind="schemas|tables|unknown", client_version}`.
-- **Log:** Für `unknown` einmal pro Client-Version ein Eintrag mit den ersten 200 Zeichen.
-- **Alarm:** `unknown > 0` auf Profilen mit `catalogViews`. Der Text geht dann in `catalog-views.sql` ein.
+- **Wo:** `internal/proxy/catalogviews.go`, aufgerufen an der Stelle, an der das Gateway PREPARE-Requests schon für
+  Audit und Zeitlimit liest. Nur auf Profilen mit `catalogViews` und nur für `query_uuid {0,0}`.
+- **Erkennung:** `engine.ClassifyCatalogQuery` normalisiert die Leerzeichen und vergleicht mit den bekannten Texten
+  (`schemas`, `tables`). Ein Text, der `duckdb_schemas(`, `duckdb_tables(` oder `duckdb_views(` aufruft und keinem
+  bekannten gleicht, ist `unknown`; alles andere (`BEGIN`, DDL des Clients) zählt nicht. Ein Test prüft, dass
+  `catalogviews.sql` denselben Tabellentext enthält.
+- **Metrik:** `quackmux_catalog_queries_total{profile,kind,client_version}`; höchstens 32 Client-Versionen, der Rest
+  unter `other`.
+- **Log:** Für `unknown` einmal pro Client-Version eine Warnung mit bis zu 300 Zeichen des Textes (redigiert, wenn
+  er nach Credentials aussieht).
+- **Alarm:** `kind="unknown"` > 0. Der Text geht dann in `catalogviews.sql` und den Klassifizierer ein.
 - **Später:** Der Wächter kann zur Option E′ ausgebaut werden, falls G auf der Engine einmal nicht reicht.
 
 ## 6. Testplan (ohne Cloud)
@@ -582,7 +600,7 @@ Compose-Szenario `n` deckt T1 bis T9 ab, kind-Szenario `k13` die Fälle mit Pods
 | T7 | Gehärtete Engine (`authorize.sql`, gehärtete Variante von G, `postStartSQL`) | Katalog umgeschrieben; `ATTACH`, `quackmux_*` und `getenv` weiter abgelehnt; das Listing des Gateways geht durch |
 | T8 | Clients 2.0.0 und 2.0.1; dazu ein Client, der eine veränderte Tabellenabfrage schickt (Roh-Quack-Client aus `internal/quacktest`) | Beide Versionen erkannt; der veränderte Text bleibt unverändert, der Drift-Wächter zählt `unknown` mit der Version |
 | T9 | Leistung: 20 Namespaces × 50 Tabellen (Seed-Skript), Quack-`ATTACH` mit G gegen eager vorgewärmt | Zeiten und REST-Aufrufe wie in 1.3 (relativ) |
-| T10 | `catalogViews` mit einer eigenen Autorisierungsfunktion im `initSQL` | Engine startet nicht, Meldung `catalogViews: unknown quack_authorization_function …`; `validate` warnt vorab |
+| T10 | `catalogViews` mit einer eigenen Autorisierungsfunktion im `initSQL` | Engine startet nicht, Meldung `catalogViews: the init SQL sets quack_authorization_function = '…'`; `validate` warnt vorab |
 | T11 (kind) | Profil mit `catalogViews` und lazy `ATTACH` im `initSQL`; zwei Sessions desselben Benutzers; dann `kubectl rollout restart` des Gateways bzw. HA-Übernahme (`ha.sh`); dann eine dritte Session | Alle Sessions hängen an und fragen ab; nach der Übernahme werden Sessions übernommen, und ein neues `ATTACH` gelingt |
 | T12 (Unit) | Go-Tests des Drift-Klassifizierers mit den Aufnahmen in `internal/wire/testdata/duckdb-v2.0.0` (`prepare-catalog-request.bin`) und neuen Aufnahmen der Tabellenabfrage von 2.0.0 und 2.0.1 | Schemas- und Tabellenabfrage erkannt, andere `{0,0}`-PREPAREs (`quack_active_connections`) nicht |
 
@@ -661,3 +679,18 @@ Englischer Text für das Issue:
   |---|---|---|---|---|
   | DuckDB 2.0.0 | `f96420ed46` | `4c0c0874c4` | `77392a7207` | `345c3f4e82` |
   | DuckDB 2.0.1 | `3bc63c01f8` | `f979b5b28a` | `f71cfdb4bf` | `4176191c96` |
+
+### Prüfung der Umsetzung mit dem Gateway
+
+Das gebaute Gateway (`quackmux serve`, Provider `process`, Engine-CLI DuckDB 2.0.0, sonst wie oben; Seed 3
+Namespaces × 5 Tabellen), Clients DuckDB 2.0.0 und 2.0.1:
+
+| Fall | Ohne `catalogViews` | Mit `catalogViews` |
+|---|---|---|
+| Session 1 hängt per `CONNECT` lazy an und bleibt offen; parallele Sessions hängen per Quack an | `Failed to bind remote table … UNKNOWN` | beide Clients hängen in etwa 0,1 s an; aufgelöste Tabelle `BASE TABLE`, die übrigen 14 `VIEW` |
+| Abfragen über die Views: `count(*)`, `WHERE id = 7`, `sum`, `DESCRIBE`, `INSERT … VALUES` | – | funktionieren; Session 1 bleibt nutzbar |
+| Eigenes Neuladen: `CREATE TABLE lake.main.x AS …`, danach Zugriff auf `lake.…` | Binder-Fehler | funktioniert, auch ein weiterer Upload per CTAS |
+| Gehärtet: `authorize.sql` im `initSQL`, Iceberg-URLs in `allowed_directories`, Härtung im `postStartSQL` | – | wie oben; `getenv` und `ATTACH` weiter abgelehnt |
+| `images/engine/authorize-test.sh` gegen die gehärtete Engine, mit `quackmux_authorize` und mit `quackmux_authorize_listing` | 225 von 226 | 225 von 226; derselbe Fall (`c16`, `FROM _`) scheitert auch ohne `catalogViews`, weil die CLI beim `process`-Provider kein letztes Ergebnis hält |
+| `lock_configuration` im `initSQL` | – | Engine startet nicht (`… the configuration has been locked`), der Client sieht den Fehler; `validate` warnt |
+| Metrik nach den Läufen | – | `kind="schemas"` und `"tables"` je Client-Version (2.0.0: 2, ATTACH und Neuladen nach DDL; 2.0.1: 1), kein `unknown` |
