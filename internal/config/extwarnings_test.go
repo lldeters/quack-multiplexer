@@ -94,7 +94,7 @@ func TestExtensionWarningsOnlyForKubernetes(t *testing.T) {
 func TestStockEngineImage(t *testing.T) {
 	for image, stock := range map[string]bool{
 		DefaultEngineImage:                                     true,
-		"ghcr.io/lldeters/duckdb-engine:2.0.0":                 true,
+		"ghcr.io/example/duckdb-engine:2.0.0":                  true,
 		"quackmux/duckdb-engine:2.0.0":                         true,
 		"duckdb-engine:2.0.0":                                  true,
 		"registry.example.com/duckdb-engine:2.0.0-1.2.3":       true,
