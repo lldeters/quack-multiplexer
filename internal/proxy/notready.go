@@ -29,17 +29,25 @@ func (g *Gateway) refuseNotReady(w http.ResponseWriter, r *http.Request, why str
 	outcome := "not_ready"
 	if why == ReasonNotLeader {
 		outcome = "not_leader"
-		g.warnNotLeader(r)
+		g.warnNotLeader(r, false)
 	}
 	g.count(wire.TypeInvalid, outcome, start)
 }
 
 // warnNotLeader logs, at most once per notLeaderWarnInterval, that a Quack
-// request reached a replica that does not lead.
-func (g *Gateway) warnNotLeader(r *http.Request) {
+// request reached a replica that does not lead; relayed says whether the
+// replica relays such requests to the leader (hold.go) or refuses them.
+func (g *Gateway) warnNotLeader(r *http.Request, relayed bool) {
 	now := time.Now().UnixNano()
 	last := g.notLeaderWarned.Load()
 	if now-last < int64(notLeaderWarnInterval) || !g.notLeaderWarned.CompareAndSwap(last, now) {
+		return
+	}
+	if relayed {
+		g.log.Warn("Quack requests reach this replica, although it does not lead; it relays them to the leader "+
+			"(quackmux_requests_total{outcome=\"relayed\"}), which costs a hop: with leader election every Service that routes "+
+			"Quack traffic to the gateway should select the label quackmux.io/leader=true",
+			"remote", r.RemoteAddr)
 		return
 	}
 	g.log.Warn("Quack requests reach this replica, although it does not lead (quackmux_requests_total{outcome=\"not_leader\"}); "+

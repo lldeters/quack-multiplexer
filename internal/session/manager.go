@@ -394,6 +394,28 @@ func (m *Manager) Resolve(connID string) (*Session, *Closed, error) {
 	return m.adopt(route)
 }
 
+// Peek opens a connection id without adopting its session: it returns the
+// user sealed into the id and, if this process knows the session, the open
+// session or how it closed (both nil otherwise). A gateway that hands over
+// answers the heartbeats of the sessions it knows, and relays the rest to
+// its successor with the user for the buffer budget. err is ErrInvalidID
+// for an id that no configured key sealed.
+func (m *Manager) Peek(connID string) (user string, s *Session, closed *Closed, err error) {
+	route, err := m.sealer.Open(connID)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	m.mu.RLock()
+	s = m.sessions[route.SessionID]
+	t, dead := m.tombstones[route.SessionID]
+	m.mu.RUnlock()
+	if s == nil && dead {
+		c := t.Closed
+		closed = &c
+	}
+	return route.User, s, closed, nil
+}
+
 func (m *Manager) adopt(route Route) (*Session, *Closed, error) {
 	engineID, known := m.engines.IDByUID(route.EngineUID)
 	if !known {

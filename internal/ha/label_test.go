@@ -340,6 +340,65 @@ func TestLabelerFollowsWant(t *testing.T) {
 	}
 }
 
+// Hold keeps the label as it is while Want is false: a leader that hands
+// over keeps it until its successor serves, through resyncs and a removal
+// by someone else (it never sets it again), and Close removes it.
+func TestLabelerHold(t *testing.T) {
+	client := fake.NewSimpleClientset(gatewayPod(testPod, false))
+	var want, hold atomic.Bool
+	l := newLabeler(t, client, &want, nil)
+	l.hold = hold.Load
+	l.resync = 20 * time.Millisecond
+	var patches atomic.Int32
+	client.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		patches.Add(1)
+		return false, nil, nil
+	})
+	runLabeler(t, l)
+	want.Store(true)
+	l.Kick()
+	waitFor(t, "the label to be set", func() bool { return labelled(t, client, testPod) })
+
+	// Handing over: serving ends, the label stays (no removal, no resync).
+	hold.Store(true)
+	want.Store(false)
+	l.Kick()
+	time.Sleep(50 * time.Millisecond)
+	before := patches.Load()
+	time.Sleep(100 * time.Millisecond) // five resync periods
+	if !labelled(t, client, testPod) || patches.Load() != before {
+		t.Fatalf("held label: labelled %v, %d patches while held", labelled(t, client, testPod), patches.Load()-before)
+	}
+	// Removed by someone else (a new leader's RemoveStale): not set again.
+	p := getPod(t, client, testPod)
+	delete(p.Labels, LeaderLabel)
+	delete(p.Annotations, DeletionCostAnnotation)
+	if _, err := client.CoreV1().Pods(testNamespace).Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	l.Kick()
+	time.Sleep(100 * time.Millisecond)
+	if labelled(t, client, testPod) {
+		t.Fatal("a held label that someone else removed was set again")
+	}
+
+	// Close removes the label although Hold still reports true.
+	want.Store(true)
+	l.Kick()
+	waitFor(t, "the label to be set again", func() bool { return labelled(t, client, testPod) })
+	want.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	if err := l.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	l.Kick()
+	time.Sleep(50 * time.Millisecond)
+	if labelled(t, client, testPod) || !l.Absent() {
+		t.Fatal("the label survived Close while held")
+	}
+}
+
 // Absent is false until a removal is confirmed.
 func TestLabelerAbsentNeedsConfirmation(t *testing.T) {
 	client := fake.NewSimpleClientset(gatewayPod(testPod, true))

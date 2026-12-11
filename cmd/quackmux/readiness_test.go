@@ -16,6 +16,7 @@ func (f fakeLeadership) Fresh() bool        { return f.fresh }
 // state is one combination of what readiness looks at.
 type state struct {
 	stopping, leading, started, synced bool
+	holding                            bool            // handing over (needs ha)
 	ha                                 *fakeLeadership // nil: no leader election
 }
 
@@ -27,6 +28,8 @@ func (s state) readiness(t *testing.T, standbyAsked *bool) *readiness {
 	r.leading.Store(s.leading)
 	r.started.Store(s.started)
 	if s.ha != nil {
+		r.holding = new(atomic.Bool)
+		r.holding.Store(s.holding)
 		r.elector = *s.ha
 		r.standby = func() (bool, string) { *standbyAsked = true; return true, "" }
 	}
@@ -66,6 +69,13 @@ func TestReadiness(t *testing.T) {
 			servingWhy: ha.ReasonSteppingDown, readyWhy: ha.ReasonSteppingDown},
 		{name: "leader that shuts down", s: state{ha: leader, leading: true, started: true, synced: true, stopping: true},
 			servingWhy: "shutting down", readyWhy: "shutting down"},
+		// A leader that hands over stays ready until its successor serves
+		// (make-before-break), also after it released the lease; it does
+		// not serve, and requests are held and relayed.
+		{name: "leader that hands over", s: state{ha: leader, leading: true, started: true, synced: true, stopping: true, holding: true},
+			servingWhy: reasonHandingOver, ready: true},
+		{name: "former leader that hands over", s: state{ha: follower, started: true, synced: true, stopping: true, holding: true},
+			servingWhy: reasonHandingOver, ready: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked bool

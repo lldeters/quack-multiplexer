@@ -117,6 +117,13 @@ type LabelerOptions struct {
 	// include the freshness of the lease (a leader that resumed after a
 	// freeze must not label its pod). Required.
 	Want func() bool
+	// Hold, if set, keeps the label as it is while it reports true and Want
+	// does not: Run neither sets nor removes it. A leader that shuts down
+	// holds its label until its successor serves (make-before-break): its
+	// terminating pod stays the endpoint that the Service falls back to
+	// while no ready pod carries the label. Hold never sets a label that is
+	// absent, and Close removes it regardless.
+	Hold func() bool
 	// Log receives label changes and API errors; nil discards them.
 	Log *slog.Logger
 	// Metrics, if set, gets LeaderLabel and LeaderLabelUpdates registered
@@ -139,6 +146,7 @@ type Labeler struct {
 	ns     string
 	pod    string
 	want   func() bool
+	hold   func() bool
 	log    *slog.Logger
 	met    *metrics.Metrics
 
@@ -177,7 +185,7 @@ func NewLabeler(o LabelerOptions) (*Labeler, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	l := &Labeler{
-		client: o.Client, ns: ns, pod: pod, want: o.Want, met: o.Metrics,
+		client: o.Client, ns: ns, pod: pod, want: o.Want, hold: o.Hold, met: o.Metrics,
 		log:  log.With("component", "ha", "pod", ns+"/"+pod, "label", LeaderLabel),
 		poll: labelPoll, resync: labelResync, requestTimeout: labelRequestTimeout,
 		minBackoff: labelMinBackoff, maxBackoff: labelMaxBackoff,
@@ -298,6 +306,10 @@ func (l *Labeler) Run(ctx context.Context) {
 		l.mu.Unlock()
 		wait := l.poll
 		mismatch := (want && state != labelPresent) || (!want && state != labelAbsent)
+		if !want && l.holding() {
+			// Keep the label as it is (see LabelerOptions.Hold).
+			mismatch, written = false, time.Now()
+		}
 		if mismatch || time.Since(written) >= l.resync {
 			if err := l.apply(ctx, want); err != nil {
 				if ctx.Err() != nil {
@@ -384,6 +396,15 @@ func (l *Labeler) RemoveStale(ctx context.Context, pod string, fresh func() bool
 		}
 		backoff = min(2*backoff, l.maxBackoff)
 	}
+}
+
+// holding reports whether the label is held as it is (LabelerOptions.Hold);
+// never after Close.
+func (l *Labeler) holding() bool {
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	return !closed && l.hold != nil && l.hold()
 }
 
 // desired reports whether the own pod should carry the label now.

@@ -17,6 +17,9 @@ const (
 	// serving gateway; the client got an ERROR_RESPONSE instead (or, when
 	// the answer broke off midway, a cut-off response).
 	OutcomeRelayFailed = "relay_failed"
+	// OutcomeHeldTimeout: no gateway replica served within ha.handoverTimeout
+	// while the request was held; it did not run.
+	OutcomeHeldTimeout = "held_timeout"
 )
 
 // Metrics holds all collectors. Every component gets the same instance;
@@ -66,6 +69,10 @@ type Metrics struct {
 	// that serves took (waits and retries included), by result (package
 	// proxy, relay.go).
 	RelaySeconds *prometheus.HistogramVec
+	// HoldSeconds is how long a request waited for a gateway replica to
+	// serve before it was relayed or served here, by result (package proxy,
+	// hold.go).
+	HoldSeconds *prometheus.HistogramVec
 }
 
 // New creates all collectors and registers them on a fresh registry (those
@@ -131,6 +138,13 @@ func New() *Metrics {
 				"nowhere and was answered locally; client_gone, client_error: the client left or broke off its request).",
 			Buckets: prometheus.ExponentialBuckets(0.001, 4, 10),
 		}, []string{"result"}),
+		HoldSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "quackmux_hold_seconds",
+			Help: "Time a Quack request waited on a gateway replica that does not serve (a follower, a leader that starts or hands " +
+				"over) until a replica served, by result (relayed: it went to the replica that serves; local: this replica " +
+				"served it; timeout: none served within ha.handoverTimeout; client_gone: the client left).",
+			Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30},
+		}, []string{"result"}),
 		Bytes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_bytes_total", Help: "Proxied body bytes by direction (in=client->engine, out=engine->client).",
 		}, []string{"direction"}),
@@ -162,7 +176,7 @@ func New() *Metrics {
 	r.MustRegister(m.OrphanSweeps, m.OrphansClosed)
 	r.MustRegister(m.SessionsOpen, m.SessionsOpened, m.SessionsClosed, m.ConnectFailures, m.AuthFailures,
 		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.EngineResets, m.EngineDeadlineRenewals,
-		m.EngineDeadlineMinRemaining, m.Requests, m.RequestSeconds, m.RelaySeconds,
+		m.EngineDeadlineMinRemaining, m.Requests, m.RequestSeconds, m.RelaySeconds, m.HoldSeconds,
 		m.Bytes, m.InFlight, m.IsLeader, m.QueryTimeouts)
 	return m
 }

@@ -100,6 +100,11 @@ type Gateway struct {
 	// invalid relay headers and peer certificates (UnixNano).
 	relayHeaderWarned atomic.Int64
 	relayPinWarned    atomic.Int64
+
+	// peer, holdTimeout and mayHold: see Options.Peer (hold.go).
+	peer        func() (string, bool)
+	holdTimeout time.Duration
+	mayHold     func() bool
 }
 
 // Options wires a Gateway.
@@ -135,6 +140,19 @@ type Options struct {
 	// accepted too, so that replicas relay to each other throughout a
 	// rotation of the session key.
 	PreviousSessionKeys [][]byte
+	// Peer, if set, returns the address (host:port) of the gateway replica
+	// that serves now, or false while none other does (with leader
+	// election: the leader, ha.PeerFinder). A request that this replica
+	// cannot serve (Ready) is then held until a replica serves, at most
+	// HoldTimeout, and relayed to it or served here (hold.go). Without Peer,
+	// or without a session key (no relay), it is refused at once.
+	Peer func() (addr string, ok bool)
+	// HoldTimeout bounds the hold (ha.handoverTimeout).
+	HoldTimeout time.Duration
+	// MayHold, if set, reports whether requests may still be held: a leader
+	// that hands over and found no successor in time refuses the requests
+	// it holds and every new one at once.
+	MayHold func() bool
 }
 
 // New creates the gateway handler.
@@ -144,6 +162,7 @@ func New(o Options) *Gateway {
 		cfg: o.Config, auth: o.Auth, engines: o.Engines, sessions: o.Sessions, up: o.Upstream,
 		log: o.Log.With("component", "proxy"), met: o.Metrics, now: time.Now, ready: o.Ready, fence: o.Fence,
 		buffers: newBufferBudget(uc.BufferBudgetBytes, uc.MaxBufferedBytesPerUser),
+		peer:    o.Peer, holdTimeout: o.HoldTimeout, mayHold: o.MayHold,
 	}
 	g.abortCtx, g.abort = context.WithCancel(context.Background())
 	if o.Config.Audit.Enabled {
@@ -265,6 +284,11 @@ func (g *Gateway) handleQuack(w http.ResponseWriter, r *http.Request) {
 		defer g.met.InFlight.Dec()
 	}
 	if ok, why := g.ready(); !ok {
+		if g.mayRelay(r) {
+			t, outcome := g.holdQuack(w, r, why, start)
+			g.count(t, outcome, start)
+			return
+		}
 		g.refuseNotReady(w, r, why, start)
 		return
 	}
@@ -439,6 +463,18 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 			// one that is still starting. Like a leader that steps down
 			// (refuseNotReady), it counts as "not_ready": "not_leader" is
 			// the alarm for traffic that reaches a follower.
+			if g.mayRelay(r) {
+				// The gateway that serves next takes the handshake: it
+				// finds the engine, also one that is still starting.
+				outcome, err := g.Relay(w, r, RelayRequest{Peer: g.peer, Message: body, Type: wire.TypeConnectionRequest,
+					Deadline: g.now().Add(g.holdTimeout)})
+				if err == nil {
+					g.log.Info("handshake relayed to the gateway that serves now: this gateway may no longer start engines (handover or shutdown)",
+						"user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr, "outcome", outcome)
+					return outcome
+				}
+				g.log.Info("could not relay a handshake to the gateway that serves", "user", id.User, "remote", r.RemoteAddr, "err", err)
+			}
 			g.log.Info("connection refused: this gateway may no longer start engines (handover or shutdown)",
 				"user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr)
 			return g.connectFailed(w, "not_ready", connectNotLeaderMessage, wire.ExceptionConnection)

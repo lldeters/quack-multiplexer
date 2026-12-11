@@ -395,6 +395,9 @@ func cmdServe(args []string) error {
 	var started atomic.Bool
 	// serving reports whether this process serves Quack requests, ready
 	// whether its pod is ready (see readiness).
+	// holding and gaveUp follow the handover of a leader that shuts down
+	// (see handover).
+	var holding, gaveUp atomic.Bool
 	rd := &readiness{stopping: &stopping, leading: &leading, started: &started, synced: engines.Synced}
 	if elector != nil {
 		rd.elector = elector
@@ -405,6 +408,7 @@ func cmdServe(args []string) error {
 		labeler, err = ha.NewLabeler(ha.LabelerOptions{
 			Client: kube, Namespace: podNamespace, Pod: podName, Log: log, Metrics: met,
 			Want: func() bool { ok, _ := serving(); return ok },
+			Hold: holding.Load,
 		})
 		if err != nil {
 			return err
@@ -420,8 +424,35 @@ func cmdServe(args []string) error {
 	if elector != nil {
 		fence = elector.Fresh // the query time limit cancels queries on engines
 	}
+	// With leader election, a replica that does not serve holds the Quack
+	// requests that reach it until one serves, and relays them there (proxy,
+	// hold.go): the peer finder names the replica that serves.
+	var peers *ha.PeerFinder
+	var peer func() (string, bool)
+	if elector != nil {
+		rd.holding = &holding
+		port, err := ha.ListenPort(cfg.Server.Listen)
+		if err != nil {
+			return fmt.Errorf("server.listen: %w", err)
+		}
+		po := elector.PeerOptions()
+		po.PodNamespace, po.Port, po.Log = podNamespace, port, log
+		if peers, err = ha.NewPeerFinder(po); err != nil {
+			return err
+		}
+		peer = func() (string, bool) {
+			ctx, cancel := context.WithTimeout(context.Background(), ha.DefaultPeerRequestTimeout)
+			defer cancel()
+			p, ok, err := peers.Current(ctx)
+			if err != nil || !ok {
+				return "", false
+			}
+			return p.Addr, true
+		}
+	}
 	gw := proxy.New(proxy.Options{Config: cfg, Auth: authn, Engines: engines, Sessions: sessions, Upstream: up, Log: log, Metrics: met,
-		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys})
+		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys,
+		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() }})
 
 	adminToken, err := readTokenFile(cfg.Admin.TokenFile)
 	if err != nil {
@@ -562,23 +593,35 @@ func cmdServe(args []string) error {
 	// Graceful shutdown: deregister, accept nothing new, let the requests in
 	// flight finish, then end. Engines keep running; sessions are adopted by
 	// the next gateway process.
+	if elector != nil && started.Load() {
+		// A leader that served holds on to its label and its readiness until
+		// its successor serves (see handover); set before serving ends, so
+		// that the labeler never sees a moment without either.
+		holding.Store(true)
+	}
 	stopping.Store(true)
 	if elector != nil {
-		// Take the pod out of the Service at once (by its label, without
-		// waiting for the readiness probe), hand the lease over and keep
-		// answering until kube-proxy has caught up (see handover). The
-		// background work ends with the leadership (and is fenced by its
-		// freshness anyway), except the session keep-alives of the requests
-		// that still drain (reapCtx). Handshakes that wait for an engine to
-		// start give up at the release (engine.ErrNotLeader). The handover is
-		// bounded by its own timeouts (label removal, release,
-		// ha.deregistrationDelay); the grace period of the pod covers it with
-		// ha.handoverTimeout and the delay.
+		// Make before break (see handover): hand the lease over at once,
+		// keep the pod an endpoint of the Service and hold and relay the
+		// requests until the successor serves, then take the pod out of the
+		// Service by its label and keep relaying until kube-proxy has caught
+		// up. The background work ends with the leadership (and is fenced by
+		// its freshness anyway), except the session keep-alives of the
+		// requests that still drain (reapCtx). Handshakes that wait for an
+		// engine to start give up at the release (engine.ErrNotLeader) and
+		// are relayed to the successor. The handover is bounded by
+		// ha.handoverTimeout and ha.deregistrationDelay (plus the label
+		// removal and the release); the grace period of the pod covers it.
 		handover{
 			keepAlives: quackSrv.SetKeepAlivesEnabled,
 			unlabel:    labeler.Close, unlabelTimeout: labelCloseTimeout,
 			release: cancelRun, released: electorDone, releaseTimeout: cfg.HA.RenewDeadline.Duration + time.Second,
-			served: started.Load, delay: cfg.HA.DeregistrationDelay.Duration, log: log,
+			served: started.Load, hold: &holding, gaveUp: &gaveUp,
+			successor: func(ctx context.Context) (string, error) {
+				p, err := peers.WaitForLeader(ctx)
+				return p.Addr, err
+			},
+			timeout: cfg.HA.HandoverTimeout.Duration, delay: cfg.HA.DeregistrationDelay.Duration, log: log,
 		}.run(context.Background())
 	}
 	// Close the listeners and drain: server.drainTimeout counts from the
