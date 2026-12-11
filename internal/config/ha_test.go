@@ -110,3 +110,60 @@ func TestHandoverTimeout(t *testing.T) {
 		}
 	}
 }
+
+// With leader election, an ha.handoverTimeout shorter than 2.2 x
+// ha.retryPeriod + 3s is warned about: a follower takes a released lease
+// over only at its next attempt, up to 2.2 x ha.retryPeriod later, and the
+// leader that hands over gives up after ha.handoverTimeout.
+func TestHandoverTimeoutWarning(t *testing.T) {
+	const short = "ha.handoverTimeout ("
+	for _, tc := range []struct {
+		name, ha string
+		want     []string // substrings; nil for no warning
+	}{
+		{"defaults: 20s for 7.4s", "enabled: true", nil},
+		{"at the bound", "enabled: true, handoverTimeout: 7.4s", nil},
+		{"below the bound", "enabled: true, handoverTimeout: 7s", []string{
+			"ha.handoverTimeout (7s) is shorter than 2.2 x ha.retryPeriod (2s) + 3s = 7.4s",
+			"handovers often give up", "outcome held_timeout", "raise ha.handoverTimeout to at least 7.4s or shorten ha.retryPeriod",
+			"ha.retryPeriod above about 12.2s never fits"}},
+		{"tiny", "enabled: true, handoverTimeout: 1ms", []string{"ha.handoverTimeout (1ms) is shorter"}},
+		{"slow election", "enabled: true, leaseDuration: 60s, renewDeadline: 40s, retryPeriod: 15s", []string{
+			"ha.handoverTimeout (20s) is shorter than 2.2 x ha.retryPeriod (15s) + 3s = 36s",
+			"shorten ha.retryPeriod (with ha.renewDeadline and ha.leaseDuration)", "below 30s"}},
+		{"slow election, longest timeout", "enabled: true, leaseDuration: 60s, renewDeadline: 40s, retryPeriod: 13s, handoverTimeout: 29s",
+			[]string{"= 31.6s", "shorten ha.retryPeriod"}},
+		{"slower election that fits", "enabled: true, leaseDuration: 60s, renewDeadline: 40s, retryPeriod: 12s, handoverTimeout: 29.4s", nil},
+		{"without leader election", "handoverTimeout: 1s, retryPeriod: 15s", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse(haConfig("", tc.ha))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, w := range c.Warnings() {
+				if strings.HasPrefix(w, short) {
+					got = append(got, w)
+				}
+			}
+			if tc.want == nil {
+				if len(got) != 0 {
+					t.Fatalf("unexpected warning %q", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("want one warning about ha.handoverTimeout, got %q", got)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got[0], w) {
+					t.Errorf("no %q in %q", w, got[0])
+				}
+			}
+			if strings.Contains(got[0], "raise ha.handoverTimeout") && strings.Contains(got[0], "shorten ha.retryPeriod (with") {
+				t.Errorf("both remedies in %q", got[0])
+			}
+		})
+	}
+}

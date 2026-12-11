@@ -73,6 +73,7 @@ func newHandoverWith(r *handoverRun, served bool, delay, unlabelFor time.Duratio
 		released:       released,
 		releaseTimeout: 300 * time.Millisecond,
 		served:         func() bool { return served },
+		holdOn:         served,
 		hold:           &hold,
 		gaveUp:         &gaveUp,
 		successor: func(ctx context.Context) (string, error) {
@@ -167,6 +168,51 @@ func TestHandoverDelayIncludesTheRelease(t *testing.T) {
 	r.record("closing")
 	if d := r.at["closing"].Sub(r.at["unlabelled"]); d < h.delay || d > h.delay+150*time.Millisecond {
 		t.Fatalf("closes %s after the label removal, want about %s", d, h.delay)
+	}
+}
+
+// A leader that lost its lease (or ends with another fatal error) does not
+// hold on: its readiness stays false and its label goes at once. It still
+// waits for its successor and keeps the listener open for the delay, so
+// that the proxy relays the requests that reach it.
+func TestHandoverAfterLostLease(t *testing.T) {
+	r := &handoverRun{at: map[string]time.Time{}}
+	h := newHandoverWith(r, true, 200*time.Millisecond, 0, nil, 20*time.Millisecond, 100*time.Millisecond)
+	h.holdOn = false
+	h.run(context.Background())
+	r.record("closing")
+	want := "release hold=false released successor? hold=false successor serves keepalives=false hold=false unlabelled closing"
+	if got := r.order(); got != want {
+		t.Fatalf("order %q, want %q", got, want)
+	}
+	if h.hold.Load() || h.gaveUp.Load() {
+		t.Fatalf("after the handover: hold %v, gaveUp %v", h.hold.Load(), h.gaveUp.Load())
+	}
+	if d := r.at["closing"].Sub(r.at["unlabelled"]); d < h.delay {
+		t.Fatalf("the listener closes %s after the label removal, want at least the delay %s", d, h.delay)
+	}
+}
+
+// The wait for the release counts towards ha.handoverTimeout: with a
+// release timeout longer than the handover timeout (ha.renewDeadline + 1s
+// above ha.handoverTimeout) and an election that does not end, the
+// handover still gives up at ha.handoverTimeout, so that the shutdown stays
+// within its budget (config.ShutdownBudget).
+func TestHandoverReleaseWaitIsBoundedByTheTimeout(t *testing.T) {
+	r := &handoverRun{at: map[string]time.Time{}}
+	h := newHandoverWith(r, true, 0, 0, nil, -1, -1)
+	h.releaseTimeout = time.Hour
+	h.timeout = 200 * time.Millisecond
+	start := time.Now()
+	h.run(context.Background())
+	if d := time.Since(start); d < h.timeout || d > h.timeout+200*time.Millisecond {
+		t.Fatalf("the handover took %s, want about ha.handoverTimeout %s", d, h.timeout)
+	}
+	if !h.gaveUp.Load() {
+		t.Fatal("no successor within ha.handoverTimeout, but gaveUp is not set")
+	}
+	if !strings.Contains(r.logs.String(), "did not stop in time") {
+		t.Errorf("not logged:\n%s", r.logs.String())
 	}
 }
 

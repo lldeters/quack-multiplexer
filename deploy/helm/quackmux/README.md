@@ -93,7 +93,7 @@ zurück.
 | `resources` | Requests 250m/512 MiB, Limits 2 CPU/2 GiB | wie `base` |
 | `readinessProbe`, `livenessProbe` | wie `base` | |
 | `podSecurityContext`, `securityContext` | wie `base` (Pod Security `restricted`) | |
-| `terminationGracePeriodSeconds` | `null`: berechnet, 45, mit `ha.enabled` 578 | Ohne Wert rechnet das Chart `server.drainTimeout` + 15 s, mit `ha.enabled` `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` + 15 s, aus der Konfiguration samt `config`. Einen gesetzten Wert, der nicht größer ist als diese Summe ohne die 15 s, lehnt das Chart ab: Das Kubelet beendete das Gateway sonst, bevor es jeden gelesenen Request beantwortet hat. Über 600 s warnen die NOTES: Der Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s |
+| `terminationGracePeriodSeconds` | `null`: berechnet, 45, mit `ha.enabled` 580 | Ohne Wert rechnet das Chart `server.drainTimeout` + 15 s, mit `ha.enabled` `ha.handoverTimeout` + 2 s (Entfernen des Leader-Labels) + `ha.deregistrationDelay` + `server.drainTimeout` + 15 s, aus der Konfiguration samt `config`. Einen gesetzten Wert, der nicht größer ist als diese Summe ohne die 15 s, lehnt das Chart ab: Das Kubelet beendete das Gateway sonst, bevor es jeden gelesenen Request beantwortet hat. Über 600 s warnen die NOTES: Der Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s |
 | `podAnnotations`, `podLabels` | `prometheus.io/*`, keine | am Pod-Template |
 | `extraEnv`, `extraVolumes`, `extraVolumeMounts` | keine | etwa ein TLS-Zertifikat für `server.tls` (Beispiel in `values.yaml`) |
 | `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | keine; mit `ha.enabled` eine bevorzugte `podAntiAffinity` | Scheduling des Gateways (nicht der Engines: die stehen im Profil). Die `podAntiAffinity` von `ha.enabled` bleibt neben anderen Regeln wie einer `nodeAffinity`; `affinity.podAntiAffinity` ersetzt sie, `{}` schaltet sie ab |
@@ -263,10 +263,13 @@ das der empfohlene Weg: Nur mit HA lässt sich das Gateway ohne Unterbrechung er
   leitet er sie an ihn weiter, entfernt sein Label, leitet noch `ha.deregistrationDelay` (3 s) lang weiter und
   lässt seine laufenden Requests danach bis zu `server.drainTimeout` auslaufen (mit HA Default 9 min). Clients
   merken nur eine kurze Verzögerung; das setzt kube-proxy ab Kubernetes 1.28 voraus (die verlangte 1.30 deckt das
-  ab). Die Grace-Period berechnet das Chart aus diesen drei Werten (`terminationGracePeriodSeconds`, siehe
-  [Werte](#werte)); wer `config.server.drainTimeout`, `config.ha.handoverTimeout` oder
-  `config.ha.deregistrationDelay` ändert, braucht sonst nichts anzupassen. Die Replikas leiten über die Pod-IP auf
-  dem Quack-Port weiter; eine eigene NetworkPolicy (`networkPolicy.enabled=false`) muss das zulassen.
+  ab). Die Grace-Period berechnet das Chart aus diesen drei Werten und den 2 s für das Entfernen des Labels
+  (`terminationGracePeriodSeconds`, siehe [Werte](#werte)); wer `config.server.drainTimeout`,
+  `config.ha.handoverTimeout` oder `config.ha.deregistrationDelay` ändert, braucht sonst nichts anzupassen.
+  `config.ha.handoverTimeout` sollte mindestens `2,2 × ha.retryPeriod` + 3 s betragen (mit den Defaults 7,4 s),
+  sonst gibt die Übergabe oft auf, bevor der Nachfolger bedient; `quackmux validate` warnt dann. Die Replikas
+  leiten über die Pod-IP auf dem Quack-Port weiter; eine eigene NetworkPolicy (`networkPolicy.enabled=false`) muss
+  das zulassen.
 
 * **Umstieg eines laufenden Releases:** zuerst das einzelne Gateway stoppen und warten, bis sein Pod weg ist,
   damit nie ein Gateway ohne Leader-Election neben einem Leader läuft. `helm install` und `helm upgrade` prüfen
@@ -309,7 +312,9 @@ Charts bis 0.2.x hatten `terminationGracePeriodSeconds: 45` als Default und kann
 `server.shutdownTimeout`, `ha.handoverTimeout` gar nicht.
 Einen selbst gesetzten Wert lieber entfernen: Das Chart berechnet ihn jetzt, und mit `ha.enabled` lehnt es einen
 Wert ab, der Übergabe und Drain (Default 9 min) nicht abdeckt. `config.server.shutdownTimeout` gilt weiter, wenn
-`config.server.drainTimeout` fehlt; `quackmux validate` empfiehlt den neuen Namen.
+die Werte `config.server.drainTimeout` nicht setzen: Das Chart lässt dann das `server.drainTimeout` der
+mitgelieferten Konfiguration weg, das sonst Vorrang hätte. Setzen die Werte beide, gilt `drainTimeout`.
+`quackmux validate` empfiehlt in beiden Fällen den neuen Namen.
 
 Mit `ha.enabled` übergibt beim ersten Upgrade von 0.2.x noch das alte Gateway, nach seinem Ablauf: Es entfernt sein
 Label, bevor es die Lease freigibt, der Service hat einige Sekunden keinen Endpunkt, und neue Verbindungen
@@ -413,7 +418,7 @@ alles außer:
    erzeugt Session-Key und Admin-Token und baut `users.yaml` aus den Werten.
 4. **Kein Namespace-Objekt:** Das Release kommt in einen vorhandenen Namespace (siehe Installation).
 5. **Grace-Period:** Das Chart berechnet `terminationGracePeriodSeconds` aus der Konfiguration (45, mit
-   `ha.enabled` 578), `overlays/ha` setzt 600. Der Test prüft beide gegen ihre Regel: das Chart genau die Summe
+   `ha.enabled` 580), `overlays/ha` setzt 600. Der Test prüft beide gegen ihre Regel: das Chart genau die Summe
    plus 15 s, Kustomize mehr als die Summe und höchstens 600.
 
 Dazu kommt Verhalten, das Kustomize nicht hat: Die mitgelieferte Konfiguration folgt dem Namespace des Releases,

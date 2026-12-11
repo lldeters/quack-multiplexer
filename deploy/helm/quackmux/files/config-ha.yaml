@@ -12,10 +12,10 @@ server:
   sessionKeyFile: /etc/quackmux/session/key
   # At shutdown the leader hands over first (ha below); then it closes its
   # Quack listener and lets the requests in flight run this long, while its
-  # successor serves. 9m: with ha.handoverTimeout, ha.deregistrationDelay
-  # and 10s of margin within the 600s to which the cluster autoscaler caps
-  # the grace period of an eviction (600s in deployment-patch.yaml; the Helm
-  # chart computes it).
+  # successor serves. 9m: with ha.handoverTimeout, the 2s of the label
+  # removal, ha.deregistrationDelay and 10s of margin within the 600s to
+  # which the cluster autoscaler caps the grace period of an eviction (600s
+  # in deployment-patch.yaml; the Helm chart computes it).
   drainTimeout: 9m
   # tls:
   #   certFile: /etc/quackmux/tls/tls.crt
@@ -186,7 +186,8 @@ ha:
   # The leader renews the lease every retryPeriod and steps down (the
   # process exits and restarts as a follower) when it could not renew it
   # for renewDeadline. A follower takes over at the latest leaseDuration
-  # after the last renewal - at once when the leader shuts down orderly.
+  # after the last renewal - at its next attempt (within 2.2 x retryPeriod)
+  # when the leader shuts down orderly.
   # Both replicas are ready; the leader labels its pod quackmux.io/leader,
   # and the Service routes to that label (service-patch.yaml).
   leaseDuration: 15s
@@ -199,9 +200,11 @@ ha:
   deregistrationDelay: 3s
   # Bound of the handover of a leader that shuts down: it keeps its label,
   # holds the requests that reach it and relays them once a successor
-  # serves, at most this long (from the start of the shutdown); then it
-  # refuses them. Requests that reach a follower are held as long. Below
-  # 30s, the http_timeout of clients that pin ssl_fingerprint.
+  # serves, at most this long (from the start of the shutdown, the release
+  # of the lease included); then it refuses them. Requests that reach a
+  # follower are held as long. Below 30s, the http_timeout of clients that
+  # pin ssl_fingerprint; at least 2.2 x retryPeriod + 3s, or handovers often
+  # give up (validate warns).
   handoverTimeout: 20s
 
 log:

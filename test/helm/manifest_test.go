@@ -180,7 +180,7 @@ func mustFind(t *testing.T, objs []object, kind, name string) object {
 //  4. Kustomize creates the Namespace (with the Pod Security labels); a Helm
 //     release goes into an existing one.
 //  5. terminationGracePeriodSeconds: the chart computes it from the
-//     configuration (its shutdown budget plus 15s: 45, with ha.enabled 578),
+//     configuration (its shutdown budget plus 15s: 45, with ha.enabled 580),
 //     overlays/ha sets 600, the cap of the cluster autoscaler
 //     (checkGracePeriods checks both against their rule).
 

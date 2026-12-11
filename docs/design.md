@@ -505,15 +505,26 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     hielt (ein Leaderwechsel), kein Service, der das Label nicht auswählt.
   * Übernimmt ein Leader eine abgelaufene Lease, entfernt er das Label vom Pod des vorigen Halters
     (`Elector.Displaced`): Dessen Node kann weg sein, und der Pod gilt dann noch bis zu 50 s als ready
-    (`node-monitor-grace-period` des Node-Controllers).
+    (`node-monitor-grace-period` des Node-Controllers). Er tut das erst, wenn er selbst bedient, sein eigenes
+    Label bestätigt ist und sein Pod laut API Ready ist (`Labeler.RemoveStale` wartet auf `Labeler.Present`
+    und liest dann den eigenen Pod alle 500 ms) – dasselbe, was der übergebende Leader von seinem Nachfolger
+    verlangt (`PeerFinder`). Ein neuer Leader meldet sich nämlich nicht ready, solange seine Engine-Registry
+    synchronisiert, und das Kubelet merkt erst bei der nächsten Probe, dass er bedient. Der vorige Halter kann
+    auch ein Leader sein, der übergibt und dessen Freigabe der Lease nicht ankam (API-Server langsam): Sein
+    terminierender Pod ist bis dahin der Endpoint, auf den der Service zurückfällt (siehe „Geordnete
+    Übergabe“), und ohne sein Label hätte der Service, bis der neue Leader gelabelt und ready ist, gar keinen.
   * Das Gateway muss dafür als Pod laufen und dessen Namen und Namespace kennen (`POD_NAME`, `POD_NAMESPACE` aus
     der Downward-API); sonst, oder wenn es seinen Pod nicht patchen darf, startet es mit `ha.enabled` nicht.
     Ebenso wenig, wenn die API (per SelfSubjectAccessReview) verneint, dass es die Lease lesen und ändern, sie
     anlegen (nur solange es sie nicht gibt) und die Engine-Pods auflisten und beobachten darf: Ohne das könnte es
     nie bedienen. Ein Rollout mit fehlenden Rechten oder falschem Namespace bleibt so stehen, statt die alten
     Pods zu ersetzen. Kann die API nicht antworten, startet es mit einer Warnung.
-  * Verliert der Leader die Lease, beendet sich der Prozess und startet als Follower neu. Der neue Leader
-    übernimmt per Discovery und Adoption. Die Sessions überleben.
+  * Verliert der Leader die Lease, beendet sich der Prozess („lost leadership“) und startet als Follower neu.
+    Der neue Leader übernimmt per Discovery und Adoption. Die Sessions überleben. Anders als bei der geordneten
+    Übergabe hält der alte Prozess dabei weder Label noch Readiness: Nur ein geordnetes Herunterfahren (Signal)
+    eines Leaders, der gerade bedient, setzt das Halten (`readiness.holdsOn`). Er bleibt also „shutting down“,
+    und sein Label geht sofort; Requests, die ihn noch erreichen, hält der Proxy trotzdem bis
+    `ha.handoverTimeout` an und leitet sie an den Nachfolger weiter.
 * **Veralteter Leader:** Friert der Leader ein (gestoppter Container oder VM, hängender Node), verlängert er die
   Lease nicht mehr, und der Follower übernimmt nach `ha.leaseDuration`. Wacht der alte Prozess wieder auf, hält
   er sich bis zur nächsten Prüfung seines Watchdogs (jede Sekunde) noch für den Leader. Seine Sessions sehen für
@@ -531,10 +542,11 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   aus (er hält sie an und leitet sie an den neuen Leader weiter) und setzt sein Label nicht (wieder); geprüft wird
   direkt vor jedem Patch. Ready meldet er sich erst wieder
   nach dem Neustart als Follower (`Elector.SteppingDown`), damit ihn das PodDisruptionBudget nicht als Standby
-  zählt. Ausnahme: Hatte er schon bedient, endet er über die Übergabe unten und ist dabei ready, bis er den neuen
-  Leader bedienen sieht; der bedient dann meist schon, und das dauert nur eine Abfrage der Lease und des Pods.
-* **Geordnete Übergabe (make-before-break):** Ein Leader, der bedient hat, nimmt sich beim Herunterfahren erst
-  aus dem Dienst, wenn ein Nachfolger bedient (`cmd/quackmux/handover.go`):
+  zählt. Das gilt auch, während er sich beendet („lost leadership“, oder ein Signal in dieser Zeit): Er hält
+  dabei weder Label noch Readiness (er bedient nicht, `readiness.holdsOn`), wartet aber bis
+  `ha.handoverTimeout` auf den neuen Leader und leitet weiter, was ihn erreicht; der bedient dann meist schon.
+* **Geordnete Übergabe (make-before-break):** Ein Leader, der bedient, nimmt sich beim Herunterfahren (Signal)
+  erst aus dem Dienst, wenn ein Nachfolger bedient (`cmd/quackmux/handover.go`):
   1. *Halten:* Sein Pod behält das Label und bleibt ready. Kubernetes führt den Pod, sobald er beendet wird, in
      der EndpointSlice als `ready=false, serving=true`; kube-proxy ab Kubernetes 1.28 routet auf solche
      Endpoints, solange kein Endpoint des Service ready ist (Fallback auf „terminating endpoints“). Clients
@@ -542,10 +554,14 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
      aus, sondern hält ihre Requests an (siehe oben) und beantwortet nur `HEARTBEAT` und `DISCONNECT` seiner
      eigenen Sessions selbst, und das nur, solange keine andere Replika bedient (danach leitet er auch sie
      weiter, siehe „Weiterleiten“).
-  2. *Lease freigeben:* Sofort, er wartet höchstens `ha.renewDeadline + 1 s` auf die Freigabe. Ein Follower,
-     der schon wartet, bewirbt sich binnen `2,2 × ha.retryPeriod` (Jitter von client-go) und übernimmt. Ein
-     frisch gestarteter Prozess bewirbt sich erst nach `3 × ha.retryPeriod` und ist erst dann ready; ein Rollout
-     entfernt den alten Leader also erst, wenn seine Ersatz-Pods bereit sind.
+  2. *Lease freigeben:* Sofort, er wartet höchstens `ha.renewDeadline + 1 s` auf die Freigabe und nie länger
+     als `ha.handoverTimeout` ab dem Beginn des Shutdowns (client-go gibt im Hintergrund weiter frei; danach ist
+     auch das Warten auf den Nachfolger vorbei). Ein Follower, der schon wartet, bewirbt sich binnen
+     `2,2 × ha.retryPeriod` (Jitter von client-go) und übernimmt. Ein frisch gestarteter Prozess bewirbt sich
+     erst nach `3 × ha.retryPeriod` und ist erst dann ready; ein Rollout entfernt den alten Leader also erst, wenn
+     seine Ersatz-Pods bereit sind. Damit eine Übergabe in `ha.handoverTimeout` passt, sollte es mindestens
+     `2,2 × ha.retryPeriod` + 3 s betragen (Übernahme plus Start des Nachfolgers); `quackmux validate` warnt
+     darunter (`Config.Warnings`). Wegen der Obergrenze von 30 s passt ein `ha.retryPeriod` über etwa 12 s nie.
   3. *Auf den Nachfolger warten:* Nachfolger ist der Halter der Lease (nicht er selbst), dessen Pod das Label
      trägt, ready ist, keinen `deletionTimestamp` hat und eine Pod-IP hat (`ha.PeerFinder`, fragt die Lease alle
      250 ms). Sobald es ihn gibt, leitet der alte Leader die gehaltenen Requests an `<Pod-IP>:<Port von
@@ -571,9 +587,9 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   eigenen Health-Checks austrägt, fehlt zwischen Schritt 1 und der Übernahme ein bereiter Endpoint, und Clients
   sehen dort wie bis 0.2.x eine kurze Lücke. `ha.handoverTimeout` muss unter 30 s bleiben: Nach so langer Zeit
   geben Clients mit `ssl_fingerprint` einen Request auf (`http_timeout`, siehe
-  [research-notes.md](research-notes.md)). `test/e2e/kind/ha.sh` prüft bisher noch die Reihenfolge bis 0.2.x
-  (Label vor Lease) und die Verzögerung am Log des alten Leaders (h2, h4); Halten und Weiterleiten prüfen bisher
-  nur Unit-Tests.
+  [research-notes.md](research-notes.md)). `test/e2e/kind/ha.sh` prüft die Übergabe in kind: Reihenfolge im Log des alten Leaders, kein
+  Moment ohne bedienenden Endpoint, keine fehlgeschlagene Query eines Clients unter Last (h2, h4, h5), eine
+  lange Query und ein `ATTACH` während des Engine-Starts über die Übergabe hinweg (h7, h8).
 * **Weiterleiten (Relay):** Eine Replika, die nicht bedient, leitet einen gehaltenen Request an die bedienende
   weiter (`internal/proxy/relay.go`). Er geht Byte für Byte als `POST /quack` über HTTP/1.1 an die Pod-IP, ohne
   Proxy, über einen eigenen Transport (höchstens `server.upstream.maxIdleConnsPerEngine` ruhende Verbindungen,
@@ -680,8 +696,10 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     Anweisung, die der Nachfolger inzwischen dort ausführt, trifft es nicht. Eine Query mit `query_uuid {0,0}`
     bräche alles ab, was auf der Verbindung läuft; sie bricht weiter nur ein Prozess mit frischer Lease ab
     (5.3), auf dem alten Leader läuft sie höchstens bis kurz vor Ende von `server.drainTimeout`.
-  * Die Grace-Period des Pods muss `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` (ohne HA
-    nur `server.drainTimeout`) mit Reserve abdecken; das Helm-Chart berechnet sie (Summe plus 15 s). Der
+  * Die Grace-Period des Pods muss `ha.handoverTimeout` + 2 s (Entfernen des Labels) + `ha.deregistrationDelay` +
+    `server.drainTimeout` (ohne HA nur `server.drainTimeout`) mit Reserve abdecken (`Config.ShutdownBudget`); das
+    Helm-Chart berechnet sie (Summe plus 15 s). Die Freigabe der Lease zählt zu `ha.handoverTimeout`, so dass
+    `drainTimeout` und der Abbruch kurz davor immer innerhalb der Summe liegen. Der
     Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s
     (`--max-graceful-termination-sec`); `quackmux validate` warnt, wenn die Summe plus 10 s darüber liegt, und ohne
     HA bei einem Drain über einer Minute.

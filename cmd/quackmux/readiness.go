@@ -56,6 +56,23 @@ func (r *readiness) serving() (bool, string) {
 	return true, ""
 }
 
+// holdsOn reports whether this replica, as its shutdown begins (before
+// stopping is set), holds on to its label and its readiness until its
+// successor serves (see handover): only on an orderly shutdown (a signal) of
+// a leader that serves now, that is, still leads with a fresh lease. A
+// leader that lost its lease (it exits with "lost leadership"), one that
+// steps down, or one that ends with another fatal error must not report
+// ready again: it stays "shutting down", and the labeler removes its label.
+// The requests that still reach it are held and relayed by the proxy all
+// the same.
+func (r *readiness) holdsOn(orderly bool) bool {
+	if !orderly || r.holding == nil || r.stopping.Load() {
+		return false
+	}
+	ok, _ := r.serving()
+	return ok
+}
+
 // ready is the readiness of the pod (/readyz). Without leader election it is
 // serving. With it every healthy replica is ready, so that rollouts, the
 // PodDisruptionBudget and health checks work as usual; the Service routes

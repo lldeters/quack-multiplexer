@@ -103,18 +103,23 @@ func TestShutdownTimeoutAlias(t *testing.T) {
 	}
 }
 
-// The shutdown budget is the drain, with leader election plus the handover
-// and the deregistration delay before it.
+// The shutdown budget is the drain, with leader election plus the handover,
+// the removal of the leader label (2s, LabelRemovalTimeout) and the
+// deregistration delay before it. The label removal counts since it can
+// take its 2s when the API server is slow; before, the budget left it out.
 func TestShutdownBudget(t *testing.T) {
 	for _, tc := range []struct {
 		server, ha string
 		want       time.Duration
+		sum        string
 	}{
-		{"", "", 30 * time.Second},
-		{"", "enabled: true", 20*time.Second + 3*time.Second + 9*time.Minute},
-		{", drainTimeout: 1m", "handoverTimeout: 10s, deregistrationDelay: 30s", time.Minute}, // HA off: only the drain
-		{", drainTimeout: 1m", "enabled: true, handoverTimeout: 10.5s, deregistrationDelay: 0.7s", 71200 * time.Millisecond},
-		{", shutdownTimeout: 2m", "enabled: true", 20*time.Second + 3*time.Second + 2*time.Minute},
+		{"", "", 30 * time.Second, "server.drainTimeout"},
+		{"", "enabled: true", 20*time.Second + 2*time.Second + 3*time.Second + 9*time.Minute,
+			"ha.handoverTimeout + 2s + ha.deregistrationDelay + server.drainTimeout"},
+		{", drainTimeout: 1m", "handoverTimeout: 10s, deregistrationDelay: 30s", time.Minute, "server.drainTimeout"}, // HA off: only the drain
+		{", drainTimeout: 1m", "enabled: true, handoverTimeout: 10.5s, deregistrationDelay: 0.7s", 73200 * time.Millisecond, ""},
+		{", shutdownTimeout: 2m", "enabled: true", 20*time.Second + 2*time.Second + 3*time.Second + 2*time.Minute, ""},
+		{", drainTimeout: 0s", "enabled: true, deregistrationDelay: 0s", 22 * time.Second, ""},
 	} {
 		c, err := Parse(haConfig(tc.server, tc.ha))
 		if err != nil {
@@ -122,6 +127,9 @@ func TestShutdownBudget(t *testing.T) {
 		}
 		if got := c.ShutdownBudget(); got != tc.want {
 			t.Errorf("server {%s}, ha {%s}: ShutdownBudget %s, want %s", tc.server, tc.ha, got, tc.want)
+		}
+		if got := c.ShutdownBudgetSum(); tc.sum != "" && got != tc.sum {
+			t.Errorf("server {%s}, ha {%s}: ShutdownBudgetSum %q, want %q", tc.server, tc.ha, got, tc.sum)
 		}
 	}
 }
@@ -136,13 +144,15 @@ func TestShutdownWarnings(t *testing.T) {
 		name, server, ha string
 		want             []string // substrings; none for no warning
 	}{
-		{"HA defaults: 573s", "", "enabled: true", nil},
-		{"HA at the cap: 600s", ", drainTimeout: 9m", "enabled: true, deregistrationDelay: 30s", nil},
-		{"HA above the cap", ", drainTimeout: 9m", "enabled: true, deregistrationDelay: 31s",
-			[]string{"the gateway may take 10m1s to shut down (ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout + 10s), more than the 10m0s " + capWarning}},
-		{"HA, long drain", ", drainTimeout: 1h", "enabled: true", []string{"may take 1h0m33s to shut down", capWarning}},
+		// With HA the 2s of the label removal count (before they did not:
+		// a deregistrationDelay of 30s was at the cap).
+		{"HA defaults: 575s", "", "enabled: true", nil},
+		{"HA at the cap: 600s", ", drainTimeout: 9m", "enabled: true, deregistrationDelay: 28s", nil},
+		{"HA above the cap", ", drainTimeout: 9m", "enabled: true, deregistrationDelay: 29s",
+			[]string{"the gateway may take 10m1s to shut down (ha.handoverTimeout + 2s + ha.deregistrationDelay + server.drainTimeout + 10s), more than the 10m0s " + capWarning}},
+		{"HA, long drain", ", drainTimeout: 1h", "enabled: true", []string{"may take 1h0m35s to shut down", capWarning}},
 		{"HA, alias above the cap", ", shutdownTimeout: 10m", "enabled: true",
-			[]string{"is deprecated", "may take 10m33s to shut down", capWarning}},
+			[]string{"is deprecated", "may take 10m35s to shut down", capWarning}},
 		{"no HA, default", "", "", nil},
 		{"no HA, a minute", ", drainTimeout: 1m", "", nil},
 		{"no HA, longer", ", drainTimeout: 61s", "", []string{"server.drainTimeout (1m1s) " + longWarning, "use ha.enabled for long drains"}},

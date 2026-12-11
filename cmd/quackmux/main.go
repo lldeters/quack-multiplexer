@@ -46,9 +46,9 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// labelCloseTimeout bounds the removal of the leader label at shutdown,
-// before the lease is released (terminationGracePeriodSeconds covers it).
-const labelCloseTimeout = 2 * time.Second
+// labelCloseTimeout bounds the removal of the leader label at the end of the
+// handover (the shutdown budget counts it, config.ShutdownBudget).
+const labelCloseTimeout = config.LabelRemovalTimeout
 
 func main() {
 	if len(os.Args) < 2 {
@@ -551,7 +551,12 @@ func cmdServe(args []string) error {
 					if prev := elector.Displaced(); prev != "" {
 						// The previous leader did not release the lease: its pod
 						// may still carry the label, and on a lost node it stays
-						// ready for a while.
+						// ready for a while. RemoveStale waits until this
+						// replica serves and the Service can route to it (its
+						// own label is present and its pod is Ready): a
+						// previous leader that hands over holds its label, and
+						// its terminating pod stays the endpoint that the
+						// Service falls back to until then.
 						go func() { _ = labeler.RemoveStale(lctx, prev, elector.Fresh) }()
 					}
 					if err := run(lctx); err != nil {
@@ -587,9 +592,13 @@ func cmdServe(args []string) error {
 	}
 
 	var runErr error
+	// orderly: the shutdown follows a signal, not a fatal error (such as
+	// "lost leadership").
+	orderly := false
 	select {
 	case <-ctx.Done():
 		log.Info("shutting down")
+		orderly = true
 	case runErr = <-errc:
 		if runErr != nil {
 			log.Error("fatal", "err", runErr)
@@ -599,10 +608,13 @@ func cmdServe(args []string) error {
 	// Graceful shutdown: deregister, accept nothing new, let the requests in
 	// flight finish, then end. Engines keep running; sessions are adopted by
 	// the next gateway process.
-	if elector != nil && started.Load() {
-		// A leader that served holds on to its label and its readiness until
-		// its successor serves (see handover); set before serving ends, so
-		// that the labeler never sees a moment without either.
+	// A leader that serves holds on to its label and its readiness until its
+	// successor serves (see handover), but only on an orderly shutdown: one
+	// that lost its lease must not report ready again (readiness.holdsOn).
+	// Set before serving ends, so that the labeler never sees a moment
+	// without either.
+	holdOn := rd.holdsOn(orderly)
+	if holdOn {
 		holding.Store(true)
 	}
 	stopping.Store(true)
@@ -616,13 +628,14 @@ func cmdServe(args []string) error {
 		// requests that still drain (reapCtx). Handshakes that wait for an
 		// engine to start give up at the release (engine.ErrNotLeader) and
 		// are relayed to the successor. The handover is bounded by
-		// ha.handoverTimeout and ha.deregistrationDelay (plus the label
-		// removal and the release); the grace period of the pod covers it.
+		// ha.handoverTimeout (the release of the lease included), the label
+		// removal and ha.deregistrationDelay (config.ShutdownBudget); the
+		// grace period of the pod covers it.
 		handover{
 			keepAlives: quackSrv.SetKeepAlivesEnabled,
 			unlabel:    labeler.Close, unlabelTimeout: labelCloseTimeout,
 			release: cancelRun, released: electorDone, releaseTimeout: cfg.HA.RenewDeadline.Duration + time.Second,
-			served: started.Load, hold: &holding, gaveUp: &gaveUp,
+			served: started.Load, holdOn: holdOn, hold: &holding, gaveUp: &gaveUp,
 			successor: func(ctx context.Context) (string, error) {
 				p, err := peers.WaitForLeader(ctx)
 				return p.Addr, err

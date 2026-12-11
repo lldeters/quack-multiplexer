@@ -544,16 +544,20 @@ type HAConfig struct {
 	// DeregistrationDelay is how long a leader that shuts down keeps its
 	// Quack listener open after it removed its leader label: until
 	// kube-proxy has caught up, it still sends new connections to the pod,
-	// which then get an answer at once instead of hanging in connect once
-	// the pod is gone (default 3s; 0s turns it off). The drain
-	// (server.drainTimeout) starts after it.
+	// whose requests are then relayed to the successor (without one,
+	// answered with an error) instead of hanging in connect once the pod is
+	// gone (default 3s; 0s turns it off). The drain (server.drainTimeout)
+	// starts after it.
 	DeregistrationDelay Duration `json:"deregistrationDelay,omitempty"`
-	// HandoverTimeout bounds the handover of a leader that shuts down: it
-	// waits at most this long for a successor that serves (default 20s). It
-	// must stay below 30s, the http_timeout after which clients that pin
-	// ssl_fingerprint give up on a request. The grace period of the pod
-	// covers it: ha.handoverTimeout + ha.deregistrationDelay +
-	// server.drainTimeout plus a margin.
+	// HandoverTimeout bounds the handover of a leader that shuts down: the
+	// release of the lease and the wait for a successor that serves take at
+	// most this long together (default 20s). It must stay below 30s, the
+	// http_timeout after which clients that pin ssl_fingerprint give up on a
+	// request, and should be at least 2.2 x retryPeriod + 3s, the time a
+	// follower may need to take a released lease over and serve (Warnings).
+	// The grace period of the pod covers it: ha.handoverTimeout + 2s (the
+	// removal of the leader label) + ha.deregistrationDelay +
+	// server.drainTimeout plus a margin (ShutdownBudget).
 	HandoverTimeout Duration `json:"handoverTimeout,omitempty"`
 }
 

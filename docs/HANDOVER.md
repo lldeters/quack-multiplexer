@@ -175,6 +175,25 @@ Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders
   `X-Quackmux-Relay` mit HMAC aus dem Session-Key (HKDF, Info `quackmux/relay-hmac/v1`), Hop-Limit 1, mit
   `server.tls` auf das eigene Zertifikat gepinnt. Neue Ausgänge `relayed`, `relay_failed`, `held_timeout`,
   Histogramme `quackmux_hold_seconds` und `quackmux_relay_seconds`.
+* **Reihenfolge nachgeschärft (Review):** Nur ein geordneter Shutdown (Signal) eines bedienenden Leaders behält
+  Label und Readiness; ein Leader, der die Lease verloren hat oder mit einem anderen Fehler endet, bleibt
+  „shutting down“ und gibt sein Label ab, hält und leitet aber weiter (`readiness.holdsOn`). Ein neuer Leader,
+  der eine abgelaufene Lease übernimmt, entfernt das Label des vorigen erst, wenn sein eigenes gesetzt und sein
+  Pod Ready ist (`Labeler.RemoveStale`). Das Warten auf die Freigabe der Lease zählt in `ha.handoverTimeout`.
+  Das Budget enthält jetzt die 2 s für das Entfernen des Labels: `ha.handoverTimeout` + 2 s +
+  `ha.deregistrationDelay` + `server.drainTimeout`, im Chart plus 15 s Reserve (Default 580 s).
+* **Weiterleiten nachgeschärft (Review):** Eine Engine mit `share_level=connection`, die ein Handshake selbst
+  gestartet hat, beendet das Gateway, wenn die Leader-Rolle endet, bevor sie bereit ist (`reason="handover"`);
+  der Nachfolger startet für den weitergeleiteten Handshake eine eigene (vorher blieb sie bis zum Idle-Reaper
+  liegen und belegte das Limit pro Benutzer). Einen weitergeleiteten Handshake, der dort auf `ErrNotLeader`
+  läuft, beantwortet die Gegenseite als „not ready“, und er geht erneut hinaus. Wiederholt wird nur eine Antwort
+  mit dem Kopf `X-Quackmux-Not-Ready: 1`, nicht schon der Text. Bedient die haltende Replika selbst, während ein
+  Request noch in der Weiterleitung wartet, bedient sie ihn selbst. `HEARTBEAT`/`DISCONNECT` eigener Sessions
+  leitet sie weiter, sobald eine andere Replika bedient, mit höchstens 1 s bis zur eigenen Antwort; ein
+  `DISCONNECT`, dessen Query das Zeitlimit noch abbrechen muss, bleibt lokal. Das Zeitlimit bricht im Drain
+  Queries über ihre `query_uuid` ab (`DrainFence`). Neues Ergebnis `relay_failed` statt `held_timeout`, wenn
+  die Weiterleitung aus einem anderen Grund als der Zeit scheitert; ein gehaltener Handshake, der aufgibt, zählt
+  in `quackmux_connect_failures_total{reason="not_ready"}`.
 * **Zaun ohne HA (NHA-4):** Ab dem SIGTERM schließt auch ein Gateway ohne HA keine Sessions mehr, beendet keine
   Engines und startet keine; nur Keep-Alives für Sessions mit laufenden Requests gehen weiter. Sonst konnte ein
   auslaufender alter Prozess Sessions schließen oder Engines beenden, die der neue schon bediente.
@@ -198,14 +217,8 @@ Offen:
    Health-Checks entscheiden; eventuell braucht er ein längeres `ha.deregistrationDelay`, etwa 30 s).
 4. **Gemischte Versionen:** Der erste Rollout von 0.2.x führt noch der alte Leader aus (alte Reihenfolge, alte
    Follower antworten `not the leader`). Release-Notes müssen das sagen.
-5. **Kleinigkeiten im Code**, beim nächsten Anfassen: Ein weitergeleiteter Request, der einen Follower trifft
-   (veraltetes Ziel während eines Wechsels), loggt die Warnung „every Service … must select the label“, obwohl
-   kein Service falsch ist; `held_timeout` steht auch für sofortige Abbrüche (falsches TLS-Zertifikat,
-   Shutdown), den Grund nennt nur das Info-Log; ein gehaltener Handshake, der aufgibt, zählt nicht in
-   `quackmux_connect_failures_total`; `PeerFinder.Invalidate` wird nirgends aufgerufen; der Kommentar zu
-   `DeregistrationDelay` in `internal/config/config.go` beschreibt noch das Ablehnen statt Weiterleiten. Ein
-   Leader, der die Lease verloren hat und sich beendet, geht ebenfalls durch die Übergabe und ist dabei kurz
-   ready.
+5. **Kleinigkeiten im Code**, beim nächsten Anfassen: `PeerFinder.Invalidate` wird nirgends aufgerufen
+   (ein Nachfolger, an den die Weiterleitung scheitert, bleibt bis zu 1 s im Cache).
 6. **Aus dem Entwurf nicht umgesetzt:** ein Service über alle Replikas (auch ein Absturz wäre dann nur eine
    Verzögerung), ein eigener Port für die Weiterleitung, die Übergabe der Session-Tabelle an den Nachfolger.
 
@@ -225,7 +238,7 @@ Offen:
 3. **HA:** Alle gesunden Replikas sind ready, nur der Leader bekommt Quack-Traffic (Label `quackmux.io/leader=true`,
    der Service von `overlays/ha` wählt es aus). Eine geordnete Übergabe (Rollout, Löschen, Evakuierung) soll seit
    der make-before-break-Übergabe ohne Lücke ablaufen; das setzt den Rückfall von kube-proxy ≥ 1.28 auf
-   beendete, noch bedienende Endpoints voraus und ist in kind noch nicht gemessen (siehe
+   beendete, noch bedienende Endpoints voraus und ist in kind gemessen (siehe
    „Make-before-break-Übergabe“ oben). Ohne den Rückfall bleibt die Lücke von bis 0.2.x (gemessen 0,4–3,6 s ohne Endpunkt; Requests
    darin scheitern mit „Could not connect to server“ und laufen nicht). Nach einem eingefrorenen oder
    abgestürzten Leader übernimmt der Follower nach 15–20 s (in kind gemessen); Requests, die in dieser Zeit

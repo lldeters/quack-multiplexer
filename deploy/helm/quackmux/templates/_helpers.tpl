@@ -210,6 +210,11 @@ copies of deploy/kubernetes/base/config.yaml and overlays/ha/config.yaml),
 with the values "config" merged in. Unchanged it is the text as it is,
 comments included; otherwise the merged configuration rendered anew.
 
+The shipped configurations set server.drainTimeout. Values that set its
+deprecated name config.server.shutdownTimeout but not config.server.drainTimeout
+(as charts up to 0.2.x documented) remove it, so that the gateway applies
+server.shutdownTimeout as its documentation says (when drainTimeout is unset).
+
 It fails for a configuration that the chart cannot run: one whose ha.enabled
 differs from the chart's, one that launches engines outside the release
 namespace (the chart's Role, NetworkPolicies and the engines' data volumes
@@ -234,6 +239,12 @@ large extends l (the gateway would refuse it at start-up).
 {{- if eq (toString (get $k8s "namespace")) "quackmux" -}}
 {{- $_ := set $k8s "namespace" .Release.Namespace -}}
 {{- $changed = true -}}
+{{- end -}}
+{{- end -}}
+{{- $userServer := dig "server" nil (default dict .Values.config) -}}
+{{- if and $shipped (kindIs "map" $userServer) (kindIs "map" (get $cfg "server")) -}}
+{{- if and (hasKey $userServer "shutdownTimeout") (not (kindIs "invalid" (get $userServer "shutdownTimeout"))) (not (hasKey $userServer "drainTimeout")) -}}
+{{- $_ := unset (get $cfg "server") "drainTimeout" -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.config -}}
@@ -318,8 +329,9 @@ quackmux.shutdownNanoseconds prints how long the gateway may take from
 SIGTERM until it ends, as the configuration bounds it (config.ShutdownBudget),
 in nanoseconds: server.drainTimeout (when unset its deprecated name
 server.shutdownTimeout, else 30s, with ha.enabled 9m), with ha.enabled plus
-ha.handoverTimeout (default 20s) and ha.deregistrationDelay (default 3s).
-Argument: the root context.
+ha.handoverTimeout (default 20s, the release of the lease included), 2s for
+the removal of the leader label (config.LabelRemovalTimeout) and
+ha.deregistrationDelay (default 3s). Argument: the root context.
 */}}
 {{- define "quackmux.shutdownNanoseconds" -}}
 {{- $cfg := fromYaml (include "quackmux.config" .) -}}
@@ -332,7 +344,7 @@ Argument: the root context.
 {{- if $ha -}}
 {{- $handover := include "quackmux.nanoseconds" (dig "ha" "handoverTimeout" nil $cfg) | default "20000000000" -}}
 {{- $delay := include "quackmux.nanoseconds" (dig "ha" "deregistrationDelay" nil $cfg) | default "3000000000" -}}
-{{- $sum = add $sum (int64 $handover) (int64 $delay) -}}
+{{- $sum = add $sum (int64 $handover) 2000000000 (int64 $delay) -}}
 {{- end -}}
 {{- $sum -}}
 {{- end -}}
@@ -352,7 +364,7 @@ messages. Argument: the root context.
 */}}
 {{- define "quackmux.gracePeriodSum" -}}
 {{- if .Values.ha.enabled -}}
-ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout
+ha.handoverTimeout + 2s + ha.deregistrationDelay + server.drainTimeout
 {{- else -}}
 server.drainTimeout
 {{- end -}}
@@ -361,7 +373,7 @@ server.drainTimeout
 {{/*
 quackmux.terminationGracePeriodSeconds: the value terminationGracePeriodSeconds,
 by default (null) computed from the configuration: quackmux.shutdownSeconds
-plus 15s (45 for base, 578 with ha.enabled).
+plus 15s (45 for base, 580 with ha.enabled).
 */}}
 {{- define "quackmux.terminationGracePeriodSeconds" -}}
 {{- if kindIs "invalid" .Values.terminationGracePeriodSeconds -}}
