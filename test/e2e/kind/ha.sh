@@ -1328,6 +1328,9 @@ SELECT 'c8-attached=' || x AS result FROM remote.query('SELECT ''ok'' AS x');" |
 
 xs_pods_exist() { [ -n "$(xs_pods)" ]; }
 
+# q1_done succeeds once client q1 of h6 attached or printed an error.
+q1_done() { grep -qE 'q1-attached=ok|Error' "$E2E_WORK/q1.log"; }
+
 # Persistence ------------------------------------------------------------------------
 
 # start_persistent ID SUBDOMAIN [HOST:PORT] starts a client that attaches the
@@ -1409,14 +1412,19 @@ cleanup_persistent() {
 # deploy/kubernetes/README.md, "Persistente Daten"). Its engine keeps
 # running; the new leader adopts it and gives a new session of the key the
 # same engine, and a watch on the key-hash label never sees a second pod of
-# the key. A connect that reaches the frozen leader directly, for a key
-# without an engine (subdomain late), does not attach when the leader
-# resumes, and no pod of that key appears: without a fresh lease the leader
-# starts no engine of a persistent key. The volume API of a follower answers
-# 503 (it knows no engines).
+# the key. A connect that reaches the frozen leader directly (by its pod IP),
+# for a key without an engine (subdomain late), waits there. When the old
+# leader resumes it notices the lost lease and hands over: it relays the
+# connect to the new leader, which may start the engine of that key; the
+# resumed gateway starts none itself (without a fresh lease no engine of a
+# persistent key), and there is never more than one pod of the key. The
+# client may attach, or fail afterwards: it keeps sending to the pod IP of
+# a gateway that restarts. The volume API of a follower answers 503 (it
+# knows no engines).
 scenario_persistent_failover() {
-	local frozen takeover node pid ip start restarts e claim hash attempt id
+	local frozen takeover node pid ip start restarts e claim hash attempt id late
 	local out=$E2E_WORK/h6.json events=$E2E_WORK/h6.events log=$E2E_WORK/h6-resumed.log
+	local takeover_log=$E2E_WORK/h6-takeover.log
 	one_leader || {
 		bad "no single leader"
 		return 1
@@ -1469,21 +1477,31 @@ SELECT 'p1-created' AS result;" || return 1
 	wait_for 60 "$frozen to step down and restart as a follower" restarted_follower "$frozen" "$restarts" || return 1
 	kctl -n "$NS" logs "$frozen" --previous >"$log" 2>&1 || true
 	expect_output "$log" "lost leadership" "the resumed gateway noticed that it lost the lease" || return 1
-	wait_for 60 "the connect that waited in the frozen gateway to fail" grep -q Error "$E2E_WORK/q1.log" || return 1
-	case $(session_output q1) in
-	*q1-attached=ok*)
-		bad "the connect to the frozen gateway attached"
-		return 1
-		;;
-	esac
-	say "  the connect to the frozen gateway: $(grep -m1 Error "$E2E_WORK/q1.log")"
+	expect_output "$log" "handing over: the successor serves" "the resumed gateway handed over to $takeover" || return 1
+	wait_for 120 "the connect that waited in the frozen gateway to attach or fail" q1_done || return 1
+	if grep -qF "q1-attached=ok" "$E2E_WORK/q1.log"; then
+		say "  the connect to the frozen gateway attached through $takeover"
+	else
+		say "  the connect to the frozen gateway: $(grep -m1 Error "$E2E_WORK/q1.log")"
+	fi
 	if grep -F '"msg":"launching engine"' "$log" | grep -qF "/late/persistent"; then
 		bad "the resumed gateway launched an engine of the key it had no lease for:"
 		grep -F '"msg":"launching engine"' "$log" | indent
 		return 1
 	fi
-	expect_eq "$(persistent_engine late)" "" "no engine pod of the late key exists" || return 1
 	ok "the resumed gateway started no engine"
+	late=$(persistent_engine late)
+	if [ -n "$late" ]; then
+		kctl -n "$NS" logs "$takeover" >"$takeover_log" 2>&1 || true
+		if ! grep -F '"msg":"launching engine"' "$takeover_log" | grep -qF "\"engine\":\"$late\""; then
+			bad "engine $late of the late key was not launched by the leader $takeover"
+			return 1
+		fi
+		expect_eq "$(kctl -n "$NS" get pods -l "quackmux.io/key-hash=$(key_hash_of "$late")" -o name | grep -c .)" 1 \
+			"the leader $takeover started engine $late of the late key for the relayed connect, the only pod of that key" || return 1
+	else
+		ok "no engine pod of the late key exists"
+	fi
 
 	wait_for 60 "two replicas with one leader" one_leader || return 1
 	expect_eq "$LEADER" "$takeover" "$takeover still leads" || return 1
