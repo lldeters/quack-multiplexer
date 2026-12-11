@@ -333,6 +333,8 @@ func cmdServe(args []string) error {
 		sessions.SetRevoker(rv)
 	}
 
+	// stopping is set when the shutdown begins (see below).
+	var stopping atomic.Bool
 	var elector *ha.Elector
 	var podNamespace, podName string
 	if cfg.HA.Enabled {
@@ -362,11 +364,34 @@ func cmdServe(args []string) error {
 			// leader must not keep engines alive that the new leader stops.
 			kprov.SetFence(elector.Fresh)
 		}
+	} else {
+		// Without leader election the background work is fenced once the
+		// shutdown begins. A deleted or evicted pod is replaced at once
+		// (Recreate only governs rollouts), so a new gateway process may
+		// serve while this one drains: it adopts the sessions and launches
+		// engines that this process registers as adopted, long after their
+		// recovery grace. This process must then neither close sessions
+		// (their heartbeats reach the new process) nor stop engines (a
+		// CONNECTION engine of a session the new process opened looks idle
+		// here), and it starts no engine. Reap keeps the engine leases of
+		// the sessions whose requests still drain alive.
+		//
+		// The gateway deadlines of the engines (Kubernetes provider) stay
+		// unfenced: a renewal only moves a deadline out and never stops or
+		// changes an engine, and two processes renewing during the overlap
+		// do no harm. Under Recreate this process is often the only gateway
+		// while it drains, and a fenced renewal would let engines with a
+		// short engine.gatewayTimeout stop themselves under the requests
+		// that still run. The query time limit (proxy Options.Fence) stays
+		// unfenced as well: it cancels only the queries whose requests this
+		// process still forwards, by their query uuid.
+		notStopping := func() bool { return !stopping.Load() }
+		sessions.SetFence(notStopping)
+		engines.SetFence(notStopping)
 	}
 
 	var leading atomic.Bool
 	var started atomic.Bool
-	var stopping atomic.Bool
 	// serving reports whether this process serves Quack requests, ready
 	// whether its pod is ready (see readiness).
 	rd := &readiness{stopping: &stopping, leading: &leading, started: &started, synced: engines.Synced}
@@ -553,7 +578,9 @@ func cmdServe(args []string) error {
 		_ = adminSrv.Shutdown(shutdownCtx)
 	}
 	// Without HA, the background work (engine events, session keep-alives)
-	// stops only once the in-flight requests are done.
+	// stops only once the in-flight requests are done; since stopping was
+	// set, it closes no session and stops or starts no engine (see the
+	// fences above).
 	cancelRun()
 	sessions.Shutdown()
 	if errors.Is(runErr, http.ErrServerClosed) {
