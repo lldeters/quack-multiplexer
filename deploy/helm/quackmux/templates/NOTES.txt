@@ -28,6 +28,15 @@ helm upgrade (no restart needed).
 WARNING: auth.mode none accepts every token and lets clients pick any user
 name. Development only.
 {{- end }}
+{{- $shutdown := include "quackmux.shutdownNanoseconds" . | int64 }}
+{{- if gt (add $shutdown 10000000000) 600000000000 }}
+
+WARNING: the gateway may take {{ add (div (add $shutdown 999999999) 1000000000) 10 }}s to shut down
+({{ include "quackmux.gracePeriodSum" . }} + 10s;
+terminationGracePeriodSeconds {{ include "quackmux.terminationGracePeriodSeconds" . }}). When the cluster autoscaler removes a
+node, it kills the gateway after 600s (--max-graceful-termination-sec):
+requests that still run then are cut off. Shorten server.drainTimeout.
+{{- end }}
 
 Engine pods and the data volumes of persistent profiles belong to the gateway,
 not to this release: "helm uninstall" leaves them, and its NetworkPolicies no

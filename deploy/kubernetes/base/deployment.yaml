@@ -3,9 +3,11 @@
 # Without leader election (ha.enabled: false) exactly one gateway process may
 # manage the engines. Hence one replica and the Recreate strategy: a rolling
 # update would briefly run two gateways that both launch and reap engines.
-# Sessions survive the restart (sealed connection ids, shared session key);
-# only requests that are running at that moment fail. overlays/ha runs two
-# replicas with leader election instead.
+# Sessions survive the restart (sealed connection ids, shared session key),
+# but a rollout is a short outage: the old gateway lets its requests in
+# flight finish (server.drainTimeout), and new requests fail until the new
+# one is ready. overlays/ha runs two replicas with leader election instead;
+# only there a successor serves while the old gateway drains.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,12 +42,12 @@ spec:
       # The Service "quackmux" would otherwise inject QUACKMUX_SERVICE_* and
       # QUACKMUX_PORT* variables into the container.
       enableServiceLinks: false
-      # server.shutdownTimeout (30s) bounds the shutdown, plus margin. With
-      # leader election (overlays/ha) the leader first removes its label (at
-      # most 2s) and releases the lease (at most ha.renewDeadline + 1s, both
-      # normally milliseconds), then keeps answering for
-      # ha.deregistrationDelay (3s) until kube-proxy has caught up; in-flight
-      # requests drain meanwhile and afterwards.
+      # server.drainTimeout (30s) plus a margin of 15s. At SIGTERM the gateway
+      # closes its Quack listener and lets the requests in flight run for
+      # server.drainTimeout; shortly before its end it answers the queries
+      # that still wait for their engine, and the kubelet must not kill it
+      # earlier. Raise both together. With leader election (overlays/ha) the
+      # handover comes first: see the grace period there.
       terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true

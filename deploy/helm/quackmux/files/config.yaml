@@ -15,6 +15,13 @@ server:
   # "quackmux-session-key"; must be identical on all replicas. With it,
   # sessions survive gateway restarts and leader changes.
   sessionKeyFile: /etc/quackmux/session/key
+  # At shutdown the gateway closes its Quack listener and lets the requests
+  # in flight run this long. Without leader election a rollout (Recreate)
+  # starts the new gateway only after the old one has ended: every second of
+  # the drain is an outage for all clients. Long drains need overlays/ha.
+  # The grace period of the pod must exceed it: 45s in deployment.yaml; the
+  # Helm chart computes it.
+  drainTimeout: 30s
   # HTTPS directly on the gateway (mount a TLS Secret, see README.md):
   # tls:
   #   certFile: /etc/quackmux/tls/tls.crt

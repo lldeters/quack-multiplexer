@@ -155,11 +155,15 @@ securityContext:
   capabilities:
     drop: [ALL]
 
-# server.shutdownTimeout (30s) bounds the shutdown, plus margin; raise both
-# together. The chart refuses a value that is not greater than
-# server.shutdownTimeout: shortly before it the gateway answers the queries
-# that still wait, and the kubelet must not kill it earlier.
-terminationGracePeriodSeconds: 45
+# Grace period of the gateway pod. null: computed from the configuration,
+# server.drainTimeout + 15s (45 with the shipped one), with ha.enabled
+# ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout + 15s
+# (578). The chart refuses a value that is not greater than that sum without
+# the 15s: shortly before the end of the drain the gateway answers the
+# queries that still wait, and the kubelet must not kill it earlier. Above
+# 600 the cluster autoscaler still kills the pod after 600s when it removes
+# a node (--max-graceful-termination-sec); shorten server.drainTimeout then.
+terminationGracePeriodSeconds: null
 
 # For Prometheus setups that discover targets by annotation.
 podAnnotations:
