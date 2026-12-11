@@ -177,3 +177,38 @@ func TestConnectWaitingForEngineEndsWithLeadership(t *testing.T) {
 	}
 	r.Cancel()
 }
+
+// The same for a session of its own engine (share level CONNECTION): that
+// engine belongs to a session id that only this process knows, and the
+// gateway that serves next opens the handshake as a session of its own. So
+// the engine is terminated instead of being left to idle there (where it
+// would count against the user's engine limits).
+func TestConnectionEngineOfAHandshakeEndsWithLeadership(t *testing.T) {
+	prov := fake.New()
+	prov.NeverReady = true
+	h := newHarness(t, "engine: {startupTimeout: 5m}\n", prov)
+	done := make(chan []byte, 1)
+	go func() { done <- h.post(connectMsg("tok?user=alice&share_level=connection"), nil) }()
+	var id string
+	eventually(t, "the handshake waiting for its engine", func() bool {
+		for _, v := range h.engines.List() {
+			if v.State == engine.StateStarting && v.Reserved == 1 && v.ShareLevel == string(engine.ShareConnection) {
+				id = v.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	h.cancel() // the leadership ended
+	select {
+	case body := <-done:
+		mustError(t, body, "this gateway is handing over to another gateway or shutting down")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the handshake still waits after the leadership ended")
+	}
+	eventually(t, "the session's own engine terminated", func() bool { return prov.Server(id) == nil })
+	if got := counter(t, h.met, "quackmux_engines_terminated_total", "reason", "handover"); got != 1 {
+		t.Fatalf("engines terminated with reason handover: %v, want 1", got)
+	}
+}

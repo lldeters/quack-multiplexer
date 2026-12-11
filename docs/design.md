@@ -404,7 +404,10 @@ das Gateway keine Queries.
   Gruppen nicht: Für übernommene Sessions nimmt das Gateway sie bei `auth.mode` `static` aus der aktuellen
   Benutzerdatei und bei `none` aus `auth.none.defaultGroups`. Bei `jwt` kennt es sie nicht, dort gelten nur Overrides
   mit `users`; `quackmux validate` warnt vor Overrides nach Gruppen, die das Limit bestimmen. Mit Leader-Election
-  bricht nur ein Prozess mit frischer Lease Queries ab (wie Reaper und Reconciler, Abschnitt 6).
+  bricht nur ein Prozess mit frischer Lease Queries ab (wie Reaper und Reconciler, Abschnitt 6). Ausnahme ist der
+  Drain eines Leaders nach seiner Übergabe: Er bricht Queries seiner Sessions weiter über ihre eigene, von
+  `{0,0}` verschiedene `query_uuid` ab, denn die Engine beendet dann nur diese Anweisung, nie eine des
+  Nachfolgers (`proxy.Options.DrainFence`, siehe „Laufende Requests beim Shutdown“).
 * **Herunterfahren:** `AbortQueries` beantwortet auch ein PREPARE, das noch auf ein CANCEL wartet („the gateway is
   shutting down; the query did not run“). Ein `DISCONNECT`, das noch auf das Limit wartet, schickt das Gateway beim
   Herunterfahren sofort.
@@ -496,8 +499,10 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     `ha.handoverTimeout` keine Replika, bekommt der Request HTTP 200 und `ERROR_RESPONSE` „quackmux: gateway is
     not ready: <Grund>; no gateway served within ha.handoverTimeout“ (`outcome="held_timeout"`); er lief nicht.
     Nur ein Request, der schon weitergeleitet wurde, bekommt sofort „quackmux: gateway is not ready: <Grund>“
-    (`not_leader` auf einem Follower, sonst `not_ready`), ohne dass sein Body gelesen wird; die weiterleitende
-    Replika versucht es dann erneut.
+    mit dem Kopf `X-Quackmux-Not-Ready: 1` (`not_leader` auf einem Follower, sonst `not_ready`), ohne dass sein
+    Body gelesen wird; die weiterleitende Replika versucht es dann erneut. Trägt er einen gültigen Relay-Kopf,
+    warnt ein Follower dabei nicht (nur eine Debug-Zeile): Ihn schickte eine Replika, die ihn noch für den Leader
+    hielt (ein Leaderwechsel), kein Service, der das Label nicht auswählt.
   * Übernimmt ein Leader eine abgelaufene Lease, entfernt er das Label vom Pod des vorigen Halters
     (`Elector.Displaced`): Dessen Node kann weg sein, und der Pod gilt dann noch bis zu 50 s als ready
     (`node-monitor-grace-period` des Node-Controllers).
@@ -535,7 +540,8 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
      Endpoints, solange kein Endpoint des Service ready ist (Fallback auf „terminating endpoints“). Clients
      erreichen ihn also weiter, über den Service und über ihre Keep-Alive-Verbindungen. Er führt nichts Neues
      aus, sondern hält ihre Requests an (siehe oben) und beantwortet nur `HEARTBEAT` und `DISCONNECT` seiner
-     eigenen Sessions selbst.
+     eigenen Sessions selbst, und das nur, solange keine andere Replika bedient (danach leitet er auch sie
+     weiter, siehe „Weiterleiten“).
   2. *Lease freigeben:* Sofort, er wartet höchstens `ha.renewDeadline + 1 s` auf die Freigabe. Ein Follower,
      der schon wartet, bewirbt sich binnen `2,2 × ha.retryPeriod` (Jitter von client-go) und übernimmt. Ein
      frisch gestarteter Prozess bewirbt sich erst nach `3 × ha.retryPeriod` und ist erst dann ready; ein Rollout
@@ -582,27 +588,61 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     Session-ID. Ein ungültiger Kopf wird ignoriert (Warnung höchstens einmal pro Minute, „ignoring an invalid
     X-Quackmux-Relay header“).
   * *Hop-Limit 1:* Ein Request mit dem Kopf, gültig oder nicht, wird nie noch einmal weitergeleitet. Erreicht er
-    eine Replika, die nicht (mehr) bedient, antwortet sie sofort „gateway is not ready“ (siehe oben), und die
-    weiterleitende Replika fragt erneut, wer bedient. Den Kopf eines Clients reicht sie nicht durch; außer
-    `X-Quackmux-*` gehen nur `Origin` und `Content-Type` mit, `User-Agent` ist `quackmux`.
+    eine Replika, die nicht (mehr) bedient, antwortet sie sofort „gateway is not ready“ mit dem Kopf
+    `X-Quackmux-Not-Ready: 1` (siehe oben), und die weiterleitende Replika fragt erneut, wer bedient. Ebenso
+    antwortet eine Replika auf einen weitergeleiteten Handshake, dessen Engine noch startete, als ihre
+    Leader-Rolle endete (`engine.ErrNotLeader`, `quackmux_connect_failures_total{reason="not_ready"}`): Die
+    weiterleitende Replika hat ihn ganz im Speicher und schickt ihn an das Gateway, das danach bedient. Den Kopf
+    eines Clients reicht sie nicht durch; außer `X-Quackmux-*` gehen nur `Origin` und `Content-Type` mit,
+    `User-Agent` ist `quackmux`.
   * *Body:* Bis `server.upstream.maxBufferedRequestBytes` und solange `server.upstream.bufferBudgetBytes` (je
     Benutzer `maxBufferedBytesPerUser`) reicht, puffert die Replika den Body und kann ihn erneut senden; andere
     gehen gestreamt und höchstens einmal hinaus. Gestreamte Bodies und gepufferte über 1 MiB gehen mit `Expect:
     100-continue`: Eine Replika, die nicht bedient, antwortet „not ready“, ohne den Body zu lesen, und ein
     gestreamter Body bleibt so für den nächsten Versuch ungelesen (antwortet die Gegenseite nicht binnen 1 s, geht
     er trotzdem hinaus).
-  * *Wiederholen:* Antwortet die Gegenseite „quackmux: gateway is not ready“ (die ganze `ERROR_RESPONSE`), lief
-    der Request dort nicht, und die Replika sendet ihn erneut; einen gestreamten Body aber nur, wenn noch nichts
-    davon hinausging, sonst bekommt der Client diese Antwort (`outcome="relay_failed"`). Ebenso nach einem Fehler,
-    bevor ein Byte des Bodys hinausging (etwa beim Verbindungsaufbau). Sie versucht es bis zur Frist des Haltens
-    (Beginn + `ha.handoverTimeout`), mit Backoff von 100 ms, verdoppelt bis 500 ms, und fragt jedes Mal neu, wer
-    bedient. Bricht dagegen die Verbindung oder die Antwort ab, nachdem der Body hinausging, oder antwortet die
-    Gegenseite mit einem anderen HTTP-Status als 200, sendet sie nichts erneut: Der Client bekommt einen Fehler,
-    der sagt, ob der Request gelaufen sein kann („…; it may have run“, `relay_failed`). Ein `PREPARE`, das beim
-    Abbruch der Queries im Drain noch weitergeleitet wartet, bekommt „the request was relayed to the serving
-    gateway, cancelled, and may have run“. Ging nichts hinaus (kein Nachfolger, kein Verbindungsaufbau, falsches
-    Zertifikat, nur „not ready“-Antworten bis zur Frist, Shutdown), lief der Request nicht, und der Client bekommt
-    die Absage des Haltens.
+  * *Wiederholen:* Antwortet die Gegenseite mit dem Kopf `X-Quackmux-Not-Ready: 1` und einer ganzen
+    `ERROR_RESPONSE` „quackmux: gateway is not ready…“, lief der Request dort nicht, und die Replika sendet ihn
+    erneut. Nur der Kopf zählt als Zeichen, nicht der Text allein: Den Kopf setzt nur das Gateway selbst, wenn
+    es einen Request nicht ausführt; die Köpfe der Antwort einer Engine reicht es nie durch, und aus einer
+    Antwort, die sie an den Client weitergibt, entfernt die Replika ihn. Eine Fehlermeldung einer Engine, deren
+    Text zufällig so beginnt, wird also nie wiederholt. Einen gestreamten Body sendet sie aber nur, wenn noch
+    nichts davon hinausging, sonst bekommt der Client diese Antwort (`outcome="relay_failed"`). Ebenso nach
+    einem Fehler, bevor ein Byte des Bodys hinausging (etwa beim Verbindungsaufbau). Sie versucht es bis zur
+    Frist des Haltens (Beginn + `ha.handoverTimeout`), mit Backoff von 100 ms, verdoppelt bis 500 ms, und fragt
+    jedes Mal neu, wer bedient; gibt die Übergabe vorher auf, endet auch das Weiterleiten. Bricht dagegen die
+    Verbindung oder die Antwort ab, nachdem der Body hinausging, oder antwortet die Gegenseite mit einem anderen
+    HTTP-Status als 200, sendet sie nichts erneut: Der Client bekommt einen Fehler, der sagt, ob der Request
+    gelaufen sein kann („…; it may have run“, `relay_failed`). Ein `PREPARE`, das beim Abbruch der Queries im
+    Drain noch weitergeleitet wartet, bekommt „the request was relayed to the serving gateway, cancelled, and
+    may have run“. Ging nichts hinaus, lief der Request nicht: Bediente bis zur Frist keine Replika (kein
+    Nachfolger, kein Verbindungsaufbau, nur „not ready“-Antworten) oder gab die Übergabe auf, bekommt der
+    Client die Absage des Haltens (`held_timeout`). Scheiterte die Weiterleitung aus einem anderen Grund (ein
+    falsches Zertifikat, der Shutdown), bekommt er „quackmux: gateway is not ready: <Grund>; relaying the
+    request to the gateway that serves failed (<Fehler>); the request did not run, try again“
+    (`outcome="relay_failed"`, `quackmux_hold_seconds{result="relay_failed"}`). Ein gehaltener Handshake, der
+    so endet, zählt außerdem in `quackmux_connect_failures_total{reason="not_ready"}`.
+  * *Selbst bedienen:* Beginnt die haltende Replika selbst zu bedienen (ein Follower, der übernimmt), während
+    ein Request noch in der Weiterleitung wartet, bedient sie ihn selbst, wenn sie seinen Body gepuffert hat
+    oder noch nichts davon gelesen hat; nur ein gestreamter Body, der schon zum Teil hinausging, bekommt die
+    Absage.
+  * *Eigene Sessions:* `HEARTBEAT` und `DISCONNECT` einer Session, die die Replika selbst bedient hat,
+    beantwortet sie nur selbst, solange keine andere Replika bedient (der Client wartet auf das `DISCONNECT`
+    seines `DETACH` nur 2 s). Bedient eine, leitet sie auch diese weiter: Der Nachfolger kann die Session
+    schon übernommen haben (ein anderer Request von ihr ging bereits an ihn), und nur seine Kopie kann sie
+    beenden. Bestätigt er ein weitergeleitetes `DISCONNECT`, schließt die Replika ihre Kopie ohne zweites
+    `DISCONNECT` an die Engine; sonst (Fehler, keine vollständige Antwort) wie bei einer eigenen Antwort, mit
+    `DISCONNECT`. Für den ganzen Weg hat sie 1 s ab Ankunft des Requests: Die Suche nach der Replika, die
+    bedient (ohne frisches Ergebnis im Cache eine Anfrage an den API-Server), und jeder Versuch enden
+    spätestens dann; eine Suche ohne Ergebnis zählt als „keine bedient“. Bleibt die Antwort bis dahin aus (ein
+    Verbindungsaufbau, den eine NetworkPolicy verschluckt, ein Nachfolger, dessen Übernahme der Session auf die
+    Engine wartet) oder scheitert ein Versuch, auch nachdem der Request hinausging, antwortet sie doch selbst:
+    Beide dürfen zweimal laufen. Ein `DISCONNECT` beantwortet sie außerdem immer selbst, solange das
+    Query-Zeitlimit noch eine Query der Session abbrechen muss, die sie weiterleitet (siehe „Schließen der
+    Session“): Der Nachfolger kennt die Query nicht und schickte der Engine sein `DISCONNECT` sofort, danach
+    liefe sie über ihr Limit hinaus. So wartet das `DISCONNECT` an die Engine, bis das Limit die Query anhand
+    ihrer uuid abgebrochen hat, was die Replika auch im Drain noch tut. Eine Kopie der Session, die der
+    Nachfolger schon übernommen hatte, endet in diesem Fall erst mit ihrer Heartbeat-Lease.
   * *TLS:* Mit `server.tls` spricht die Replika HTTPS zur Gegenseite und akzeptiert nur deren Blatt-Zertifikat,
     wenn es ihrem eigenen gleicht: dem beim Start geladenen oder dem aktuellen in ihrer Zertifikatsdatei (bei
     Abweichung höchstens alle 10 s neu gelesen). Hostname und CA prüft sie nicht, eine Pod-IP steht in keinem
@@ -634,9 +674,12 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     das eine Wiederholung annimmt.
   * Offene FETCHes und Uploads dürfen dagegen abbrechen: Wiederholt libcurl einen davon, liefert die Engine
     denselben Batch noch einmal bzw. verwirft doppelte Uploads; sonst bekommt der Client einen Fehler.
-  * Das Query-Zeitlimit bricht auf einem Leader, der die Lease freigegeben hat, keine Query mehr ab (nur ein
-    Prozess mit frischer Lease bricht Queries ab, 5.3); dort läuft eine Query höchstens bis kurz vor Ende von
-    `server.drainTimeout`.
+  * Das Query-Zeitlimit bricht auf einem Leader, der die Lease freigegeben hat, eine Query nur noch über ihre
+    eigene `query_uuid` ab (`proxy.Options.DrainFence`): Das CANCEL geht an die Verbindung einer Session, deren
+    Requests dieser Prozess noch weiterreicht, und die Engine beendet nur die Anweisung mit dieser uuid; eine
+    Anweisung, die der Nachfolger inzwischen dort ausführt, trifft es nicht. Eine Query mit `query_uuid {0,0}`
+    bräche alles ab, was auf der Verbindung läuft; sie bricht weiter nur ein Prozess mit frischer Lease ab
+    (5.3), auf dem alten Leader läuft sie höchstens bis kurz vor Ende von `server.drainTimeout`.
   * Die Grace-Period des Pods muss `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` (ohne HA
     nur `server.drainTimeout`) mit Reserve abdecken; das Helm-Chart berechnet sie (Summe plus 15 s). Der
     Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s
@@ -653,9 +696,14 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   Gateway ohne HA weiter: Das schiebt sie nur hinaus. Jeder Engine-Start prüft den Fence direkt vor dem Anlegen,
   nicht nur der persistenter Profile. Ein `ATTACH`, das beim Ende der Leader-Rolle noch auf den Start seiner
   Engine wartet, gibt das Warten auf (`engine.ErrNotLeader`); die Engine startet weiter, und der nächste Leader
-  übernimmt sie. Mit HA leitet das Gateway den Handshake, den es noch im Speicher hat, an den Nachfolger weiter
-  (Frist `ha.handoverTimeout`). Nur wenn das nicht geht, bekommt der Client „could not provide an engine: this
-  gateway is handing over to another gateway or shutting down; … try again shortly“.
+  übernimmt sie. Ausnahme ist eine Engine mit `share_level=connection`, die dieser Handshake selbst gestartet
+  oder aus dem Warm-Pool genommen hat und die sonst niemand nutzt: Sie gehört zu genau dieser Session-ID, und
+  der nächste Leader öffnet für den Handshake eine eigene Session und damit eine eigene Engine. Das Gateway
+  beendet sie deshalb (`quackmux_engines_terminated_total{reason="handover"}`), statt sie bis zum Idle-Reaper
+  liegen zu lassen; Engines mit `user`, `group` oder `server` startet es weiter. Mit HA leitet das Gateway den
+  Handshake, den es noch im Speicher hat, an den Nachfolger weiter (Frist `ha.handoverTimeout`). Nur wenn das
+  nicht geht, bekommt der Client „could not provide an engine: this gateway is handing over to another gateway
+  or shutting down; … try again shortly“.
 * Das Gateway beendet beim eigenen Shutdown **keine** Engines.
 
 ## 7. Engines in Kubernetes
@@ -830,10 +878,12 @@ Weitere Provider:
   * mit HA: `quackmux_is_leader`, `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}`.
     Gehaltene Requests zählt die haltende Replika in `quackmux_requests_total` mit `outcome="relayed"` (an die
     bedienende weitergeleitet; die zählt ihn ein zweites Mal mit ihrem eigenen Ergebnis), `relay_failed`
-    (weitergeleitet, aber ohne vollständige Antwort; kann gelaufen sein) oder `held_timeout` (abgelehnt, lief
-    nicht). `not_leader` zählt ein Follower nur noch, wenn er nicht weiterleiten darf, in der Praxis bei einem
-    schon weitergeleiteten Request. Dazu `quackmux_hold_seconds{result}` (Dauer des Haltens: `relayed`, `local`,
-    `timeout`, `client_gone`) und `quackmux_relay_seconds{result}` (Dauer der Weiterleitung: `relayed`,
+    (weitergeleitet, aber ohne vollständige Antwort, kann gelaufen sein; oder die Weiterleitung scheiterte aus
+    einem anderen Grund als der Zeit, bevor etwas hinausging, etwa am Zertifikat, dann lief er nicht) oder
+    `held_timeout` (bis zur Frist bediente keine Replika, oder die Übergabe gab auf; lief nicht). `not_leader`
+    zählt ein Follower nur noch, wenn er nicht weiterleiten darf, in der Praxis bei einem schon weitergeleiteten
+    Request. Dazu `quackmux_hold_seconds{result}` (Dauer des Haltens: `relayed`, `local`, `timeout`,
+    `relay_failed`, `client_gone`) und `quackmux_relay_seconds{result}` (Dauer der Weiterleitung: `relayed`,
     `relay_failed`, `not_sent`, `client_gone`, `client_error`)
 * **Audit-Log** (optional): jede Query (`PREPARE_REQUEST`) mit User, Session, Engine, `client_query_id` und
   gekürztem SQL als strukturierte Logzeile. Statements, die Zugangsdaten enthalten können (`CREATE SECRET`,

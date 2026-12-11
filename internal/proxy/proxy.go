@@ -75,8 +75,10 @@ type Gateway struct {
 	// if no limit is configured.
 	limits *queryLimits
 	// fence, if set, must report true for the query time limit to cancel
-	// queries on engines (see Options.Fence).
-	fence func() bool
+	// queries on engines (see Options.Fence); drainFence lets it cancel
+	// queries by their own uuid without (see Options.DrainFence).
+	fence      func() bool
+	drainFence func() bool
 
 	inFlight atomic.Int64
 
@@ -102,7 +104,7 @@ type Gateway struct {
 	relayPinWarned    atomic.Int64
 
 	// peer, holdTimeout and mayHold: see Options.Peer (hold.go).
-	peer        func() (string, bool)
+	peer        func(ctx context.Context) (string, bool)
 	holdTimeout time.Duration
 	mayHold     func() bool
 }
@@ -128,6 +130,16 @@ type Options struct {
 	// limit cancels queries only while it reports true: a leader that
 	// resumes after a freeze must not cancel what the new leader serves.
 	Fence func() bool
+	// DrainFence, if set, reports whether the query time limit may cancel a
+	// query by its own non-zero query uuid while Fence reports false (with
+	// leader election: while this process drains after its handover, when
+	// it no longer holds the lease). Such a CANCEL goes only to the
+	// connection of a session whose requests this process forwards, and the
+	// engine ends only the statement with that uuid: it cannot meet what the
+	// gateway that serves now runs. Without it the limit would wait for the
+	// end of the drain (server.drainTimeout). A CANCEL of whatever runs
+	// (the zero uuid) still needs Fence.
+	DrainFence func() bool
 	// SessionKey is the secret that seals connection ids, shared by all
 	// replicas (server.sessionKeyFile or QUACKMUX_SESSION_KEY). A key
 	// derived from it signs and checks the relay header (relay.go): with
@@ -142,11 +154,14 @@ type Options struct {
 	PreviousSessionKeys [][]byte
 	// Peer, if set, returns the address (host:port) of the gateway replica
 	// that serves now, or false while none other does (with leader
-	// election: the leader, ha.PeerFinder). A request that this replica
-	// cannot serve (Ready) is then held until a replica serves, at most
-	// HoldTimeout, and relayed to it or served here (hold.go). Without Peer,
-	// or without a session key (no relay), it is refused at once.
-	Peer func() (addr string, ok bool)
+	// election: the leader, ha.PeerFinder). ctx bounds how long it may take
+	// to find out: a lookup that ctx cuts short counts as none, and a
+	// result at hand (a cache) should be returned even after ctx ended. A
+	// request that this replica cannot serve (Ready) is then held until a
+	// replica serves, at most HoldTimeout, and relayed to it or served here
+	// (hold.go). Without Peer, or without a session key (no relay), it is
+	// refused at once.
+	Peer func(ctx context.Context) (addr string, ok bool)
 	// HoldTimeout bounds the hold (ha.handoverTimeout).
 	HoldTimeout time.Duration
 	// MayHold, if set, reports whether requests may still be held: a leader
@@ -160,7 +175,7 @@ func New(o Options) *Gateway {
 	uc := o.Config.Server.Upstream
 	g := &Gateway{
 		cfg: o.Config, auth: o.Auth, engines: o.Engines, sessions: o.Sessions, up: o.Upstream,
-		log: o.Log.With("component", "proxy"), met: o.Metrics, now: time.Now, ready: o.Ready, fence: o.Fence,
+		log: o.Log.With("component", "proxy"), met: o.Metrics, now: time.Now, ready: o.Ready, fence: o.Fence, drainFence: o.DrainFence,
 		buffers: newBufferBudget(uc.BufferBudgetBytes, uc.MaxBufferedBytesPerUser),
 		peer:    o.Peer, holdTimeout: o.HoldTimeout, mayHold: o.MayHold,
 	}
@@ -460,14 +475,30 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 			// leadership ended while the handshake waited for an engine to
 			// start. No engine saw the handshake, so it can simply be sent
 			// again: the gateway that serves next finds the engine, also
-			// one that is still starting. Like a leader that steps down
-			// (refuseNotReady), it counts as "not_ready": "not_leader" is
-			// the alarm for traffic that reaches a follower.
+			// one that is still starting (a CONNECTION engine of this
+			// process's session id is terminated instead: the next gateway
+			// opens a session of its own, see engine.Manager.wait). Like a
+			// leader that steps down (refuseNotReady), it counts as
+			// "not_ready": "not_leader" is the alarm for traffic that
+			// reaches a follower.
+			if IsRelayed(r) {
+				// A peer relayed the handshake here (hop limit 1): it holds
+				// the whole handshake and sends it on to the gateway that
+				// serves next, after this "not ready" (NotReadyHeader).
+				g.log.Info("relayed handshake answered as not ready: this gateway may no longer start engines (handover or shutdown); "+
+					"the relaying gateway sends it on", "user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr)
+				if g.met != nil {
+					g.met.ConnectFailures.WithLabelValues("not_ready").Inc()
+				}
+				writeNotReady(w, notReadyPrefix+": this gateway may no longer start engines (handing over or shutting down); "+
+					"the connection was not opened")
+				return "not_ready"
+			}
 			if g.mayRelay(r) {
 				// The gateway that serves next takes the handshake: it
 				// finds the engine, also one that is still starting.
 				outcome, err := g.Relay(w, r, RelayRequest{Peer: g.peer, Message: body, Type: wire.TypeConnectionRequest,
-					Deadline: g.now().Add(g.holdTimeout)})
+					Deadline: g.now().Add(g.holdTimeout), Hold: g.holding})
 				if err == nil {
 					g.log.Info("handshake relayed to the gateway that serves now: this gateway may no longer start engines (handover or shutdown)",
 						"user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr, "outcome", outcome)

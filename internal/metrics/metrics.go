@@ -15,10 +15,13 @@ const (
 	OutcomeRelayed = "relayed"
 	// OutcomeRelayFailed: the relay could not deliver an answer of the
 	// serving gateway; the client got an ERROR_RESPONSE instead (or, when
-	// the answer broke off midway, a cut-off response).
+	// the answer broke off midway, a cut-off response). A held request that
+	// could not be relayed for another reason than time (a peer certificate
+	// that does not match, the shutdown) counts so too; it did not run.
 	OutcomeRelayFailed = "relay_failed"
 	// OutcomeHeldTimeout: no gateway replica served within ha.handoverTimeout
-	// while the request was held; it did not run.
+	// while the request was held (or the handover gave up holding); it did
+	// not run.
 	OutcomeHeldTimeout = "held_timeout"
 )
 
@@ -142,7 +145,8 @@ func New() *Metrics {
 			Name: "quackmux_hold_seconds",
 			Help: "Time a Quack request waited on a gateway replica that does not serve (a follower, a leader that starts or hands " +
 				"over) until a replica served, by result (relayed: it went to the replica that serves; local: this replica " +
-				"served it; timeout: none served within ha.handoverTimeout; client_gone: the client left).",
+				"served or answered it; timeout: none served within ha.handoverTimeout; relay_failed: relaying it failed for " +
+				"another reason, it did not run; client_gone: the client left).",
 			Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30},
 		}, []string{"result"}),
 		Bytes: prometheus.NewCounterVec(prometheus.CounterOpts{

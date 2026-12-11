@@ -9,6 +9,7 @@ func TestTerminationLabel(t *testing.T) {
 		"failed: " + GatewayDeadlinePassed + " at 2030-01-01T00:00:00Z: no gateway renewed it": "expired",
 		GatewayDeadlinePassed + " at 2030-01-01T00:00:00Z":                                     "expired",
 		"replaced (spec changed)": "replaced",
+		reasonHandover:            "handover",
 		"something new":           "other",
 	} {
 		if got := terminationLabel(reason); got != want {

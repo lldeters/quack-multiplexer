@@ -428,7 +428,7 @@ func cmdServe(args []string) error {
 	// requests that reach it until one serves, and relays them there (proxy,
 	// hold.go): the peer finder names the replica that serves.
 	var peers *ha.PeerFinder
-	var peer func() (string, bool)
+	var peer func(context.Context) (string, bool)
 	if elector != nil {
 		rd.holding = &holding
 		port, err := ha.ListenPort(cfg.Server.Listen)
@@ -440,8 +440,10 @@ func cmdServe(args []string) error {
 		if peers, err = ha.NewPeerFinder(po); err != nil {
 			return err
 		}
-		peer = func() (string, bool) {
-			ctx, cancel := context.WithTimeout(context.Background(), ha.DefaultPeerRequestTimeout)
+		peer = func(ctx context.Context) (string, bool) {
+			// A cached result comes back at once; a lookup takes as long as
+			// the caller allows, at most one request timeout.
+			ctx, cancel := context.WithTimeout(ctx, ha.DefaultPeerRequestTimeout)
 			defer cancel()
 			p, ok, err := peers.Current(ctx)
 			if err != nil || !ok {
@@ -452,7 +454,11 @@ func cmdServe(args []string) error {
 	}
 	gw := proxy.New(proxy.Options{Config: cfg, Auth: authn, Engines: engines, Sessions: sessions, Upstream: up, Log: log, Metrics: met,
 		Ready: serving, Fence: fence, SessionKey: key, PreviousSessionKeys: previousKeys,
-		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() }})
+		Peer: peer, HoldTimeout: cfg.HA.HandoverTimeout.Duration, MayHold: func() bool { return !gaveUp.Load() },
+		// The query time limit keeps cancelling this process's own queries
+		// by their uuid while it drains after the handover (fresh ||
+		// stopping); a cancel of whatever runs still needs a fresh lease.
+		DrainFence: func() bool { return (fence != nil && fence()) || stopping.Load() }})
 
 	adminToken, err := readTokenFile(cfg.Admin.TokenFile)
 	if err != nil {
