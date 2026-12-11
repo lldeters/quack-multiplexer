@@ -5,10 +5,12 @@ overlays/ha/deployment-patch.yaml).
 Without leader election exactly one gateway process may manage the engines:
 one replica and the Recreate strategy (a rolling update would briefly run two
 gateways that both launch and reap engines). Sessions survive the restart
-(sealed connection ids, the kept session key); only requests that are running
-at that moment fail. With ha.enabled every healthy replica is ready, and a
-rollout starts a new pod before it removes an old one; the leader gives its
-pod a deletion cost, so a rollout hands over exactly once.
+(sealed connection ids, the kept session key), but a rollout is a short
+outage: the old gateway drains (server.drainTimeout), and new requests fail
+until the new one is ready. With ha.enabled every healthy replica is ready,
+and a rollout starts a new pod before it removes an old one; the leader gives
+its pod a deletion cost, so a rollout hands over exactly once, and the
+successor serves while the old leader drains.
 
 The gateway reads its configuration once at start-up. A changed one has a
 ConfigMap of a new name (configmap.yaml), so it rolls out, and the pods of
@@ -58,7 +60,7 @@ spec:
       # The Service would otherwise inject <NAME>_SERVICE_* and <NAME>_PORT*
       # variables into the container.
       enableServiceLinks: false
-      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ include "quackmux.terminationGracePeriodSeconds" . }}
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}

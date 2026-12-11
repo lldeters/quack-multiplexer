@@ -72,10 +72,24 @@ type ServerConfig struct {
 	// IdleTimeout for keep-alive client connections (default 300s, the stock
 	// quack_server_keep_alive_timeout).
 	IdleTimeout Duration `json:"idleTimeout,omitempty"`
-	// ShutdownTimeout bounds the graceful drain of in-flight requests.
+	// DrainTimeout is how long the requests in flight may still run after
+	// the Quack listener closed at shutdown (default 30s; with ha.enabled
+	// 9m, within the 10 min to which the cluster autoscaler caps the grace
+	// period of an eviction). Shortly before it ends, the gateway answers
+	// the queries that still wait for their engine with an error, so that
+	// no client sends one again; what still runs at the end is cut off. 0s:
+	// no drain. Without leader election every second of it is an outage of
+	// a rollout (strategy Recreate).
+	DrainTimeout Duration `json:"drainTimeout,omitempty"`
+	// ShutdownTimeout is the deprecated name of DrainTimeout, used when
+	// DrainTimeout is not set.
 	ShutdownTimeout Duration `json:"shutdownTimeout,omitempty"`
 	// Upstream configures the gateway's HTTP client towards engines.
 	Upstream UpstreamConfig `json:"upstream"`
+
+	// drainTimeoutFromAlias records that DrainTimeout was taken from
+	// ShutdownTimeout (for the warning).
+	drainTimeoutFromAlias bool
 }
 
 // TLSConfig enables HTTPS on a listener.
@@ -531,11 +545,31 @@ type HAConfig struct {
 	// Quack listener open after it removed its leader label: until
 	// kube-proxy has caught up, it still sends new connections to the pod,
 	// which then get an answer at once instead of hanging in connect once
-	// the pod is gone. It counts towards server.shutdownTimeout and must be
-	// shorter (default 3s, at most half of server.shutdownTimeout; 0s turns
-	// it off).
+	// the pod is gone (default 3s; 0s turns it off). The drain
+	// (server.drainTimeout) starts after it.
 	DeregistrationDelay Duration `json:"deregistrationDelay,omitempty"`
+	// HandoverTimeout bounds the handover of a leader that shuts down: it
+	// waits at most this long for a successor that serves (default 20s). It
+	// must stay below 30s, the http_timeout after which clients that pin
+	// ssl_fingerprint give up on a request. The grace period of the pod
+	// covers it: ha.handoverTimeout + ha.deregistrationDelay +
+	// server.drainTimeout plus a margin.
+	HandoverTimeout Duration `json:"handoverTimeout,omitempty"`
 }
+
+// Defaults of server.drainTimeout without and with leader election, and of
+// ha.handoverTimeout and ha.deregistrationDelay.
+const (
+	DefaultDrainTimeout        = 30 * time.Second
+	DefaultHADrainTimeout      = 9 * time.Minute
+	DefaultHandoverTimeout     = 20 * time.Second
+	DefaultDeregistrationDelay = 3 * time.Second
+)
+
+// MaxHandoverTimeout is the bound of ha.handoverTimeout (exclusive): the
+// default http_timeout of DuckDB clients that pin ssl_fingerprint
+// (docs/research-notes.md), after which they give up on a request.
+const MaxHandoverTimeout = 30 * time.Second
 
 // LogConfig controls logging.
 type LogConfig struct {
@@ -625,7 +659,20 @@ func (c *Config) ApplyDefaults() {
 	setInt(&s.MaxHandshakeBytes, 64<<10)
 	setDur(&s.ReadHeaderTimeout, 30*time.Second)
 	setDur(&s.IdleTimeout, 300*time.Second)
-	setDur(&s.ShutdownTimeout, 30*time.Second)
+	if !s.DrainTimeout.IsSet() && s.ShutdownTimeout.IsSet() {
+		// The deprecated name.
+		s.DrainTimeout, s.drainTimeoutFromAlias = s.ShutdownTimeout, true
+	}
+	if c.HA.Enabled {
+		// A successor serves meanwhile, so the drain delays nobody; with the
+		// handover it stays within the cap of the cluster autoscaler
+		// (shutdownWarnings).
+		setDur(&s.DrainTimeout, DefaultHADrainTimeout)
+	} else {
+		// Without leader election every second of the drain is an outage of
+		// a rollout (Recreate).
+		setDur(&s.DrainTimeout, DefaultDrainTimeout)
+	}
 	setStr(&s.Banner, "This is a quackmux gateway for DuckDB Quack. Use ATTACH 'quack:...' to connect here.\n")
 	if s.AllowedOrigins == nil {
 		if c.Auth.Mode == "none" {
@@ -771,10 +818,10 @@ func (c *Config) ApplyDefaults() {
 	setDur(&h.LeaseDuration, 15*time.Second)
 	setDur(&h.RenewDeadline, 10*time.Second)
 	setDur(&h.RetryPeriod, 2*time.Second)
-	// The delay counts towards server.shutdownTimeout: by default 3s, but
-	// at most half of it, so that a short shutdown timeout stays valid
-	// without the setting and leaves time to drain.
-	setDur(&h.DeregistrationDelay, min(3*time.Second, max(s.ShutdownTimeout.Duration, 0)/2))
+	// The drain (server.drainTimeout) starts only after the handover and
+	// the delay, so neither takes time from it.
+	setDur(&h.DeregistrationDelay, DefaultDeregistrationDelay)
+	setDur(&h.HandoverTimeout, DefaultHandoverTimeout)
 
 	setStr(&c.Log.Level, "info")
 	setStr(&c.Log.Format, "json")
@@ -980,12 +1027,21 @@ func (c *Config) Validate() error {
 	if c.HA.Enabled && c.Server.SessionKeyFile == "" && os.Getenv("QUACKMUX_SESSION_KEY") == "" {
 		add("ha.enabled requires a shared session key (server.sessionKeyFile or QUACKMUX_SESSION_KEY)")
 	}
-	if d := c.HA.DeregistrationDelay.Duration; d < 0 {
+	if d := c.Server.DrainTimeout.Duration; d < 0 {
+		field := "server.drainTimeout"
+		if c.Server.drainTimeoutFromAlias {
+			field = "server.shutdownTimeout"
+		}
+		add("%s must not be negative", field)
+	}
+	if c.HA.DeregistrationDelay.Duration < 0 {
 		add("ha.deregistrationDelay must not be negative")
-	} else if c.HA.Enabled && d > 0 && d >= c.Server.ShutdownTimeout.Duration {
-		// The delay counts towards the shutdown deadline; the drain of the
-		// in-flight requests follows it.
-		add("ha.deregistrationDelay (%s) must be shorter than server.shutdownTimeout (%s)", d, c.Server.ShutdownTimeout.Duration)
+	}
+	if d := c.HA.HandoverTimeout.Duration; d <= 0 || d >= MaxHandoverTimeout {
+		// Clients that pin ssl_fingerprint give up on a request after
+		// http_timeout, 30s by default.
+		add("ha.handoverTimeout (%s) must be positive and below %s, the http_timeout of clients that pin ssl_fingerprint",
+			d, MaxHandoverTimeout)
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":

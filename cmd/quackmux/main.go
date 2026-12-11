@@ -545,35 +545,33 @@ func cmdServe(args []string) error {
 		}
 	}
 
-	// Graceful shutdown: stop accepting, let in-flight requests finish. Engines
-	// keep running; sessions are adopted by the next gateway process.
-	timeout := cfg.Server.ShutdownTimeout.Duration
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	// Shortly before the deadline, queries that still wait for their engine
-	// are answered with an error: a request that ends unanswered when the
-	// process exits can be sent again by libcurl, and the query would run
-	// twice. Fetches and uploads in flight may be repeated safely.
-	abort := time.AfterFunc(timeout-min(timeout/4, 5*time.Second), gw.AbortQueries)
-	defer abort.Stop()
+	// Graceful shutdown: deregister, accept nothing new, let the requests in
+	// flight finish, then end. Engines keep running; sessions are adopted by
+	// the next gateway process.
 	stopping.Store(true)
 	if elector != nil {
 		// Take the pod out of the Service at once (by its label, without
 		// waiting for the readiness probe), hand the lease over and keep
 		// answering until kube-proxy has caught up (see handover). The
 		// background work ends with the leadership (and is fenced by its
-		// freshness anyway).
+		// freshness anyway). The handover is bounded by its own timeouts
+		// (label removal, release, ha.deregistrationDelay); the grace period
+		// of the pod covers it with ha.handoverTimeout and the delay.
 		handover{
 			keepAlives: quackSrv.SetKeepAlivesEnabled,
 			unlabel:    labeler.Close, unlabelTimeout: labelCloseTimeout,
 			release: cancelRun, released: electorDone, releaseTimeout: cfg.HA.RenewDeadline.Duration + time.Second,
 			served: started.Load, delay: cfg.HA.DeregistrationDelay.Duration, log: log,
-		}.run(shutdownCtx)
+		}.run(context.Background())
 	}
-	_ = quackSrv.Shutdown(shutdownCtx)
+	// Close the listeners and drain: server.drainTimeout counts from the
+	// close of the Quack listener, and so does the abort of the queries that
+	// still wait for their engine shortly before it (see drain).
+	shutdowns := []func(context.Context) error{quackSrv.Shutdown}
 	if adminSrv != nil {
-		_ = adminSrv.Shutdown(shutdownCtx)
+		shutdowns = append(shutdowns, adminSrv.Shutdown)
 	}
+	drain{timeout: cfg.Server.DrainTimeout.Duration, abortQueries: gw.AbortQueries, shutdown: shutdowns, log: log}.run()
 	// Without HA, the background work (engine events, session keep-alives)
 	// stops only once the in-flight requests are done.
 	cancelRun()

@@ -523,16 +523,38 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   erst nach `3 × ha.retryPeriod` und ist erst dann ready. So übernimmt ein Follower, der schon wartet; ein
   Rollout entfernt den alten Leader erst, wenn seine Ersatz-Pods bereit sind. Bis kube-proxy die Regeln erneuert
   hat (`minSyncPeriod` 1 s), leitet er neue Verbindungen noch zum alten Pod. Der hält seinen Listener deshalb
-  noch `ha.deregistrationDelay` (Default 3 s, bei kurzem `server.shutdownTimeout` dessen Hälfte) nach dem
-  Entfernen des Labels offen und beantwortet sie mit einem Fehler; ein beendeter Pod ließe sie bis zum Timeout des
-  Verbindungsaufbaus hängen (in kind gemessen; ein hängender Heartbeat blockiert das `DETACH` des Clients).
-  `test/e2e/kind/ha.sh` prüft die Verzögerung am Log des alten Leaders (h2, h4).
-* **Laufende Requests beim Shutdown:** Das Gateway wartet bis zu `server.shutdownTimeout` auf laufende Requests.
-  Kurz vor Ablauf (spätestens 5 s davor) beantwortet es Queries, die noch auf ihre Engine warten, mit einem
-  Fehler („the gateway is shutting down“) und bricht sie auf der Engine per CANCEL ab. Ein Request, der beim
-  Prozessende unbeantwortet bliebe, könnte libcurl auf einer neuen Verbindung erneut senden; die Query liefe
-  dann ein zweites Mal. Offene FETCHes und Uploads dürfen dagegen abbrechen: libcurl wiederholt sie beim nächsten
-  Gateway, und die Engine liefert denselben Batch noch einmal bzw. verwirft doppelte Uploads.
+  noch `ha.deregistrationDelay` (Default 3 s, `0s` schaltet ab) nach dem Entfernen des Labels offen und
+  beantwortet sie mit einem Fehler; ein beendeter Pod ließe sie bis zum Timeout des Verbindungsaufbaus hängen (in
+  kind gemessen; ein hängender Heartbeat blockiert das `DETACH` des Clients). Die Verzögerung nimmt dem Drain
+  keine Zeit, er beginnt erst danach. `ha.handoverTimeout` (Default 20 s) begrenzt die Übergabe. Er muss unter
+  30 s bleiben: Nach so langer Zeit geben Clients mit `ssl_fingerprint` einen Request auf (`http_timeout`, siehe
+  [research-notes.md](research-notes.md)). `test/e2e/kind/ha.sh` prüft die Verzögerung am Log des alten Leaders
+  (h2, h4).
+* **Laufende Requests beim Shutdown (Drain):** Das Gateway meldet sich ab, nimmt nichts Neues mehr an und wickelt
+  zuerst alles Laufende ab; erst danach endet es. Nach dem Schließen des Listeners wartet es bis zu
+  `server.drainTimeout` auf laufende Requests (Default 30 s, mit `ha.enabled` 9 min; der frühere Name
+  `server.shutdownTimeout` gilt, wenn `drainTimeout` fehlt). Die Frist zählt ab dem Schließen, mit HA also erst
+  nach Übergabe und `ha.deregistrationDelay`. Mit HA bedient währenddessen schon der Nachfolger. Ohne HA startet
+  ein Rollout (`Recreate`) das neue Gateway erst danach, und jede Sekunde des Drains ist Ausfall.
+  * Bei `drainTimeout − min(drainTimeout/4, 5 s)` nach dem Schließen beantwortet das Gateway Queries, die noch
+    auf ihre Engine warten, mit einem Fehler („the gateway is shutting down; the query was cancelled and may not
+    have run“) und bricht sie auf der Engine per CANCEL ab. Was am Ende der Frist noch läuft, bricht ab.
+  * Grund: Ein Request, der beim Prozessende unbeantwortet bliebe, könnte libcurl erneut senden. Das tut libcurl
+    nur auf einer wiederverwendeten Keep-Alive-Verbindung, die schließt, bevor ein Byte der Antwort ankam; dann
+    schickt es denselben POST auf einer neuen Verbindung noch einmal, und mit HA erreicht der den Nachfolger: Die
+    Query liefe ein zweites Mal. Auf einer frisch geöffneten Verbindung oder nach dem ersten Byte der Antwort
+    wiederholt libcurl nichts, der Client bekommt einen Fehler. Ohne HA gibt es während des Drains kein Gateway,
+    das eine Wiederholung annimmt.
+  * Offene FETCHes und Uploads dürfen dagegen abbrechen: Wiederholt libcurl einen davon, liefert die Engine
+    denselben Batch noch einmal bzw. verwirft doppelte Uploads; sonst bekommt der Client einen Fehler.
+  * Das Query-Zeitlimit bricht auf einem Leader, der die Lease freigegeben hat, keine Query mehr ab (nur ein
+    Prozess mit frischer Lease bricht Queries ab, 5.3); dort läuft eine Query höchstens bis kurz vor Ende von
+    `server.drainTimeout`.
+  * Die Grace-Period des Pods muss `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` (ohne HA
+    nur `server.drainTimeout`) mit Reserve abdecken; das Helm-Chart berechnet sie (Summe plus 15 s). Der
+    Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s
+    (`--max-graceful-termination-sec`); `quackmux validate` warnt, wenn die Summe plus 10 s darüber liegt, und ohne
+    HA bei einem Drain über einer Minute.
 * Das Gateway beendet beim eigenen Shutdown **keine** Engines.
 
 ## 7. Engines in Kubernetes
@@ -718,8 +740,10 @@ Weitere Provider:
 
 ## 10. Bekannte Grenzen
 
-* Läuft eine Query während eines Gateway-Restarts oder -Failovers, bekommt der Client einen Fehler, und die Query
-  wird auf der Engine abgebrochen (siehe 6). Die Session bleibt erhalten.
+* Fährt das Gateway herunter, laufen Requests bis zu `server.drainTimeout` weiter. Eine Query, die dann noch auf
+  ihre Engine wartet, bekommt einen Fehler und wird auf der Engine abgebrochen (siehe 6); bei einem Absturz oder
+  Failover bekommt der Client einen Fehler. Die Session bleibt erhalten. Ohne HA ist jeder Rollout eine
+  kurze Unterbrechung (`Recreate`); ohne Unterbrechung ersetzen lässt sich das Gateway nur mit HA.
 * Optionen per Header funktionieren nicht mit `ssl_fingerprint`-Pinning. Dieser Client-Pfad sendet keine
   Extra-Header. Dort Token-Optionen nutzen.
 * Das Gateway prüft kein SQL. Autorisierung innerhalb geteilter Engines bleibt Sache der Engine (Init-SQL,

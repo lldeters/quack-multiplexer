@@ -1,7 +1,8 @@
 # quackmux gateway configuration for the HA overlay (two replicas, leader
 # election). It replaces ../../base/config.yaml completely; keep both files
-# in sync - apart from the "ha" section they are identical. The Helm chart
-# ships a copy (deploy/helm/quackmux/files/config-ha.yaml, see base).
+# in sync - apart from server.drainTimeout and the "ha" section they are
+# identical. The Helm chart ships a copy
+# (deploy/helm/quackmux/files/config-ha.yaml, see base).
 # Every option with its default: examples/config.kubernetes.yaml
 
 server:
@@ -9,6 +10,13 @@ server:
   # Required with ha.enabled: all replicas must seal and open connection ids
   # with the same key (Secret "quackmux-session-key").
   sessionKeyFile: /etc/quackmux/session/key
+  # At shutdown the leader hands over first (ha below); then it closes its
+  # Quack listener and lets the requests in flight run this long, while its
+  # successor serves. 9m: with ha.handoverTimeout, ha.deregistrationDelay
+  # and 10s of margin within the 600s to which the cluster autoscaler caps
+  # the grace period of an eviction (600s in deployment-patch.yaml; the Helm
+  # chart computes it).
+  drainTimeout: 9m
   # tls:
   #   certFile: /etc/quackmux/tls/tls.crt
   #   keyFile: /etc/quackmux/tls/tls.key
@@ -185,9 +193,13 @@ ha:
   renewDeadline: 10s
   retryPeriod: 2s
   # A leader that shuts down answers new connections this long after it
-  # removed its label, until kube-proxy has caught up (part of
-  # server.shutdownTimeout).
+  # removed its label, until kube-proxy has caught up; the drain
+  # (server.drainTimeout) follows.
   deregistrationDelay: 3s
+  # Bound of the handover of a leader that shuts down: it waits at most
+  # this long for a successor that serves. Below 30s, the http_timeout of
+  # clients that pin ssl_fingerprint.
+  handoverTimeout: 20s
 
 log:
   level: info

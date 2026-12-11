@@ -36,8 +36,9 @@ type handover struct {
 	log            *slog.Logger
 }
 
-// run hands over. The delay ends early when ctx (the shutdown deadline)
-// ends.
+// run hands over. The delay ends early when ctx ends. The drain deadline
+// (server.drainTimeout) starts only after it, when the caller closes the
+// listener.
 func (h handover) run(ctx context.Context) {
 	h.keepAlives(false)
 	uctx, cancel := context.WithTimeout(context.Background(), h.unlabelTimeout)

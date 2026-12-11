@@ -92,6 +92,8 @@ Einstellungen, die jede Engine des Profils vor der ersten Session ausführt; Cli
 | `engine.maxLifetime` / `drainTimeout` | aus / 1 h | Alte Engines werden gedrained: keine neuen Sessions, alte laufen aus. |
 | `engine.replaceOnSpecChange` | an | Ändert sich ein Profil, werden Engines rollierend ersetzt. |
 | Neustart / Failover | – | Gateway-Connection-IDs sind versiegelte Routen (AES-GCM). Sessions überleben Neustarts und Leader-Wechsel, Engines werden wiedergefunden. |
+| `server.drainTimeout` | 30 s, mit `ha.enabled` 9 min | Beim Herunterfahren meldet sich das Gateway ab, nimmt nichts Neues mehr an und lässt laufende Requests so lange auslaufen, gezählt ab dem Schließen des Quack-Ports; erst danach endet es. Kurz vor Ablauf bekommen Queries, die noch auf ihre Engine warten, einen Fehler. Ohne HA ist jeder Rollout eine kurze Unterbrechung (`Recreate`); ohne Unterbrechung ersetzen lässt sich das Gateway nur mit HA, dort bedient ein Nachfolger schon während des Drains. Früherer Name: `server.shutdownTimeout`. |
+| `ha.handoverTimeout` | 20 s | Begrenzt die Übergabe an den Nachfolger beim Herunterfahren eines Leaders; muss unter 30 s bleiben (`http_timeout` von Clients mit `ssl_fingerprint`). Die Grace-Period des Pods deckt `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` ab. |
 | `engine.closeOrphanedConnections` | an (`static`: aus) | Nach einem Neustart räumt das Gateway die Verbindungen von Clients ab, die in der Downtime gestorben sind: Verbindungen ohne Session, deren Engine-Lease abgelaufen ist (nach `session.backendHeartbeatTimeout` plus `session.heartbeatGrace`, 1 h 15 s). |
 
 ## Schnellstart

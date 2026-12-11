@@ -85,7 +85,71 @@ func (c *Config) Warnings() []string {
 		warnings = append(warnings, c.gatewayTimeoutWarnings(names)...)
 	}
 	warnings = append(warnings, c.sizeDefaultWarnings()...)
+	warnings = append(warnings, c.shutdownWarnings()...)
 	return append(warnings, c.queryTimeoutWarnings()...)
+}
+
+// AutoscalerGraceCap is the longest grace period that the cluster autoscaler
+// gives a pod it evicts to remove a node (--max-graceful-termination-sec,
+// default 600s); the kubelet kills the gateway then.
+const AutoscalerGraceCap = 600 * time.Second
+
+// shutdownMargin is added to the shutdown budget for the comparison with
+// AutoscalerGraceCap: the end of the process after the drain, and the label
+// removal and lease release of the handover, which take milliseconds
+// normally and longer when the API is slow.
+const shutdownMargin = 10 * time.Second
+
+// longDrainWithoutHA is the longest server.drainTimeout without leader
+// election that gets no warning.
+const longDrainWithoutHA = time.Minute
+
+// ShutdownBudget is how long the gateway may take from SIGTERM until it
+// ends, as its configuration bounds it: server.drainTimeout, with ha.enabled
+// plus ha.handoverTimeout and ha.deregistrationDelay before it. The grace
+// period of the pod must be longer (the Helm chart adds 15s).
+func (c *Config) ShutdownBudget() time.Duration {
+	d := c.Server.DrainTimeout.Duration
+	if c.HA.Enabled {
+		d += c.HA.HandoverTimeout.Duration + c.HA.DeregistrationDelay.Duration
+	}
+	return d
+}
+
+// shutdownWarnings warns about the deprecated server.shutdownTimeout, about
+// a shutdown longer than the cluster autoscaler waits, and about a long
+// drain without leader election, which a rollout turns into an outage.
+func (c *Config) shutdownWarnings() []string {
+	var out []string
+	s := c.Server
+	if s.drainTimeoutFromAlias {
+		out = append(out, fmt.Sprintf("server.shutdownTimeout (%s) is deprecated, rename it to server.drainTimeout: "+
+			"it bounds the drain of the requests in flight, which starts when the Quack listener closes (with "+
+			"ha.enabled after the handover)", s.ShutdownTimeout.Duration))
+	} else if s.ShutdownTimeout.IsSet() {
+		out = append(out, fmt.Sprintf("server.shutdownTimeout (%s) is ignored, server.drainTimeout (%s) applies: "+
+			"remove server.shutdownTimeout, the deprecated name of server.drainTimeout", s.ShutdownTimeout.Duration,
+			s.DrainTimeout.Duration))
+	}
+	if c.Provider.Type != "kubernetes" {
+		return out
+	}
+	if total := c.ShutdownBudget() + shutdownMargin; total > AutoscalerGraceCap {
+		sum := "server.drainTimeout + 10s"
+		if c.HA.Enabled {
+			sum = "ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout + 10s"
+		}
+		out = append(out, fmt.Sprintf("the gateway may take %s to shut down (%s), more than the %s to which the "+
+			"cluster autoscaler caps the grace period when it removes a node (--max-graceful-termination-sec): "+
+			"requests that still run then are cut off; shorten server.drainTimeout", total, sum, AutoscalerGraceCap))
+	}
+	if d := s.DrainTimeout.Duration; !c.HA.Enabled && d > longDrainWithoutHA {
+		out = append(out, fmt.Sprintf("server.drainTimeout (%s) is long for a gateway without leader election: a "+
+			"rollout (strategy Recreate) starts the new gateway only once the old one has ended, so every second of "+
+			"the drain is an outage for all clients; use ha.enabled for long drains, a successor then serves while "+
+			"the old gateway drains", d))
+	}
+	return out
 }
 
 // catalogWarnings warns about engine SQL that attaches an Iceberg catalog
