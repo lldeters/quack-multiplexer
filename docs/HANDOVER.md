@@ -178,22 +178,21 @@ Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders
 * **Zaun ohne HA (NHA-4):** Ab dem SIGTERM schließt auch ein Gateway ohne HA keine Sessions mehr, beendet keine
   Engines und startet keine; nur Keep-Alives für Sessions mit laufenden Requests gehen weiter. Sonst konnte ein
   auslaufender alter Prozess Sessions schließen oder Engines beenden, die der neue schon bediente.
-* **Geprüft:** nur mit Unit-Tests (`go test ./...`). In kind ist nichts davon gemessen.
+* **Geprüft:** Unit-Tests (`go test ./...`, auch `-race`) und kind (`test/e2e/kind/ha.sh`, Kubernetes 1.37,
+  kube-proxy): Ein Client, der ohne Pause fragt, sah beim Löschen des Leaders (h2, 131 Queries), beim
+  `kubectl rollout restart` (h4, 334 Queries) und bei der Eviction (h5, 148 Queries) keinen Fehler; die
+  langsamste Antwort brauchte 1,3–2,3 s (die Zeit, in der der alte Leader hält). Der Service hatte nie keinen
+  bedienenden Endpunkt. Eine Query von etwa einer Minute über das Löschen des Leaders hinweg (h7) und ein
+  `ATTACH`, dessen Engine beim Löschen noch startete (h8, keine zweite Engine), kamen durch; ein Follower leitet
+  einen direkt verbundenen Client an den Leader weiter (h1).
 
 Offen:
 
-1. **kind-Szenarien h7–h12** werden gerade in `test/e2e/kind/ha.sh` ergänzt: h7 Rollout unter Last ohne einen
-   Fehler und ohne Lücke, h8 eine Query über etwa 3 min über den Ersatz des Leaders hinweg, h9 `ATTACH` während
-   eines Engine-Starts (geht über die Weiterleitung durch, keine zweite `USER`-Engine), h10 Weiterleiten eines
-   Followers (Port-Forward auf ihn, `outcome="relayed"`), h11 `kubectl drain` des Leader-Nodes unter Last, h12
-   Überlappung ohne HA (Regression für NHA-4, Overlay `dev`).
-2. **ha.sh an die neue Reihenfolge anpassen:** h1 erwartet noch `not the leader` vom Follower (jetzt leitet er
-   weiter), h2/h4 prüfen noch „Label vor Lease“ und messen die Lücke als „kein bereiter Endpunkt“. Ein beendeter
-   Pod ist in der EndpointSlice nie ready, auch wenn er bedient; die Messung muss `serving` oder Fehler der
-   Clients zählen, sonst meldet sie weiter eine Lücke. h6 erwartet noch, dass das `ATTACH` über den aufgeweckten
-   Leader scheitert und keine Engine für `late` entsteht; jetzt leitet er es an den neuen Leader weiter, der sie
-   startet. `HA_GAP_SECONDS` und die Doku in
-   [test/e2e/README.md](../test/e2e/README.md) danach mit Messwerten nachziehen.
+1. **Nicht in kind geprüft:** `kubectl drain` eines Nodes (das kind-Cluster hat nur einen; die Eviction in h5
+   deckt den Leader ab) und die Überlappung ohne HA (NHA-4, Overlay `dev`; nur Unit-Tests).
+2. **Mehr Nodes und echte Last:** Die Messungen stammen aus einem kind-Cluster mit einem Node. Auf einem
+   Cluster mit mehreren Nodes und einem Client außerhalb sind die Zeiten bis kube-proxy aufholt länger; dann
+   zählt `ha.deregistrationDelay` (siehe Punkt 3).
 3. **Auf dem Ziel-CNI prüfen:** Ob der Rückfall auf beendete Endpoints auch mit Cilium oder Calico eBPF statt
    kube-proxy greift, ist ungeprüft. Ebenso ein externer Load Balancer mit `externalTrafficPolicy: Local` (seine
    Health-Checks entscheiden; eventuell braucht er ein längeres `ha.deregistrationDelay`, etwa 30 s).

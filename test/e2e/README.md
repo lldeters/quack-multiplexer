@@ -213,18 +213,29 @@ wie ein Betreiber nach [deploy/kubernetes/README.md](../../deploy/kubernetes/REA
 Zwei Clients desselben Benutzers bleiben über alle Szenarien angehängt (`share_level=user`, eine gemeinsame
 Engine). Der erste nutzt den Default-Heartbeat-Timeout (60 s). Der zweite nutzt `HEARTBEAT_TIMEOUT 5`; seine
 Session-Lease (5 s plus `session.heartbeatGrace` 15 s) ist kürzer, als h3 den Leader einfriert. Nach jedem
-Failover müssen beide ihre Tabelle auf der Engine weiter lesen können. Eine Query, die während eines Failovers
-unterwegs ist, darf scheitern (nie doppelt laufen); das Skript wiederholt sie bis zu zweimal und warnt.
+Failover müssen beide ihre Tabelle auf der Engine weiter lesen können. Nach einer geordneten Übergabe (h2, h4, h5,
+h7, h8) muss das beim ersten Versuch klappen. Nur nach einem eingefrorenen Leader (h3, h6) darf eine Query, die
+während des Failovers unterwegs ist, scheitern (nie doppelt laufen); das Skript wiederholt sie dann bis zu zweimal
+und warnt.
+
+Während der geordneten Übergaben (h2, h4, h5) fragt der erste Client ohne Pause: eine Query nach der anderen,
+jede sobald die vorige beantwortet ist. Keine darf scheitern oder länger als 60 s brauchen; das Skript meldet
+Anzahl und langsamste Antwort (gemessen 1,3–2,3 s, die Zeit, in der der alte Leader hält). Zugleich zählt es
+fünfmal pro Sekunde die *bedienenden* Endpunkte des Service (`serving`: die bereiten und die beendeten, die ihre
+Readiness-Probe noch bestehen; auf die fällt kube-proxy ab Kubernetes 1.28 zurück, solange es keinen bereiten
+gibt). Es darf keinen Augenblick ohne geben (`HA_GAP_SECONDS` 0).
 
 | | Ablauf | Was es beweist |
 |---|---|---|
 | h1 | Overlay ausrollen | `kubectl rollout status` meldet Erfolg, das Deployment zeigt `UP-TO-DATE 2, AVAILABLE 2`. Beide Replikas sind ready; genau eine trägt `quackmux.io/leader=true` und die Löschkosten 100, hält die Lease `quackmux-default` und ist der einzige Endpunkt des Service. Der Follower besteht `/readyz` und meldet `quackmux_is_leader 0` und `quackmux_leader_label 0`. Ein Client, der sich direkt mit dem Follower verbindet, arbeitet: Der Follower leitet seine Requests an den Leader weiter (gezählt als `outcome="relayed"`, Warnung im Log des Followers; bis 0.2.0 bekam er `not the leader`). |
-| h2 | `kubectl delete pod` des Leaders | Der alte Leader gibt die Lease sofort frei, behält sein Label und hält und leitet Requests weiter, bis der wartende Follower bedient; erst dann entfernt er sein Label (Reihenfolge laut seinem Log; bis 0.2.0 umgekehrt). Der Follower führt nach höchstens `HA_HANDOVER_SECONDS`, die Lease wechselt einmal. Bis dahin hat der Service keinen bereiten Endpunkt (höchstens `HA_GAP_SECONDS`), aber den beendeten alten Leader als bedienenden (`serving`). Laut seinem Log schließt der alte Leader seinen Quack-Listener frühestens `HA_DEREGISTRATION_SECONDS` nach dem Entfernen des Labels. Der Ersatz-Pod bewirbt sich erst nach `3 × ha.retryPeriod`. Der neue Leader adoptiert beide Sessions auf derselben Engine. |
+| h2 | `kubectl delete pod` des Leaders, während der erste Client ohne Pause fragt | Der alte Leader gibt die Lease sofort frei, behält sein Label und hält und leitet Requests weiter, bis der wartende Follower bedient; erst dann entfernt er sein Label (Reihenfolge laut seinem Log: `stopped leading`, `handing over: the successor serves`, `the leader label is absent from this pod`; bis 0.2.0 umgekehrt). Der Follower führt nach höchstens `HA_HANDOVER_SECONDS` (gemessen 1–3 s), die Lease wechselt einmal. Bis dahin hat der Service keinen bereiten Endpunkt, aber den beendeten alten Leader als bedienenden (`serving`): kein Augenblick ohne bedienenden Endpunkt, keine Query scheitert (gemessen 131 Queries, die langsamste 1,3 s). Laut seinem Log schließt der alte Leader seinen Quack-Listener frühestens `HA_DEREGISTRATION_SECONDS` nach dem Entfernen des Labels. Der Ersatz-Pod bewirbt sich erst nach `3 × ha.retryPeriod`. Der neue Leader adoptiert beide Sessions auf derselben Engine. |
 | h3 | Den Gateway-Prozess des Leaders auf dem kind-Node mit `SIGSTOP` einfrieren, nach `HA_FREEZE_SECONDS` mit `SIGCONT` wecken | Der Follower übernimmt nach Ablauf der Lease (`ha.leaseDuration`, gemessen 18–19 s nach dem Einfrieren), ist danach der einzige Endpunkt und entfernt das Label vom eingefrorenen Pod. Der aufgeweckte Prozess merkt, dass er die Lease verloren hat, beendet sich und startet als bereiter Follower ohne Label neu. Dabei schließt er keine Session und gibt die Lease des neuen Leaders nicht frei. Danach arbeiten beide Clients weiter. |
-| h4 | `kubectl rollout restart` | `kubectl rollout status` meldet ohne Eingriff Erfolg (gemessen nach 14–17 s). Die Lease wechselt genau einmal, zu einem Pod mit neuem Template: Wegen der Löschkosten des Leaders entfernt Kubernetes den alten Follower zuerst. Der alte Leader übergibt wie in h2 (höchstens `HA_GAP_SECONDS` ohne bereiten Endpunkt) und hält seinen Quack-Listener wie dort offen. Danach `UP-TO-DATE 2, AVAILABLE 2`, und die Clients arbeiten weiter. |
+| h4 | `kubectl rollout restart`, während der erste Client ohne Pause fragt | `kubectl rollout status` meldet ohne Eingriff Erfolg (gemessen nach 14–17 s). Die Lease wechselt genau einmal, zu einem Pod mit neuem Template: Wegen der Löschkosten des Leaders entfernt Kubernetes den alten Follower zuerst. Der alte Leader übergibt wie in h2 (dieselbe Reihenfolge, kein Augenblick ohne bedienenden Endpunkt, keine Query scheitert; gemessen 334 Queries, die langsamste 2,3 s) und hält seinen Quack-Listener wie dort offen. Danach `UP-TO-DATE 2, AVAILABLE 2`, und die Clients arbeiten weiter. |
 | h4b | Eine Konfiguration ausrollen, die die Lease in einen Namespace ohne Role des Gateways verlegt (`ha.namespace: default`), danach das Overlay wieder anwenden | Der neue Pod startet nicht (`ha: this replica could never lead: …`), `kubectl rollout status` meldet keinen Erfolg, und wegen `maxUnavailable: 0` bleiben beide alten Pods bereit (`3 1 2`). Der alte Leader bedient ohne Übergabe weiter, die Clients merken nichts. Das erneute `kubectl apply -k` rollt zurück, die Lease wechselt nicht. |
-| h5 | Eviction-API wie `kubectl drain` | Der Leader darf gehen, solange der Follower ready ist, und übergibt wie beim Löschen (höchstens `HA_GAP_SECONDS` ohne bereiten Endpunkt). Direkt danach lehnt das PodDisruptionBudget die Räumung des neuen Leaders ab, der jetzt die letzte bereite Replika ist. Ist der Ersatz-Pod ready, darf der Follower gehen. |
-| Ende | `DETACH` beider Clients | Beide Clients lösen sich sauber, kein `DETACH` hängt (etwa an einem Heartbeat, der im Verbindungsaufbau zu einem beendeten Pod hängt). |
+| h5 | Eviction-API wie `kubectl drain`, während der erste Client ohne Pause fragt | Der Leader darf gehen, solange der Follower ready ist, und übergibt wie beim Löschen (kein Augenblick ohne bedienenden Endpunkt, keine Query scheitert). Direkt danach lehnt das PodDisruptionBudget die Räumung des neuen Leaders ab, der jetzt die letzte bereite Replika ist: Ein beendeter Pod zählt dort nicht, auch wenn er noch bedient. Ist der Ersatz-Pod ready, darf der Follower gehen. |
+| h7 | Eine Query von etwa `HA_LONG_QUERY_SECONDS` starten (Zählung über `range(n)` auf der Engine, `n` aus einem kürzeren Probelauf), nach 10 s den Leader löschen | Die Query liefert ihr vollständiges, exaktes Ergebnis (gemessen nach 55 s): Der alte Leader übergibt, bedient den laufenden Request aber bis zum Ende (`server.drainTimeout` zählt ab dem Schließen des Listeners). Reihenfolge im Log wie in h2. |
+| h8 | Ein dritter Client attacht mit `profile=xs` (ein Schlüssel ohne Engine); sobald der Pod seiner Engine existiert, den Leader löschen | Das wartende `ATTACH` gibt beim Ende der Führung auf dem alten Leader auf und wird an den Nachfolger weitergeleitet (`handshake relayed to the gateway that serves now` im Log des alten Leaders). Der Nachfolger übernimmt die startende Engine: Der Client hängt an, ein Watch auf `quackmux.io/key-hash` sieht nie zwei Pods des Schlüssels, und die Session läuft auf genau der Engine, die der alte Leader gestartet hat. |
+| Ende | `DETACH` aller Clients | Alle Clients lösen sich sauber, kein `DETACH` hängt (etwa an einem Heartbeat, der im Verbindungsaufbau zu einem beendeten Pod hängt). |
 
 h3 braucht `docker exec` auf dem kind-Node (`crictl inspect` liefert die PID des Gateway-Containers). Wer
 Fehler untersuchen will, lässt das HA-Deployment mit `KEEP_HA=1` stehen; das erzeugte Overlay mit seinen Secrets
@@ -240,8 +251,10 @@ wird:
 * Der neue Leader übernimmt die Engine und gibt der neuen Session des Schlüssels dieselbe; sie sieht die Tabelle.
   Ein Watch auf `quackmux.io/key-hash` sieht nie zwei Pods des Schlüssels.
 * Der aufgeweckte Leader startet keine Engine für `late`: Ohne frische Lease startet er keine Engine eines
-  persistenten Schlüssels. Das wartende `ATTACH` lehnte er bis 0.2.0 ab; jetzt hält er es an und leitet es an den
-  neuen Leader weiter, der die Engine für `late` startet.
+  persistenten Schlüssels. Das wartende `ATTACH` lehnte er bis 0.2.0 ab; jetzt übergibt er wie ein Leader, der
+  herunterfährt, und leitet es an den neuen Leader weiter, der die Engine für `late` starten darf. Gibt es sie,
+  hat der neue Leader sie gestartet, und sie ist der einzige Pod des Schlüssels. Der Client selbst darf danach
+  scheitern: Er schickt seine weiteren Requests an die Pod-IP des Gateways, das sich gerade neu startet.
 * Auf dem Follower antworten `GET` und `DELETE /api/v1/volumes` mit 503.
 * Die Session von vor dem Einfrieren arbeitet weiter. Am Ende löscht das Skript Engine und Claim über die
   Admin-API des Leaders.
@@ -251,7 +264,8 @@ wird:
 | `HA_OVERLAY` | `../../../../../deploy/kubernetes/overlays/ha` | das geprüfte Overlay, relativ zum erzeugten |
 | `HA_LEASE` | `quackmux-default` | Name der Lease |
 | `HA_HANDOVER_SECONDS` | 12 | Höchstdauer der Übergabe in h2 (eine ablaufende statt freigegebene Lease bräuchte mindestens 15 s) |
-| `HA_GAP_SECONDS` | 8 | Höchstdauer ohne bereiten Endpunkt des Service bei einer geordneten Übergabe (h2, h4, h5); der Follower fragt alle `ha.retryPeriod` plus Jitter, also bis zu 4,4 s. Seit der make-before-break-Übergabe bedient in dieser Zeit der beendete alte Leader (`serving`, nicht `ready`) |
+| `HA_GAP_SECONDS` | 0 | Höchstdauer ohne *bedienenden* Endpunkt (`serving`) des Service bei einer geordneten Übergabe (h2, h4, h5). Bis 0.2.0 zählte das Skript bereite Endpunkte und erlaubte 8 s; seit der make-before-break-Übergabe bedient der beendete alte Leader, bis sein Nachfolger es tut |
+| `HA_LONG_QUERY_SECONDS` | 60 | wie lange die Query in h7 laufen soll |
 | `HA_DEREGISTRATION_SECONDS` | 3 | `ha.deregistrationDelay` des geprüften Overlays: so lange muss ein Leader, der herunterfährt, seinen Quack-Listener nach dem Entfernen des Labels offen halten (h2, h4) |
 | `HA_FREEZE_SECONDS` | 45 | Dauer des Einfrierens in h3: länger als die Session-Lease des zweiten Clients, kürzer als die Liveness-Probe des Gateways toleriert (etwa 60 s) |
 | `ADMIN_LOCAL_PORT` | 19696 | lokaler Port des Port-Forwards auf die Admin-API eines bestimmten Pods |
