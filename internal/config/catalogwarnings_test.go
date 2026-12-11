@@ -166,3 +166,162 @@ profiles:
 		t.Errorf("no static warning for catalogViews:\n%s", w)
 	}
 }
+
+// An authorization function in settings comes before the macros and the
+// selection of catalog views in the init SQL (engine.RenderInitSQL): one
+// that catalog views cannot extend keeps the engine from starting, unless the
+// init SQL sets another one itself.
+func TestCatalogViewsWarnsAboutAFunctionInSettings(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider: {type: process}
+profileDefaults:
+  catalogViews: true
+profiles:
+  default: {}
+  custom:
+    settings: {quack_authorization_function: my_func}
+  upper:
+    settings: {QUACK_AUTHORIZATION_FUNCTION: other_func}
+  spaced:
+    settings: {quack_authorization_function: " quackmux_authorize"}
+  hardened:
+    settings: {quack_authorization_function: quackmux_authorize_listing}
+    initSQL: ".read /usr/local/share/quackmux/authorize.sql"
+  views:
+    settings: {quack_authorization_function: quackmux_authorize_views}
+  none:
+    settings: {quack_authorization_function: quack_nop_authorization}
+  overridden:
+    settings: {quack_authorization_function: my_func}
+    initSQL: "SET GLOBAL quack_authorization_function = 'quackmux_authorize'"
+  readsAuthorize:
+    settings: {quack_authorization_function: my_func}
+    initSQL: ".read /usr/local/share/quackmux/authorize.sql"
+  plain:
+    catalogViews: false
+    settings: {quack_authorization_function: my_func}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := strings.Join(c.Warnings(), "\n")
+	for _, want := range []string{
+		"profiles.custom.settings sets quack_authorization_function = 'my_func': catalogViews extends only " +
+			"quackmux_authorize and quackmux_authorize_listing (images/engine/authorize.sql), so the engine does not start",
+		"profiles.upper.settings sets quack_authorization_function = 'other_func'",
+		// The engine compares the value byte for byte.
+		"profiles.spaced.settings sets quack_authorization_function = ' quackmux_authorize'",
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("missing warning %q in:\n%s", want, warnings)
+		}
+	}
+	for _, unwanted := range []string{"profiles.default", "profiles.hardened", "profiles.views", "profiles.none",
+		"profiles.overridden", "profiles.readsAuthorize", "profiles.plain"} {
+		if strings.Contains(warnings, unwanted) {
+			t.Errorf("unexpected warning %q in:\n%s", unwanted, warnings)
+		}
+	}
+	if n := strings.Count(warnings, "quack_authorization_function"); n != 3 {
+		t.Errorf("%d warnings about quack_authorization_function, want 3:\n%s", n, warnings)
+	}
+}
+
+// QUACKMUX_INIT_SQL_FILE and QUACKMUX_POST_START_SQL_FILE are not part of
+// the engine container contract, so the env of a profile (or of the engine
+// container of its podTemplate) may set them. The engine image runs their SQL
+// after the gateway has selected the authorization function with catalog
+// views, and validate cannot read the files.
+func TestCatalogViewsWarnsAboutSQLFilesInEnv(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider:
+  type: kubernetes
+  kubernetes: {namespace: quackmux}
+profileDefaults:
+  catalogViews: true
+profiles:
+  default: {}
+  initFile:
+    env:
+      - {name: QUACKMUX_INIT_SQL_FILE, value: /etc/quackmux/sql/init.sql}
+  postStartFile:
+    env:
+      - {name: QUACKMUX_POST_START_SQL_FILE, valueFrom: {configMapKeyRef: {name: engine-sql, key: path}}}
+  both:
+    env:
+      - {name: QUACKMUX_INIT_SQL_FILE, value: /a.sql}
+      - {name: QUACKMUX_POST_START_SQL_FILE, value: /b.sql}
+  template:
+    podTemplate:
+      spec:
+        containers:
+          - name: engine
+            env: [{name: QUACKMUX_INIT_SQL_FILE, value: /etc/quackmux/sql/init.sql}]
+          - name: sidecar
+            env: [{name: QUACKMUX_POST_START_SQL_FILE, value: /ignored.sql}]
+  cleared:
+    podTemplate:
+      spec:
+        containers:
+          - name: engine
+            env: [{name: QUACKMUX_INIT_SQL_FILE, value: /etc/quackmux/sql/init.sql}]
+    env:
+      - {name: QUACKMUX_INIT_SQL_FILE, value: ""}
+  other:
+    env:
+      - {name: QUACKMUX_INIT_SQL, value: "SELECT 1"}
+      - {name: quackmux_init_sql_file, value: /lower.sql}
+  plain:
+    catalogViews: false
+    env:
+      - {name: QUACKMUX_INIT_SQL_FILE, value: /etc/quackmux/sql/init.sql}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := strings.Join(c.Warnings(), "\n")
+	for _, want := range []string{
+		"profiles.initFile.env sets QUACKMUX_INIT_SQL_FILE: with catalogViews the engine runs the SQL of that file " +
+			"after the init SQL of the gateway",
+		"profiles.postStartFile.env sets QUACKMUX_POST_START_SQL_FILE",
+		"profiles.both.env sets QUACKMUX_INIT_SQL_FILE",
+		"profiles.both.env sets QUACKMUX_POST_START_SQL_FILE",
+		"profiles.template.podTemplate (container engine) sets QUACKMUX_INIT_SQL_FILE",
+		"validate cannot read the file",
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("missing warning %q in:\n%s", want, warnings)
+		}
+	}
+	for _, unwanted := range []string{"profiles.default", "profiles.template.podTemplate (container engine) sets QUACKMUX_POST_START_SQL_FILE",
+		"profiles.cleared", "profiles.other", "profiles.plain"} {
+		if strings.Contains(warnings, unwanted) {
+			t.Errorf("unexpected warning %q in:\n%s", unwanted, warnings)
+		}
+	}
+	if n := strings.Count(warnings, "_SQL_FILE"); n != 5 {
+		t.Errorf("%d warnings about SQL files, want 5:\n%s", n, warnings)
+	}
+}
+
+// The process provider drops QUACKMUX_* variables of a profile and runs no
+// engine image, so the files cannot take effect there.
+func TestCatalogViewsSQLFilesNotWithProcess(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider: {type: process}
+profiles:
+  default:
+    catalogViews: true
+    env:
+      - {name: QUACKMUX_INIT_SQL_FILE, value: /etc/quackmux/sql/init.sql}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(c.Warnings(), "\n"); strings.Contains(w, "QUACKMUX_INIT_SQL_FILE") {
+		t.Errorf("warning about QUACKMUX_INIT_SQL_FILE with the process provider:\n%s", w)
+	}
+}

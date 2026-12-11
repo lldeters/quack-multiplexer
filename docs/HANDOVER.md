@@ -29,8 +29,10 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 * Gegen das veröffentlichte DuckDB v2.0.0 (`d54cbbe3df`, quack `f96420ed46`):
   * Engine- und Gateway-Image gebaut (`make docker-engine docker-gateway`), der Selbsttest des Engine-Images
     besteht.
-  * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, seit 2026-12-08 a–m, darunter
-    Query-Zeitlimit, gehärtete Engine, verwaiste Verbindungen, TLS mit gepinnten und CA-prüfenden Clients und der
+  * `test/e2e/compose/run.sh`: alle Szenarien grün (seit 2026-11-25 a–l, seit 2026-12-08 a–m, seit 2026-12-11
+    a–n), darunter Query-Zeitlimit, gehärtete Engine, verwaiste Verbindungen, TLS mit gepinnten und CA-prüfenden
+    Clients, `catalogViews` ohne Iceberg (n: das `initSQL` des Gateways in echten Engines, die umgeschriebene
+    Tabellenabfrage eines Clients 2.0.0; der Lauf vom 2026-12-11 nutzte lokal gebaute Images) und der
     Schleifenschutz).
   * `test/e2e/kind/setup.sh` und `test.sh` (Kubernetes v1.37, Overlay `dev`): alle Szenarien grün (seit
     2026-11-22 k1–k8, seit 2026-12-08 k1–k12), auch der Gateway-Neustart mit Session-Adoption, die persistenten

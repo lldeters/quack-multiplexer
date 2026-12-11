@@ -448,6 +448,89 @@ SELECT 'released=ok' AS result;" || return 1
 	session_end m_loop || true
 }
 
+# engine_serving SERVICE succeeds once the engine of SERVICE serves Quack.
+engine_serving() {
+	"${COMPOSE[@]}" logs --no-color "$1" 2>/dev/null | grep -qF 'quackmux-engine: serving on'
+}
+
+# (n) catalogViews without Iceberg. The engines run the init SQL that the
+# gateway renders for the profiles of config/catalogviews.yaml: the macros of
+# internal/engine/catalogviews.sql, the profile's own SQL and the selection of
+# the authorization function. Each has a table "unbound" whose CREATE
+# statement looks like that of an Iceberg table that DuckDB has not loaded yet
+# (" UNKNOWN," in a default value). A DuckDB 2.0 client attaches each engine
+# directly; its own table query of the catalog must come back rewritten, with
+# unbound as a view, which it reads on the engine, and whoami as a table. The
+# selected function: quackmux_authorize_views on the engine without
+# hardening, which shows its setting; on the hardened engines the cases of the
+# authorization macro (quackmux-authorize-test), which only the variant of
+# quackmux_authorize or of quackmux_authorize_listing passes, the rewrite
+# above only one with catalog views. Last, an engine whose settings choose a
+# function of its own must not start.
+scenario_catalog_views() {
+	local entry svc profile listing log cases rc extra
+	for entry in engine-views:views:0 engine-views-hardened:hardened:0 engine-views-listing:listing:1; do
+		IFS=: read -r svc profile listing <<<"$entry"
+		wait_for 60 "$svc serves" engine_serving "$svc" || {
+			"${COMPOSE[@]}" logs --no-color --tail=20 "$svc" 2>&1 | indent
+			return 1
+		}
+		log=$E2E_WORK/n_$profile.log
+		extra=
+		if [ "$profile" = views ]; then
+			extra="SELECT 'function=' || f AS result FROM remote.query('SELECT current_setting(''quack_authorization_function'') AS f');"
+		fi
+		client "n_$profile" <<SQL
+$(client_preamble)
+$(attach_sql "$E2E_ENGINE_VIEWS_TOKEN" "$svc")
+SELECT 'whoami=' || engine AS result FROM remote.whoami;
+SELECT 'client_' || table_name || '=' || table_type AS result FROM information_schema.tables
+    WHERE table_catalog = 'remote' AND table_name IN ('whoami', 'unbound') ORDER BY table_name;
+SELECT 'engine_' || table_name || '=' || table_type AS result
+    FROM remote.query('SELECT table_name, table_type FROM information_schema.tables WHERE table_name = ''unbound''');
+SELECT 'unbound=' || CAST(id AS VARCHAR) AS result FROM remote.unbound;
+$extra
+DETACH remote;
+SQL
+		expect_status "$CLIENT_RC" 0 "$svc: the client attached the engine and ran all statements" || return 1
+		expect_output "$log" "whoami=$profile" "$svc: the engine started with the init SQL of profile $profile" || return 1
+		expect_output "$log" 'client_whoami=BASE TABLE' "$svc: whoami reaches the client as a table" || return 1
+		expect_output "$log" 'client_unbound=VIEW' "$svc: the engine rewrote the client's table query, unbound is a view" || return 1
+		expect_output "$log" 'engine_unbound=BASE TABLE' "$svc: on the engine, unbound is a table" || return 1
+		expect_output "$log" 'unbound=42' "$svc: the client reads the view on the engine" || return 1
+	done
+	expect_output "$E2E_WORK/n_views.log" 'function=quackmux_authorize_views' \
+		"engine-views selected quackmux_authorize_views (no authorization function before)" || return 1
+
+	for entry in engine-views-hardened:quackmux_authorize_views_hardened:0 engine-views-listing:quackmux_authorize_listing_views:1; do
+		IFS=: read -r svc profile listing <<<"$entry"
+		cases=$E2E_WORK/n_cases_${svc#engine-views-}.log
+		CLIENT_RC=0
+		QUACK_TOKEN=$E2E_ENGINE_VIEWS_TOKEN QUACKMUX_EXTENSION_DIR=$E2E_EXTENSION_DIR QUACKMUX_TEST_LISTING=$listing \
+			"${COMPOSE[@]}" run --rm -T --no-deps -e QUACK_TOKEN -e QUACKMUX_EXTENSION_DIR -e QUACKMUX_TEST_LISTING \
+			--entrypoint /usr/local/bin/quackmux-authorize-test client "$svc:9494" >"$cases" 2>&1 || CLIENT_RC=$?
+		if ! expect_status "$CLIENT_RC" 0 "$svc runs $profile, the cases pass: $(tail -n 1 "$cases")"; then
+			indent "$cases"
+			return 1
+		fi
+	done
+
+	# The engine stops at the selection, after its init SQL; a run that
+	# does not end within the time limit is an engine that started.
+	log=$E2E_WORK/n_custom.log
+	rc=0
+	timeout 120 "${COMPOSE[@]}" run --rm -T --no-deps --name "$E2E_PROJECT-n-custom" engine-views-custom >"$log" 2>&1 || rc=$?
+	docker rm -f "$E2E_PROJECT-n-custom" >/dev/null 2>&1 || true
+	if [ "$rc" -eq 124 ]; then
+		bad "engine-views-custom still ran after 120s: an engine with a function of its own must not start"
+		return 1
+	fi
+	expect_status "$rc" nonzero "engine-views-custom (quack_authorization_function in settings) does not start" || return 1
+	expect_output "$log" "catalogViews: the init SQL sets quack_authorization_function = 'e2e_authorize'" \
+		"DuckDB names the function that catalog views cannot extend" || return 1
+	expect_output "$log" 'the init SQL failed' "the entrypoint names the failed stage" || return 1
+}
+
 # list_connections SESSION TAG FILE lists the connections of the engine of
 # SESSION, an attached client, into FILE (sorted): the query the gateway uses
 # after a restart, which the macro of a hardened engine lets through as
@@ -852,6 +935,7 @@ run_scenario j "a hardened engine serves, but not quack_stop, the token or files
 run_scenario k "a restart closes the connections of clients that died meanwhile" scenario_orphans
 run_scenario l "TLS: pinned and CA-verifying clients, and the ones that are refused" scenario_tls
 run_scenario m "an engine that attaches the gateway is refused (loop protection)" scenario_loop
+run_scenario n "catalogViews: the client's table query is rewritten, unbound tables are views" scenario_catalog_views
 run_scenario i "no panics in the gateway logs" scenario_no_panics
 
 summary "compose e2e" || exit 1

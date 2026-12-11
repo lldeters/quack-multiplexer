@@ -58,7 +58,8 @@ type Metrics struct {
 	// CatalogQueries counts the catalog queries of Quack clients on
 	// profiles with catalogViews, by profile, kind (schemas, tables or
 	// unknown: not recognized, so catalog views cannot rewrite it) and
-	// client version.
+	// client version ("adopted" for adopted sessions, whose version the
+	// gateway does not know).
 	CatalogQueries *prometheus.CounterVec
 
 	// LeaderLabel and LeaderLabelUpdates follow the label quackmux.io/leader
@@ -169,7 +170,7 @@ func New() *Metrics {
 		}, []string{"profile", "result"}),
 		CatalogQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "quackmux_catalog_queries_total",
-			Help: "Catalog queries of Quack clients (at ATTACH and after DDL) on profiles with catalogViews, by profile, kind (schemas; tables: rewritten by catalog views; unknown: a query that lists the catalog but is not recognized, so tables the client cannot bind break its ATTACH again) and DuckDB version of the client (other beyond the first 32 versions).",
+			Help: "Catalog queries of Quack clients (at ATTACH and after DDL) on profiles with catalogViews, by profile, kind (schemas; tables: rewritten by catalog views; unknown: a query that lists the catalog but is not recognized, so tables the client cannot bind break its ATTACH again) and DuckDB version of the client (other beyond the first 32 versions; none: the client sent none; adopted: a session adopted after a gateway restart or handover, whose version the gateway does not know).",
 		}, []string{"profile", "kind", "client_version"}),
 		LeaderLabel: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "quackmux_leader_label", Help: "1 if this replica's pod carries the label quackmux.io/leader (as confirmed by the API server).",

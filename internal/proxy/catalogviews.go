@@ -41,15 +41,42 @@ type catalogWatch struct {
 	logged   map[string]bool // labels whose unknown catalog query was logged
 }
 
+// Labels of the client version that are no version.
+const (
+	// catalogLabelNone: the client sent no version.
+	catalogLabelNone = "none"
+	// catalogLabelOther: beyond catalogWatchMaxVersions, or not a usable
+	// label.
+	catalogLabelOther = "other"
+	// catalogLabelAdopted: a session this gateway adopted after a restart or
+	// a handover. The connection id does not carry the client version, so
+	// the gateway does not know it.
+	catalogLabelAdopted = "adopted"
+)
+
+// sessionLabel returns the metric label for the client version of sess:
+// catalogLabelAdopted for an adopted session without a version, label of its
+// version otherwise.
+func (c *catalogWatch) sessionLabel(sess *session.Session) string {
+	if sess.Adopted && sess.ClientVersion == "" {
+		return catalogLabelAdopted
+	}
+	return c.label(sess.ClientVersion)
+}
+
 // label returns the metric label for a client version: the version itself
 // for the first catalogWatchMaxVersions versions that are short and
-// printable, "other" for the rest, "none" for an empty one.
+// printable, "other" for the rest and for a version that reads like one of
+// the labels above, "none" for an empty one.
 func (c *catalogWatch) label(version string) string {
-	if version == "" {
-		return "none"
+	switch version {
+	case "":
+		return catalogLabelNone
+	case catalogLabelNone, catalogLabelOther, catalogLabelAdopted:
+		return catalogLabelOther
 	}
 	if len(version) > 32 || strings.IndexFunc(version, func(r rune) bool { return !unicode.IsPrint(r) || r == utf8.RuneError }) >= 0 {
-		return "other"
+		return catalogLabelOther
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -57,7 +84,7 @@ func (c *catalogWatch) label(version string) string {
 		return version
 	}
 	if len(c.versions) >= catalogWatchMaxVersions {
-		return "other"
+		return catalogLabelOther
 	}
 	if c.versions == nil {
 		c.versions = make(map[string]bool)
@@ -67,7 +94,8 @@ func (c *catalogWatch) label(version string) string {
 }
 
 // firstUnknown reports whether label has no logged unknown query yet, and
-// marks it as logged.
+// marks it as logged. Adopted sessions share one label: of them, only the
+// first unknown query is logged.
 func (c *catalogWatch) firstUnknown(label string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -107,7 +135,7 @@ func (g *Gateway) watchCatalogQuery(br *bufio.Reader, hlen int, sess *session.Se
 	if kind == "" {
 		return
 	}
-	version := g.catalog.label(sess.ClientVersion)
+	version := g.catalog.sessionLabel(sess)
 	g.met.CatalogQueries.WithLabelValues(profile, kind, version).Inc()
 	if kind == engine.CatalogQueryUnknown && g.catalog.firstUnknown(version) {
 		text := engine.NormalizeCatalogQuery(strings.ToValidUTF8(sql, "?"))

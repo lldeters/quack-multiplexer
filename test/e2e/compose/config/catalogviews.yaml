@@ -1,0 +1,69 @@
+# Profiles with catalogViews for scenario n of run.sh. The static provider of
+# the compose gateways cannot apply catalogViews (it starts no engines), so
+# docker compose starts these engines itself, each with the init SQL that the
+# gateway renders for its profile (catalogviews-<profile>.sql, mounted as
+# QUACKMUX_INIT_SQL_FILE). The clients of scenario n attach the engines
+# directly.
+#
+# catalogviews_test.go keeps the SQL files in step with the gateway's code;
+# after a change to this file or to internal/engine/catalogviews.sql run
+#
+#   go test ./test/e2e/ -run TestCatalogViewsFixtures -update
+#
+# Every profile creates two tables: whoami, which a client binds as a table,
+# and unbound, a stand-in for an Iceberg table that DuckDB has not loaded yet.
+# Without Iceberg no table has a column of type UNKNOWN, but catalog views
+# recognize such a table by its CREATE statement alone (" UNKNOWN," or
+# " UNKNOWN)" in duckdb_tables().sql), and the default value of unbound.note
+# puts that text there. A client that attaches the engine must list unbound
+# as a view and whoami as a table.
+
+auth:
+  mode: none
+
+provider:
+  type: kubernetes
+  kubernetes:
+    namespace: quackmux-e2e
+
+defaults:
+  profile: views
+
+profiles:
+  # No authorization function (quack_nop_authorization): catalog views select
+  # quackmux_authorize_views. The settings come before the macros.
+  views:
+    catalogViews: true
+    settings:
+      threads: "2"
+    initSQL: |
+      CREATE TABLE whoami AS SELECT 'views' AS engine;
+      CREATE TABLE unbound (id INTEGER, note VARCHAR DEFAULT ' UNKNOWN,');
+      INSERT INTO unbound (id) VALUES (42);
+  # Hardened with quackmux_authorize: quackmux_authorize_views_hardened.
+  hardened:
+    catalogViews: true
+    initSQL: |
+      CREATE TABLE whoami AS SELECT 'hardened' AS engine;
+      CREATE TABLE unbound (id INTEGER, note VARCHAR DEFAULT ' UNKNOWN,');
+      INSERT INTO unbound (id) VALUES (42);
+      .read /usr/local/share/quackmux/authorize.sql
+    postStartSQL: "SET enable_external_access = false; SET lock_configuration = true;"
+  # Hardened with quackmux_authorize_listing: quackmux_authorize_listing_views.
+  listing:
+    catalogViews: true
+    initSQL: |
+      CREATE TABLE whoami AS SELECT 'listing' AS engine;
+      CREATE TABLE unbound (id INTEGER, note VARCHAR DEFAULT ' UNKNOWN,');
+      INSERT INTO unbound (id) VALUES (42);
+      .read /usr/local/share/quackmux/authorize.sql
+      SET GLOBAL quack_authorization_function = 'quackmux_authorize_listing';
+    postStartSQL: "SET enable_external_access = false; SET lock_configuration = true;"
+  # An authorization function of its own in settings, which catalog views
+  # cannot extend: validate warns, and the engine must not start.
+  custom:
+    catalogViews: true
+    settings:
+      quack_authorization_function: e2e_authorize
+    initSQL: |
+      CREATE MACRO e2e_authorize(connection_id, sql) AS true;

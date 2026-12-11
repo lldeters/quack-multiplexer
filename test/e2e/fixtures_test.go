@@ -51,7 +51,7 @@ const (
 // envKeys are the variables of e2e.env.
 var envKeys = []string{
 	"E2E_ALICE_TOKEN", "E2E_BOB_TOKEN", "E2E_WRONG_TOKEN", "E2E_ADMIN_TOKEN",
-	"E2E_ENGINE_SHARED_TOKEN", "E2E_ENGINE_ANALYTICS_TOKEN", "E2E_SESSION_KEY",
+	"E2E_ENGINE_SHARED_TOKEN", "E2E_ENGINE_ANALYTICS_TOKEN", "E2E_ENGINE_VIEWS_TOKEN", "E2E_SESSION_KEY",
 }
 
 // safeValue restricts the env file values: they appear unquoted in shell, in
@@ -200,7 +200,7 @@ func TestEnvFile(t *testing.T) {
 	if n := len(env["E2E_SESSION_KEY"]); n < 16 {
 		t.Errorf("%s: E2E_SESSION_KEY has %d bytes, the gateway needs at least 16", envFile, n)
 	}
-	for _, k := range []string{"E2E_ENGINE_SHARED_TOKEN", "E2E_ENGINE_ANALYTICS_TOKEN"} {
+	for _, k := range []string{"E2E_ENGINE_SHARED_TOKEN", "E2E_ENGINE_ANALYTICS_TOKEN", "E2E_ENGINE_VIEWS_TOKEN"} {
 		if n := len(env[k]); n < 16 {
 			t.Errorf("%s: %s has %d characters, the engine image needs at least 16", envFile, k, n)
 		}

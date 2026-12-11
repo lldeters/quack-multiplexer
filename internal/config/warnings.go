@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 // attachDetachRE finds ATTACH and DETACH statements (and the words in
@@ -72,6 +74,7 @@ func (c *Config) Warnings() []string {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 			warnings = append(warnings, sizingWarnings(name, c.Profiles[name])...)
 			warnings = append(warnings, extensionWarnings(name, c.Profiles[name])...)
+			warnings = append(warnings, catalogViewsEnvWarnings(name, c.Profiles[name])...)
 		}
 	}
 	for _, name := range names {
@@ -255,16 +258,17 @@ func catalogWarnings(name string, p Profile) []string {
 // catalogViewsWarnings warns about engine SQL that keeps catalogViews from
 // working: a configuration locked before the authorization function is
 // selected after the init SQL, or an authorization function that catalog
-// views cannot extend (the engine does not start), and an authorization
-// function set in the post-start SQL (it replaces the one with catalog
-// views).
+// views cannot extend, in the init SQL or in settings (the engine does not
+// start), and an authorization function set in the post-start SQL (it
+// replaces the one with catalog views).
 func catalogViewsWarnings(name string, p Profile) []string {
 	if !p.CatalogViews {
 		return nil
 	}
 	var out []string
 	initSQL, postStartSQL := lineCommentRE.ReplaceAllString(p.InitSQL, ""), lineCommentRE.ReplaceAllString(p.PostStartSQL, "")
-	if lockConfigurationRE.MatchString(initSQL) || strings.EqualFold(strings.TrimSpace(p.Settings["lock_configuration"]), "true") {
+	if lock, _ := settingValue(p.Settings, "lock_configuration"); lockConfigurationRE.MatchString(initSQL) ||
+		strings.EqualFold(strings.TrimSpace(lock), "true") {
 		out = append(out, fmt.Sprintf("profiles.%s locks the configuration (lock_configuration) in settings or "+
 			"initSQL: with catalogViews the engine selects its authorization function after the init SQL and "+
 			"does not start; set lock_configuration in postStartSQL", name))
@@ -277,10 +281,92 @@ func catalogViewsWarnings(name string, p Profile) []string {
 			break
 		}
 	}
+	// Settings come first in the engine's init SQL (engine.RenderInitSQL):
+	// the function they set is the one that catalog views extend, unless the
+	// init SQL sets one itself or reads authorize.sql, which sets
+	// quackmux_authorize. The value is compared as written: the engine
+	// compares it byte for byte (engine.catalogViewsSelectSQL).
+	if fn, ok := settingValue(p.Settings, "quack_authorization_function"); ok && !slices.Contains(catalogViewsFunctions, fn) &&
+		!authorizationFuncRE.MatchString(initSQL) && !authorizeSQLRE.MatchString(initSQL) {
+		out = append(out, fmt.Sprintf("profiles.%s.settings sets quack_authorization_function = '%s': "+
+			"catalogViews extends only quackmux_authorize and quackmux_authorize_listing "+
+			"(images/engine/authorize.sql), so the engine does not start", name, fn))
+	}
 	if authorizationFuncRE.MatchString(postStartSQL) || authorizeSQLRE.MatchString(postStartSQL) {
 		out = append(out, fmt.Sprintf("profiles.%s.postStartSQL sets the authorization function: it replaces the "+
 			"one of catalogViews, which the engine selects after the init SQL; read authorize.sql and choose "+
 			"the function in initSQL", name))
+	}
+	return out
+}
+
+// settingValue returns the value of the setting name in settings, whose
+// names DuckDB compares case-insensitively. Of several spellings the last in
+// sorted order wins, as in the engine's init SQL (engine.RenderInitSQL sets
+// them in that order).
+func settingValue(settings map[string]string, name string) (string, bool) {
+	var key string
+	for k := range settings {
+		if strings.EqualFold(k, name) && k > key {
+			key = k
+		}
+	}
+	if key == "" {
+		return "", false
+	}
+	return settings[key], true
+}
+
+// engineSQLFileEnv are the variables of the engine image
+// (images/engine/entrypoint.sh, build_bootstrap) that add init and
+// post-start SQL from a file. They are not part of the engine container
+// contract, so a profile may set them through env. The process provider
+// drops QUACKMUX_* variables of a profile and does not run the image.
+var engineSQLFileEnv = []string{"QUACKMUX_INIT_SQL_FILE", "QUACKMUX_POST_START_SQL_FILE"}
+
+// catalogViewsEnvWarnings warns about a profile with catalogViews whose
+// engine container gets SQL from a file through env, its own or that of the
+// engine container of its podTemplate (provider kubernetes): the engine image
+// runs that SQL after the init SQL of the gateway, which selects the
+// authorization function with catalog views last. If the file sets another
+// function or reads authorize.sql, it replaces that one, and validate cannot
+// read the file.
+func catalogViewsEnvWarnings(name string, p Profile) []string {
+	if !p.CatalogViews {
+		return nil
+	}
+	type source struct {
+		field string
+		env   []corev1.EnvVar
+	}
+	var sources []source
+	if t := p.PodTemplate; t != nil {
+		for _, c := range t.Spec.Containers {
+			if c.Name == engineContainerName {
+				sources = append(sources, source{"podTemplate (container " + engineContainerName + ")", c.Env})
+			}
+		}
+	}
+	sources = append(sources, source{"env", p.Env})
+	var out []string
+	for _, v := range engineSQLFileEnv {
+		// The last entry wins: the profile's env after the template's, as
+		// the Kubernetes provider merges them.
+		field, set := "", false
+		for _, s := range sources {
+			for _, e := range s.env {
+				if e.Name == v {
+					field, set = s.field, e.Value != "" || e.ValueFrom != nil
+				}
+			}
+		}
+		if set {
+			out = append(out, fmt.Sprintf("profiles.%s.%s sets %s: with catalogViews the engine runs the SQL of "+
+				"that file after the init SQL of the gateway, which selects the authorization function with catalog "+
+				"views last; if the file sets quack_authorization_function or reads authorize.sql, it replaces that "+
+				"function and Quack clients fail again on tables they cannot bind; validate cannot read the file, "+
+				"so move its SQL into initSQL and postStartSQL or check it", name, field, v))
+		}
 	}
 	return out
 }
