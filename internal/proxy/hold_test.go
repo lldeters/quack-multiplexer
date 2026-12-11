@@ -687,7 +687,9 @@ func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
 			} else {
 				go func() { answer <- old.post(t, msg, nil) }()
 			}
-			eventually(t, "the PREPARE at the engine", func() bool { return old.gw.InFlight() == 1 })
+			// At the engine, the PREPARE is past the old leader's readiness
+			// check (served there, not relayed), and the limit follows it.
+			eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 
 			// The handover: the successor serves, and the old leader drains.
 			serving.Store(false)

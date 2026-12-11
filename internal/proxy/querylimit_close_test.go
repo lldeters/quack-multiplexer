@@ -55,7 +55,7 @@ func TestDisconnectDoesNotStopTheClock(t *testing.T) {
 			start := time.Now()
 			answer := make(chan []byte, 1)
 			go func() { answer <- h.prepare(c, "SLEEP 5000", uuidA) }()
-			eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+			eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 			if disconnect {
 				time.Sleep(100 * time.Millisecond)
 				mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
@@ -83,7 +83,7 @@ func TestDisconnectOfAQueryBelowItsLimit(t *testing.T) {
 	srv := h.prov.Server(h.sessionEngine(c))
 	answer := make(chan []byte, 1)
 	go func() { answer <- h.prepare(c, "SLEEP 400", uuidA) }()
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	mustType(t, wait(t, "the PREPARE", answer), wire.TypePrepareResponse)
 	eventually(t, "the DISCONNECT at the engine", func() bool { return srv.CountType(wire.TypeDisconnect) == 1 })
@@ -103,7 +103,7 @@ func TestAbandonedPrepareOfAClosedSessionIsCancelled(t *testing.T) {
 	srv := h.prov.Server(h.sessionEngine(c))
 	start := time.Now()
 	h.postAndLeave(wire.PrepareRequest{SQL: "SLEEP 5000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c}))
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	waitCancels(t, srv, uuidA)
 	eventually(t, "the PREPARE answered", func() bool { return h.gw.InFlight() == 0 })
@@ -122,7 +122,7 @@ func TestDisconnectWhileFetching(t *testing.T) {
 	mustType(t, h.prepare(c, "STREAM 2 8000", uuidA), wire.TypePrepareResponse)
 	fetched := make(chan []byte, 1)
 	go func() { fetched <- h.fetch(c, uuidA, 1) }()
-	eventually(t, "the FETCH at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the FETCH at the engine", func() bool { return srv.Handling(wire.TypeFetchRequest) == 1 })
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	mustTimeout(t, wait(t, "the FETCH", fetched), "500ms", "limits.queryTimeout")
 	waitCancels(t, srv, uuidA)
@@ -140,7 +140,7 @@ func TestPrepareInstalledAfterTheCloseIsCancelled(t *testing.T) {
 	start := time.Now()
 	answer := make(chan []byte, 1)
 	go func() { answer <- h.prepare(c, "SLEEP 10000", uuidA) }()
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	mustTimeout(t, wait(t, "the PREPARE", answer), "300ms", "limits.queryTimeout")
 	if d := time.Since(start); d > 5*time.Second {
@@ -160,7 +160,7 @@ func TestCancellingCloseOfAPrepareBeingAuthorized(t *testing.T) {
 	srv.PrepareDelay = 300 * time.Millisecond
 	answer := make(chan []byte, 1)
 	go func() { answer <- h.prepare(c, "SLEEP 10000", uuidA) }()
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	if !h.sessions.Close(sessionIDOf(t, h, c), "admin: closed by operator",
 		session.CloseMode{Disconnect: true, Cancel: true, Force: true, MustInvalidate: true}) {
 		t.Fatal("close refused")
@@ -189,7 +189,8 @@ func TestRequestsThatRaceTheCloseAreNotForwarded(t *testing.T) {
 	for _, msg := range [][]byte{fetch, prepare} {
 		go func() { answers <- h.postSlowly(msg, 2, 600*time.Millisecond, false, 0) }()
 	}
-	eventually(t, "both requests at the gateway", func() bool { return h.gw.InFlight() == 2 })
+	id := sessionIDOf(t, h, c)
+	eventually(t, "both requests admitted by their session", func() bool { v, ok := h.sessions.Get(id); return ok && v.InFlight == 2 })
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	for i := 0; i < 2; i++ {
 		e := mustError(t, wait(t, "a request that raced the close", answers), "session closed: client disconnect")
@@ -215,8 +216,9 @@ func TestRequestsThatRaceTheCloseAreNotForwarded(t *testing.T) {
 func TestDetachedPrepareOfADroppedSessionEndsWithItsClient(t *testing.T) {
 	h := newHarness(t, "limits: {queryTimeout: 2s}\n", nil)
 	c := h.connect("tok?user=alice", nil)
+	srv := h.prov.Server(h.sessionEngine(c))
 	h.postAndLeave(wire.PrepareRequest{SQL: "SLEEP 6000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c}))
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	start := time.Now()
 	if !h.sessions.Close(sessionIDOf(t, h, c), "engine terminated", session.CloseMode{Force: true, MustInvalidate: true}) {
 		t.Fatal("close refused")

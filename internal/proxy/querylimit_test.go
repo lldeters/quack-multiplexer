@@ -311,7 +311,7 @@ func TestClientCancelEndsQuery(t *testing.T) {
 	mustType(t, h.prepare(c, "STREAM 3 60000", uuidA), wire.TypePrepareResponse)
 	answer := make(chan []byte, 1)
 	go func() { answer <- h.fetch(c, uuidA, 1) }()
-	eventually(t, "FETCH in flight", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the FETCH at the engine", func() bool { return srv.Handling(wire.TypeFetchRequest) == 1 })
 	mustType(t, h.cancelQuery(c, uuidA), wire.TypeSuccessResponse)
 	mustError(t, wait(t, "the FETCH", answer), quacktest.MsgCancelled)
 	if _, q := proxy.TrackedQueries(h.gw); q != 0 {
@@ -402,7 +402,7 @@ func TestHeldBackCommitDoesNotShelterAQueryFromBeforeARestart(t *testing.T) {
 	h2 := newHarness(t, cfg, prov2)
 	mustType(t, h2.heartbeat(c), wire.TypeSuccessResponse) // adopted
 	h2.holdBack(wire.PrepareRequest{SQL: "COMMIT", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c}))
-	eventually(t, "the COMMIT at the gateway", func() bool { return h2.gw.InFlight() == 1 })
+	eventually(t, "the COMMIT forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 	start := time.Now()
 	mustTimeout(t, h2.fetch(c, uuidA, 1), "300ms", "limits.queryTimeout")
 	if d := time.Since(start); d < 300*time.Millisecond {
@@ -420,8 +420,8 @@ func TestPrepareWaitsForTheTimeoutCancel(t *testing.T) {
 	srv.CancelDelay = 700 * time.Millisecond
 	first := make(chan []byte, 1)
 	go func() { first <- h.prepare(c, "SLEEP 30000", uuidA) }()
-	eventually(t, "CANCEL sent", func() bool { _, q := proxy.TrackedQueries(h.gw); return q == 1 && h.gw.InFlight() == 1 })
-	time.Sleep(350 * time.Millisecond) // the limit has passed, the CANCEL waits at the engine
+	// The limit has passed, the CANCEL waits at the engine.
+	eventually(t, "the CANCEL at the engine", func() bool { return srv.Handling(wire.TypeCancelRequest) == 1 })
 	mustType(t, h.prepare(c, "SELECT 1", uuidB), wire.TypePrepareResponse)
 	mustTimeout(t, wait(t, "the first query", first), "200ms", "limits.queryTimeout")
 	var order []wire.MessageType
@@ -549,8 +549,7 @@ func TestQueryTimeoutWithConcurrentPrepares(t *testing.T) {
 	srv.Supersede = true
 	first := make(chan []byte, 1)
 	go func() { first <- h.prepare(c, "SLEEP 30000", uuidA) }()
-	eventually(t, "the first PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, "the first PREPARE as the engine's statement", func() bool { return srv.HasStatement(uuidA) })
 	second := make(chan []byte, 1)
 	go func() { second <- h.prepare(c, "SLEEP 30000", uuidB) }()
 	mustError(t, wait(t, "the superseded PREPARE", first), quacktest.MsgSuperseded)

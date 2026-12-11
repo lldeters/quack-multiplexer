@@ -56,6 +56,20 @@ func (s *Server) replaceStatement(c *conn, uuid wire.Hugeint) *statement {
 	return st
 }
 
+// HasStatement reports whether the query with uuid is the statement of a
+// connection and was not interrupted: the engine made its PREPARE the
+// statement (past PrepareDelay), and a CANCEL of the query would meet it.
+func (s *Server) HasStatement(uuid wire.Hugeint) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conns {
+		if c.stmt != nil && c.stmt.uuid == uuid && !c.stmt.aborted {
+			return true
+		}
+	}
+	return false
+}
+
 func abortLocked(st *statement, reason string) {
 	if !st.aborted {
 		st.aborted, st.reason = true, reason
