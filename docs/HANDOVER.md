@@ -401,7 +401,8 @@ Autorisierungsfunktion der Engine erkennt die Katalogabfrage des Quack-Clients u
 `UNKNOWN`-Platzhalter als Views. Damit scheitern weder parallele noch spätere Quack-`ATTACH`s an lazy angehängten
 oder nicht ladbaren Iceberg-Tabellen, noch das Neuladen der anhängenden Session nach eigenem DDL. Das Gateway rendert
 Makros und Funktionswahl ins `initSQL` (kein neues Engine-Image), `validate` warnt bei Kombinationen, mit denen die
-Engine nicht startet, und `quackmux_catalog_queries_total` meldet Client-Versionen, deren Abfrage unbekannt ist.
+Engine nicht startet oder die Variante mit Views verliert (auch über `QUACKMUX_*_SQL_FILE`), und
+`quackmux_catalog_queries_total` meldet Client-Versionen, deren Abfrage unbekannt ist.
 Analyse, Optionen und Laborergebnisse in [docs/iceberg-lazy-catalogs.md](iceberg-lazy-catalogs.md), Betrieb in
 `deploy/kubernetes/README.md`, „Ungelöste Tabellen als Views“.
 
@@ -414,8 +415,9 @@ Analyse, Optionen und Laborergebnisse in [docs/iceberg-lazy-catalogs.md](iceberg
    Tabellen scheitert nicht das `ATTACH`, sondern jedes Quack-`ATTACH` (Issue #17). Offen: Dauer des ersten
    Quack-`ATTACH` gegen Glue im Zielcluster, Option D und ob auch Secrets aus Sessions entfernt werden sollen
    (heute nicht). Aufgabe 4 (Schleifenschutz) ist umgesetzt und mit 0.2.0 ausgeliefert. Option G (`catalogViews`)
-   ist umgesetzt und im Labor gegen einen Iceberg-REST-Katalog geprüft. Offen dazu: Compose-Szenario `n` und
-   kind-Szenario `k14` mit Iceberg als automatische Tests, der Feature-Request an duckdb-quack
+   ist umgesetzt, ohne Iceberg automatisch im Compose-Szenario `n` und mit Iceberg im Labor gegen einen
+   Iceberg-REST-Katalog geprüft. Offen dazu: `n` und kind-Szenario `k14` mit Iceberg als automatische Tests,
+   der Feature-Request an duckdb-quack
    ([docs/upstream/duckdb-quack-unbindable-tables.md](upstream/duckdb-quack-unbindable-tables.md)) und die
    Messungen M1 bis M5 aus der Analyse im Zielcluster.
 3. **Kataloge pro Profil** ([Issue #17](https://github.com/lldeters/quack-multiplexer/issues/17)): Die Doku ist
