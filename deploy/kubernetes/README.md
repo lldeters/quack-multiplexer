@@ -949,17 +949,18 @@ kubectl -n quackmux rollout status deployment/quackmux
   spätestens nach 600 s (`--max-graceful-termination-sec`). `quackmux validate` warnt, wenn die Summe plus 10 s
   darüber liegt. Wer `server.drainTimeout` ändert, ändert die Grace-Period mit.
 * **Ausfall des Leaders** (Node weg, Prozess hängt): Der Follower übernimmt, wenn die Lease abgelaufen ist
-  (`ha.leaseDuration`, 15 s, plus Retry; in kind gemessen: 16–20 s). Sobald er bedient (sein eigenes Label ist
-  gesetzt), entfernt er das Label vom Pod des alten Leaders, damit der Service diesen nicht weiter nennt, auch
-  wenn dessen Node nicht mehr antwortet und der Pod noch bis zu 50 s als ready gilt (`node-monitor-grace-period`).
+  (`ha.leaseDuration`, 15 s, plus Retry; in kind gemessen: 16–20 s). Sobald er bedient und der Service ihn nennen
+  kann (sein eigenes Label ist gesetzt und sein Pod Ready), entfernt er das Label vom Pod des alten Leaders, damit
+  der Service diesen nicht weiter nennt, auch wenn dessen Node nicht mehr antwortet und der Pod noch bis zu 50 s
+  als ready gilt (`node-monitor-grace-period`).
   Kann ein Leader die Lease nicht verlängern, beendet sich sein Prozess (Log `lost leadership`) und startet als
   Follower neu. Anders als bei der geordneten Übergabe meldet er sich dabei nicht wieder ready und behält sein
   Label nicht (`/readyz`: `shutting down`); Requests, die ihn noch erreichen, hält er bis `ha.handoverTimeout` an
   und leitet sie an den neuen Leader weiter. Wacht ein eingefrorener Leader wieder auf, tritt er
   zurück, ohne Sessions zu schließen, die Lease des neuen Leaders anzutasten oder sein Label wieder zu setzen;
-  bis zum Neustart meldet er sich nicht ready (nur kurz, während er den neuen Leader sucht, an den er weiterleitet),
-  danach ist er ein bereiter Follower. Clients, deren Verbindung noch zum eingefrorenen Pod führt, warten, bis er
-  aufwacht oder neu gestartet wird; aufgewacht leitet er ihre Requests an den neuen Leader weiter.
+  bis zum Neustart meldet er sich nicht ready (auch nicht, während er den neuen Leader sucht, an den er
+  weiterleitet), danach ist er ein bereiter Follower. Clients, deren Verbindung noch zum eingefrorenen Pod führt,
+  warten, bis er aufwacht oder neu gestartet wird; aufgewacht leitet er ihre Requests an den neuen Leader weiter.
 * In allen Fällen findet der neue Leader die Engines wieder und übernimmt die Sessions mit deren nächstem
   Heartbeat oder Request. Die Sessions überleben. Nach einem Ausfall (nicht bei einer geordneten Übergabe) scheitern
   die Requests, die beim alten Leader liefen, und in der Lücke ohne Endpunkt bis zur Übernahme neue Verbindungen

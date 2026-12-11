@@ -175,6 +175,13 @@ Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders
   `X-Quackmux-Relay` mit HMAC aus dem Session-Key (HKDF, Info `quackmux/relay-hmac/v1`), Hop-Limit 1, mit
   `server.tls` auf das eigene Zertifikat gepinnt. Neue Ausgänge `relayed`, `relay_failed`, `held_timeout`,
   Histogramme `quackmux_hold_seconds` und `quackmux_relay_seconds`.
+* **Reihenfolge nachgeschärft (Review):** Nur ein geordneter Shutdown (Signal) eines bedienenden Leaders behält
+  Label und Readiness; ein Leader, der die Lease verloren hat oder mit einem anderen Fehler endet, bleibt
+  „shutting down“ und gibt sein Label ab, hält und leitet aber weiter (`readiness.holdsOn`). Ein neuer Leader,
+  der eine abgelaufene Lease übernimmt, entfernt das Label des vorigen erst, wenn sein eigenes gesetzt und sein
+  Pod Ready ist (`Labeler.RemoveStale`). Das Warten auf die Freigabe der Lease zählt in `ha.handoverTimeout`.
+  Das Budget enthält jetzt die 2 s für das Entfernen des Labels: `ha.handoverTimeout` + 2 s +
+  `ha.deregistrationDelay` + `server.drainTimeout`, im Chart plus 15 s Reserve (Default 580 s).
 * **Zaun ohne HA (NHA-4):** Ab dem SIGTERM schließt auch ein Gateway ohne HA keine Sessions mehr, beendet keine
   Engines und startet keine; nur Keep-Alives für Sessions mit laufenden Requests gehen weiter. Sonst konnte ein
   auslaufender alter Prozess Sessions schließen oder Engines beenden, die der neue schon bediente.
@@ -202,10 +209,7 @@ Offen:
    (veraltetes Ziel während eines Wechsels), loggt die Warnung „every Service … must select the label“, obwohl
    kein Service falsch ist; `held_timeout` steht auch für sofortige Abbrüche (falsches TLS-Zertifikat,
    Shutdown), den Grund nennt nur das Info-Log; ein gehaltener Handshake, der aufgibt, zählt nicht in
-   `quackmux_connect_failures_total`; `PeerFinder.Invalidate` wird nirgends aufgerufen; der Kommentar zu
-   `DeregistrationDelay` in `internal/config/config.go` beschreibt noch das Ablehnen statt Weiterleiten. Ein
-   Leader, der die Lease verloren hat und sich beendet, geht ebenfalls durch die Übergabe und ist dabei kurz
-   ready.
+   `quackmux_connect_failures_total`; `PeerFinder.Invalidate` wird nirgends aufgerufen.
 6. **Aus dem Entwurf nicht umgesetzt:** ein Service über alle Replikas (auch ein Absturz wäre dann nur eine
    Verzögerung), ein eigener Port für die Weiterleitung, die Übergabe der Session-Tabelle an den Nachfolger.
 
