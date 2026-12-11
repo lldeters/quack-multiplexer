@@ -84,6 +84,7 @@ func (c *Config) Warnings() []string {
 	if c.Provider.Type == "kubernetes" {
 		warnings = append(warnings, c.gatewayTimeoutWarnings(names)...)
 	}
+	warnings = append(warnings, c.sizeDefaultWarnings()...)
 	return append(warnings, c.queryTimeoutWarnings()...)
 }
 

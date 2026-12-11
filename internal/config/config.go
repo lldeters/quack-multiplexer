@@ -807,6 +807,19 @@ func (c *Config) Validate() error {
 	if _, ok := c.Profiles[c.Defaults.Profile]; !ok {
 		add("defaults.profile %q is not defined in profiles", c.Defaults.Profile)
 	}
+	checkSizeDefaults := func(field string, d SessionOptions) {
+		if d.Memory != "" {
+			if _, err := ParseMemoryOption(d.Memory); err != nil {
+				add("%s.memory: %v", field, err)
+			}
+		}
+		if d.CPU != "" {
+			if _, err := ParseCPUOption(d.CPU); err != nil {
+				add("%s.cpu: %v", field, err)
+			}
+		}
+	}
+	checkSizeDefaults("defaults", c.Defaults)
 	for i, o := range c.Overrides {
 		if len(o.Users) == 0 && len(o.Groups) == 0 {
 			add("overrides[%d] matches nobody (set users or groups)", i)
@@ -819,16 +832,7 @@ func (c *Config) Validate() error {
 				add("overrides[%d].defaults.profile %q is not defined", i, o.Defaults.Profile)
 			}
 		}
-		if o.Defaults.Memory != "" {
-			if _, err := ParseMemoryOption(o.Defaults.Memory); err != nil {
-				add("overrides[%d].defaults.memory: %v", i, err)
-			}
-		}
-		if o.Defaults.CPU != "" {
-			if _, err := ParseCPUOption(o.Defaults.CPU); err != nil {
-				add("overrides[%d].defaults.cpu: %v", i, err)
-			}
-		}
+		checkSizeDefaults(fmt.Sprintf("overrides[%d].defaults", i), o.Defaults)
 		for _, l := range o.AllowedShareLevels {
 			checkLevel(fmt.Sprintf("overrides[%d].allowedShareLevels", i), l)
 		}

@@ -147,22 +147,29 @@ func Resolve(cfg *config.Config, id auth.Identity, opts map[string]string, sessi
 		}
 	}
 
-	// The size: what the client asked for must be allowed. The defaults of
-	// an override apply only where the profile lets sessions of this share
-	// level choose that dimension; elsewhere the profile keeps its size.
+	// The size: what the client asked for must be allowed. The defaults (of
+	// the override, else the global ones) apply only where the profile lets
+	// sessions of this share level choose that dimension and the value fits;
+	// elsewhere the profile keeps its size.
 	memory, cpu := opts[OptMemory], opts[OptCPU]
 	size, err := cfg.ResolveSize(profileName, string(level), memory, cpu)
 	if err != nil {
 		return Decision{}, fmt.Errorf("%w: %v", ErrDenied, strings.TrimPrefix(err.Error(), config.ErrSizeDenied.Error()+": "))
 	}
-	if memory == "" && od.Memory != "" {
-		if s, err := cfg.ResolveSize(profileName, string(level), od.Memory, cpu); err == nil {
-			size, memory = s, od.Memory
+	if memory == "" {
+		for _, d := range []string{od.Memory, cfg.Defaults.Memory} {
+			if s, err := cfg.ResolveSize(profileName, string(level), d, cpu); d != "" && err == nil {
+				size, memory = s, d
+				break
+			}
 		}
 	}
-	if cpu == "" && od.CPU != "" {
-		if s, err := cfg.ResolveSize(profileName, string(level), memory, od.CPU); err == nil {
-			size = s
+	if cpu == "" {
+		for _, d := range []string{od.CPU, cfg.Defaults.CPU} {
+			if s, err := cfg.ResolveSize(profileName, string(level), memory, d); d != "" && err == nil {
+				size = s
+				break
+			}
 		}
 	}
 

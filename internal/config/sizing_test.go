@@ -40,6 +40,23 @@ profiles:
     sizing:
       memory: {max: 16Gi}
       cpu: {max: "8"}
+  offgrid:
+    resources: {requests: {cpu: 1500m}, limits: {memory: 4Gi}}
+    sizing:
+      memory: {min: 6Gi, max: 16Gi, step: 3Gi}
+      cpu: {min: "2", max: "8", step: "2"}
+  ratio:
+    settings: {memory_limit: 1792MiB}
+    resources:
+      requests: {cpu: "1", memory: 1792Mi}
+      limits: {cpu: "3", memory: 3584Mi}
+    sizing:
+      memory: {max: 16Gi}
+      cpu: {max: "8", step: 100m}
+  huge:
+    resources: {requests: {cpu: "1"}}
+    sizing:
+      cpu: {max: "2000", step: "1000"}
   templated:
     resources: {limits: {memory: 4Gi}}
     podTemplate:
@@ -102,6 +119,8 @@ func TestSizeStringRoundTrip(t *testing.T) {
 		"memory=8Gi":             {MemoryBytes: 8 << 30},
 		"memory=1536Mi":          {MemoryBytes: 1536 << 20},
 		"cpu=250m,memory=7680Mi": {CPUMilli: 250, MemoryBytes: 7680 << 20},
+		"cpu=1k":                 {CPUMilli: 1000000},
+		"cpu=2k,memory=1Ti":      {CPUMilli: 2000000, MemoryBytes: 1 << 40},
 	} {
 		if got := s.String(); got != want {
 			t.Errorf("%+v.String() = %q, want %q", s, got, want)
@@ -113,7 +132,7 @@ func TestSizeStringRoundTrip(t *testing.T) {
 	}
 	for _, bad := range []string{"memory=8192Mi", "cpu=2000m", "memory=8Gi,cpu=2", "cpu=2,cpu=3", "cpu=",
 		"cpu=1.5", "gpu=1", "memory=1G", "memory=1073741824", "cpu=2;memory=8Gi", "cpu=2,", ",cpu=2",
-		"memory=0", "cpu=0"} {
+		"memory=0", "cpu=0", "cpu=1000", "cpu=1Ki"} {
 		if s, err := ParseSize(bad); err == nil {
 			t.Errorf("ParseSize(%q) = %+v, want an error", bad, s)
 		}
@@ -158,6 +177,13 @@ func TestResolveSize(t *testing.T) {
 		// 900Mi rounds up to 1Gi, past the maximum 1000Mi.
 		{"odd", "USER", "900Mi", "", want{denied: true, msg: "rounded up to the step 256Mi, is above the maximum 1000Mi"}},
 		{"odd", "USER", "768Mi", "", want{size: Size{MemoryBytes: 768 << 20}}},
+		// The profile's own values, off the step grid and outside the range,
+		// still mean its normal engine; a value next to them is rounded.
+		{"offgrid", "USER", "4Gi", "1.5", want{}},
+		{"offgrid", "USER", "4096Mi", "1500m", want{}},
+		{"offgrid", "USER", "4.5Gi", "", want{size: Size{MemoryBytes: 6 << 30}}},
+		{"offgrid", "USER", "", "1.6", want{size: Size{CPUMilli: 2000}}},
+		{"huge", "USER", "", "1000", want{size: Size{CPUMilli: 1000000}}},
 	} {
 		name := tc.profile + "/" + tc.level + "/" + tc.memory + "/" + tc.cpu
 		got, err := c.ResolveSize(tc.profile, tc.level, tc.memory, tc.cpu)
@@ -374,6 +400,16 @@ profiles:
 		{`
 profiles:
   p:
+    resources: {limits: {memory: 4Gi}}
+    sizing: {memory: {min: 1200Mi, max: 1500Mi, step: 1Gi}}`, "profiles.p.sizing.memory allows no size: no multiple of the step"},
+		{`
+profiles:
+  p:
+    resources: {requests: {cpu: "1"}}
+    sizing: {cpu: {min: 1100m, max: 1900m, step: "1"}}`, "profiles.p.sizing.cpu allows no size"},
+		{`
+profiles:
+  p:
     resources: {limits: {cpu: "1"}}
     sizing: {memory: {max: 8Gi}}`, "profiles.p.sizing.memory needs a memory limit or request"},
 		{`
@@ -479,5 +515,53 @@ func TestSizedQuantitiesAreCanonical(t *testing.T) {
 	q := resource.MustParse("7680Mi")
 	if s := (Size{MemoryBytes: q.Value()}).String(); s != "memory=7680Mi" {
 		t.Errorf("got %q", s)
+	}
+}
+
+// Scaled quantities keep their exact share: integer arithmetic, no float
+// rounding up by one unit.
+func TestSizedProfileExactRatios(t *testing.T) {
+	c := parseSizing(t)
+	p, err := c.SizedProfile("ratio", Size{MemoryBytes: 7424 << 20, CPUMilli: 1100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct{ got, want string }{
+		{quantity(t, p.Resources.Limits, corev1.ResourceMemory), "7424Mi"},
+		{quantity(t, p.Resources.Requests, corev1.ResourceMemory), "3712Mi"},
+		{quantity(t, p.Resources.Requests, corev1.ResourceCPU), "1100m"},
+		{quantity(t, p.Resources.Limits, corev1.ResourceCPU), "3300m"},
+		{p.Settings["memory_limit"], "3712MiB"},
+	} {
+		if check.got != check.want {
+			t.Errorf("got %s, want %s", check.got, check.want)
+		}
+	}
+}
+
+func TestSizeDefaultWarnings(t *testing.T) {
+	c, err := Parse([]byte(sizingConfig + `
+overrides:
+  - users: [carol]
+    defaults: {memory: 64Gi, cpu: "2"}
+  - users: [dave]
+    defaults: {memory: 8Gi, cpu: "9999"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := strings.Join(c.Warnings(), "\n")
+	for _, want := range []string{
+		`overrides[0].defaults.memory "64Gi" fits no profile's sizing`,
+		`overrides[1].defaults.cpu "9999" fits no profile's sizing`,
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warnings lack %q:\n%s", want, w)
+		}
+	}
+	for _, unwanted := range []string{"overrides[0].defaults.cpu", "overrides[1].defaults.memory"} {
+		if strings.Contains(w, unwanted) {
+			t.Errorf("unexpected warning %q:\n%s", unwanted, w)
+		}
 	}
 }

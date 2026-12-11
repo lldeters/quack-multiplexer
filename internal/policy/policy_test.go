@@ -195,6 +195,45 @@ profiles:
 			t.Errorf("%s %v: size %q, %v; want %q", tc.user, tc.opts, d.Key.Size, err, tc.want)
 		}
 	}
+
+	// Global defaults come after the override's; a default that does not
+	// fit (above the maximum) falls through to the next one.
+	g := testConfig(t, `
+defaults: {profile: s, memory: 6Gi, cpu: "2"}
+overrides:
+  - users: [carol]
+    defaults: {memory: 64Gi}
+  - users: [dave]
+    defaults: {memory: 12Gi}
+profiles:
+  s:
+    resources:
+      requests: {cpu: "1", memory: 4Gi}
+      limits: {memory: 4Gi}
+    sizing:
+      memory: {max: 16Gi, step: 1Gi}
+      cpu: {max: "4"}
+  fixed:
+    resources: {limits: {memory: 4Gi}}
+`)
+	for _, tc := range []struct {
+		user string
+		opts map[string]string
+		want string
+	}{
+		{"alice", map[string]string{}, "cpu=2,memory=6Gi"},
+		{"alice", map[string]string{OptMemory: "8Gi"}, "cpu=2,memory=8Gi"},
+		{"alice", map[string]string{OptCPU: "1"}, "memory=6Gi"},
+		{"carol", map[string]string{}, "cpu=2,memory=6Gi"},
+		{"dave", map[string]string{}, "cpu=2,memory=12Gi"},
+		{"alice", map[string]string{OptProfile: "fixed"}, ""},
+		{"alice", map[string]string{OptShareLevel: "server"}, ""},
+	} {
+		d, err := Resolve(g, auth.Identity{User: tc.user, Groups: []string{"g"}}, tc.opts, "sess")
+		if err != nil || d.Key.Size != tc.want {
+			t.Errorf("%s %v: size %q, %v; want %q", tc.user, tc.opts, d.Key.Size, err, tc.want)
+		}
+	}
 	for _, tc := range []struct {
 		opts map[string]string
 		want string

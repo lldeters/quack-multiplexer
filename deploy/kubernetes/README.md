@@ -464,7 +464,8 @@ der Client `quackmux: not permitted: memory 64Gi is above the maximum 32Gi of pr
 `sizing` `profile "m" does not allow choosing the engine size (profiles.m.sizing is not set)`, bei `group`
 oder `server` `profile "s" allows choosing the engine size only with share level CONNECTION or USER`. Eine
 unlesbare Angabe ist `invalid option memory "8 Gi": use a size such as 8Gi, 8GiB, 1536Mi or 8G`. Wer genau die
-Größe des Profils angibt, landet auf dessen normaler Engine.
+Größe des Profils angibt, landet auf dessen normaler Engine, auch wenn sie nicht auf dem Raster von `step` oder
+außerhalb von `min` und `max` liegt; ebenso eine Angabe, die auf sie aufgerundet wird.
 
 **Jede Größe ist eine eigene Engine.** Die Größe gehört zum Engine-Schlüssel: `alice` mit `memory=12Gi` und
 `alice` ohne Option haben zwei Engines, mit getrennten Tabellen. Ein grober `step` hält die Zahl der Varianten
@@ -477,9 +478,10 @@ anfordern kann, ohne den Betreiber zu fragen: Jeder darf `maxEnginesPerUser` Eng
 ResourceQuota im Namespace begrenzt die Summe; Pods, die keinen Platz finden, bleiben `Pending`, bis
 `startupTimeout` abläuft.
 
-**Defaults pro Benutzer oder Gruppe.** `overrides[].defaults` nimmt `memory` und `cpu` wie die anderen Optionen.
-Sie gelten nur, wo das Profil die Größe für das Share-Level erlaubt; sonst bekommt die Session die Größe des
-Profils, ohne Fehler:
+**Defaults.** `defaults` und `overrides[].defaults` nehmen `memory` und `cpu` wie die anderen Optionen. Sie
+gelten nur, wo das Profil die Größe für das Share-Level erlaubt und der Wert in seine Grenzen passt; sonst greift
+der nächste Default (erst der des Overrides, dann der globale), und ohne passenden bekommt die Session die Größe
+des Profils, ohne Fehler. `quackmux validate` warnt vor Defaults, die in kein Profil passen.
 
 ```yaml
 overrides:
@@ -497,7 +499,8 @@ geerbtes `sizing` schaltet erst `sizing: null` in der Datei ab ([`null` in Helm-
 (`USER/alice/default/s;cpu=3,memory=12Gi#0`); das Label `quackmux.io/profile` bleibt `s`. Wird `max` gesenkt
 oder `sizing` entfernt, gelten laufende Engines einer nicht mehr erlaubten Größe als veraltet und laufen aus wie
 nach einer Profiländerung. **Zurück auf 0.2:** Ein Gateway 0.2 findet Engines eigener Größe, hält sie für veraltet
-und lässt sie auslaufen; neue Sessions mit `memory` oder `cpu` lehnt es als unbekannte Option ab.
+und lässt sie auslaufen; neue Sessions mit `memory` oder `cpu` im Token lehnt es als unbekannte Option ab,
+die Header `X-Quackmux-Memory` und `X-Quackmux-Cpu` ignoriert es (die Session bekommt die Größe des Profils).
 
 ### Werte erben: `profileDefaults` und `extends`
 

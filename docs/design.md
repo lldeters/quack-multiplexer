@@ -666,8 +666,9 @@ Weitere Provider:
   * Profile: `allowedShareLevels`, `allowedUsers`, `allowedGroups`, `allowedSubdomains` (Pflicht mit
     `persistence`, ohne Wirkung bei `CONNECTION`).
   * `overrides[]` (erster Treffer gewinnt): eigene Defaults, `allowedShareLevels`, `allowedProfiles` und
-    `maxSessions` je Benutzer- oder Gruppenmatch. Die Defaults `memory` und `cpu` gelten nur, wo das Profil die
-    Größe für das Share-Level erlaubt; sonst behält die Session die Größe des Profils.
+    `maxSessions` je Benutzer- oder Gruppenmatch. Die Defaults `memory` und `cpu` (des Overrides, dann die
+    globalen unter `defaults`) gelten nur, wo das Profil die Größe für das Share-Level erlaubt und der Wert in
+    seine Grenzen passt; sonst greift der nächste, und zuletzt behält die Session die Größe des Profils.
   * Limits:
     * `maxSessions`
     * `maxSessionsPerUser`

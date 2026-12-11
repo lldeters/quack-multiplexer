@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -89,7 +89,7 @@ func (s Size) String() string {
 
 // sizeStringRE is the syntax of Size.String: dimensions in alphabetical
 // order, each at most once.
-var sizeStringRE = regexp.MustCompile(`^(?:cpu=[0-9]+m?(?:,memory=[0-9]+(?:Ki|Mi|Gi|Ti|Pi|Ei)?)?|memory=[0-9]+(?:Ki|Mi|Gi|Ti|Pi|Ei)?)$`)
+var sizeStringRE = regexp.MustCompile(`^(?:cpu=[0-9]+(?:m|k|M|G|T|P|E)?(?:,memory=[0-9]+(?:Ki|Mi|Gi|Ti|Pi|Ei)?)?|memory=[0-9]+(?:Ki|Mi|Gi|Ti|Pi|Ei)?)$`)
 
 // ParseSize parses the output of Size.String. It is strict: the engine key
 // of a running engine must map back to exactly one size.
@@ -229,24 +229,30 @@ func (c *Config) ResolveSize(name, level, memory, cpu string) (Size, error) {
 		if sz.Memory == nil {
 			return Size{}, denied("profile %q does not allow choosing the memory (profiles.%s.sizing.memory is not set)", name, name)
 		}
-		v, err := sz.Memory.round(memQ, DefaultMemoryStep, false, "memory", name)
-		if err != nil {
-			return Size{}, err
-		}
-		if def, ok := primaryMemory(p); !ok || v != def {
-			out.MemoryBytes = v
+		// Exactly the profile's own memory is its normal engine, also when
+		// the profile's value is off the step grid or outside the range.
+		if def, ok := primaryMemory(p); !ok || memQ.Cmp(*resource.NewQuantity(def, resource.BinarySI)) != 0 {
+			v, err := sz.Memory.round(memQ, DefaultMemoryStep, false, "memory", name)
+			if err != nil {
+				return Size{}, err
+			}
+			if !ok || v != def {
+				out.MemoryBytes = v
+			}
 		}
 	}
 	if cpu != "" {
 		if sz.CPU == nil {
 			return Size{}, denied("profile %q does not allow choosing the CPU (profiles.%s.sizing.cpu is not set)", name, name)
 		}
-		v, err := sz.CPU.round(cpuQ, DefaultCPUStep, true, "cpu", name)
-		if err != nil {
-			return Size{}, err
-		}
-		if def, ok := primaryCPU(p); !ok || v != def {
-			out.CPUMilli = v
+		if def, ok := primaryCPU(p); !ok || cpuQ.Cmp(*resource.NewMilliQuantity(def, resource.DecimalSI)) != 0 {
+			v, err := sz.CPU.round(cpuQ, DefaultCPUStep, true, "cpu", name)
+			if err != nil {
+				return Size{}, err
+			}
+			if !ok || v != def {
+				out.CPUMilli = v
+			}
 		}
 	}
 	return out, nil
@@ -466,26 +472,45 @@ func scaleProfile(p Profile, size Size) (Profile, error) {
 		if !ok {
 			return Profile{}, errors.New("the profile has no memory limit or request to scale")
 		}
-		f := float64(size.MemoryBytes) / float64(def)
-		scaleMemory(&q, rr, size.MemoryBytes, f)
+		scaleMemory(&q, rr, size.MemoryBytes, ratio{size.MemoryBytes, def})
 	}
 	if size.CPUMilli != 0 {
 		def, ok := primaryCPU(p)
 		if !ok {
 			return Profile{}, errors.New("the profile has no CPU request or limit to scale")
 		}
-		f := float64(size.CPUMilli) / float64(def)
-		scaleCPU(&q, rr, size.CPUMilli, f)
+		scaleCPU(&q, rr, size.CPUMilli, ratio{size.CPUMilli, def})
 	}
 	return q, nil
 }
 
-// mib rounds bytes up to whole MiB.
-func mib(b float64) int64 {
-	return int64(math.Ceil(b/(1<<20))) << 20
+// ratio is the factor by which a size scales the profile: the new value over
+// the profile's own. Values scale in integers, so that a quantity keeps its
+// exact share (floats would overshoot by one unit when rounded up).
+type ratio struct{ num, den int64 }
+
+// ceil returns v·num/den, rounded up.
+func (r ratio) ceil(v int64) int64 {
+	x := new(big.Int).Mul(big.NewInt(v), big.NewInt(r.num))
+	d := big.NewInt(r.den)
+	x.Add(x, d).Sub(x, big.NewInt(1))
+	return x.Quo(x, d).Int64()
 }
 
-func scaleMemory(q *Profile, rr *corev1.ResourceRequirements, bytes int64, f float64) {
+// round returns v·num/den, rounded half up.
+func (r ratio) round(v int64) int64 {
+	x := new(big.Int).Mul(big.NewInt(2*v), big.NewInt(r.num))
+	d := big.NewInt(2 * r.den)
+	x.Add(x, big.NewInt(r.den))
+	return x.Quo(x, d).Int64()
+}
+
+// mib rounds bytes up to whole MiB.
+func mib(b int64) int64 {
+	return roundUp(b, 1<<20)
+}
+
+func scaleMemory(q *Profile, rr *corev1.ResourceRequirements, bytes int64, f ratio) {
 	limit, hasLimit := rr.Limits[corev1.ResourceMemory]
 	request, hasRequest := rr.Requests[corev1.ResourceMemory]
 	switch {
@@ -494,7 +519,7 @@ func scaleMemory(q *Profile, rr *corev1.ResourceRequirements, bytes int64, f flo
 		if hasRequest {
 			r := bytes
 			if request.Cmp(limit) != 0 {
-				r = min(mib(float64(request.Value())*f), bytes)
+				r = min(mib(f.ceil(request.Value())), bytes)
 			}
 			rr.Requests[corev1.ResourceMemory] = *resource.NewQuantity(r, resource.BinarySI)
 		}
@@ -505,14 +530,14 @@ func scaleMemory(q *Profile, rr *corev1.ResourceRequirements, bytes int64, f flo
 	// in MiB, an explicit binary unit.
 	if _, v, ok := duckdbSetting(*q, "memory_limit"); ok {
 		if b, ok := DuckDBBytes(v); ok {
-			setDuckDBSetting(q, "memory_limit", fmt.Sprintf("%dMiB", mib(float64(b)*f)>>20))
+			setDuckDBSetting(q, "memory_limit", fmt.Sprintf("%dMiB", mib(f.ceil(b))>>20))
 		}
 	}
 	// The spill space scales with the memory, and the disk limit keeps its
 	// headroom above it.
 	if _, v, ok := duckdbSetting(*q, "max_temp_directory_size"); ok {
 		if b, ok := DuckDBBytes(v); ok {
-			spill := mib(float64(b) * f)
+			spill := mib(f.ceil(b))
 			setDuckDBSetting(q, "max_temp_directory_size", fmt.Sprintf("%dMiB", spill>>20))
 			if disk, ok := rr.Limits[corev1.ResourceEphemeralStorage]; ok && disk.Sign() > 0 && spillOnDisk(*q) {
 				headroom := disk.Value() - b
@@ -525,14 +550,14 @@ func scaleMemory(q *Profile, rr *corev1.ResourceRequirements, bytes int64, f flo
 	}
 }
 
-func scaleCPU(q *Profile, rr *corev1.ResourceRequirements, milli int64, f float64) {
+func scaleCPU(q *Profile, rr *corev1.ResourceRequirements, milli int64, f ratio) {
 	request, hasRequest := rr.Requests[corev1.ResourceCPU]
 	limit, hasLimit := rr.Limits[corev1.ResourceCPU]
 	switch {
 	case hasRequest && request.Sign() > 0:
 		rr.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(milli, resource.DecimalSI)
 		if hasLimit && limit.Sign() > 0 {
-			l := max(int64(math.Ceil(float64(limit.MilliValue())*f)), milli)
+			l := max(f.ceil(limit.MilliValue()), milli)
 			rr.Limits[corev1.ResourceCPU] = *resource.NewMilliQuantity(l, resource.DecimalSI)
 		}
 	default:
@@ -540,7 +565,7 @@ func scaleCPU(q *Profile, rr *corev1.ResourceRequirements, milli int64, f float6
 	}
 	if _, v, ok := duckdbSetting(*q, "threads"); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			setDuckDBSetting(q, "threads", strconv.Itoa(max(1, int(math.Round(float64(n)*f)))))
+			setDuckDBSetting(q, "threads", strconv.Itoa(int(max(1, f.round(int64(n))))))
 		}
 	}
 }
@@ -599,6 +624,14 @@ func validateSizing(name string, p Profile, providerType string) []error {
 		}
 		if lo, hi := r.bounds(defStep, milli); lo > hi {
 			add("%s.min must not be above max", field)
+		} else {
+			s := step.Value()
+			if milli {
+				s = step.MilliValue()
+			}
+			if s > 0 && roundUp(lo, s) > hi-hi%s {
+				add("%s allows no size: no multiple of the step lies between min and max", field)
+			}
 		}
 	}
 	if sz.Memory != nil {
@@ -684,6 +717,45 @@ func sizingWarnings(name string, p Profile) []string {
 				out = append(out, w)
 			}
 		}
+	}
+	return out
+}
+
+// sizeDefaultWarnings warns about default sizes (defaults and
+// overrides[].defaults) that no profile accepts: they never apply, and
+// sessions keep the size of their profile.
+func (c *Config) sizeDefaultWarnings() []string {
+	fits := func(memory, cpu string) bool {
+		for name, p := range c.Profiles {
+			if p.Sizing == nil {
+				continue
+			}
+			levels := p.Sizing.ShareLevels
+			if len(levels) == 0 {
+				levels = DefaultSizingShareLevels
+			}
+			for _, l := range levels {
+				if _, err := c.ResolveSize(name, l, memory, cpu); err == nil {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var out []string
+	check := func(field string, d SessionOptions) {
+		if d.Memory != "" && !fits(d.Memory, "") {
+			out = append(out, fmt.Sprintf("%s.memory %q fits no profile's sizing: it never applies, and sessions "+
+				"keep the memory of their profile", field, d.Memory))
+		}
+		if d.CPU != "" && !fits("", d.CPU) {
+			out = append(out, fmt.Sprintf("%s.cpu %q fits no profile's sizing: it never applies, and sessions "+
+				"keep the CPU of their profile", field, d.CPU))
+		}
+	}
+	check("defaults", c.Defaults)
+	for i, o := range c.Overrides {
+		check(fmt.Sprintf("overrides[%d].defaults", i), o.Defaults)
 	}
 	return out
 }

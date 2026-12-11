@@ -178,6 +178,11 @@ defaults:
   subdomain: default
   # Must be defined under profiles.
   profile: default
+  # Engine size (profiles.<name>.sizing) unless the client or an override
+  # asks for one; applies only where the profile lets the share level choose
+  # it and the value fits its bounds.
+  # memory: 8Gi
+  # cpu: "2"
 
 # Defaults and restrictions per user or group. The first entry that matches
 # (user name, "*" for everybody, or one of the user's groups) wins.
@@ -190,7 +195,8 @@ overrides: []
 #       subdomain: default
 #       profile: default
 #       # Engine size (profiles.<name>.sizing); applies only where the
-#       # profile lets the share level choose it.
+#       # profile lets the share level choose it and the value fits, else
+#       # the global default applies.
 #       memory: 16Gi
 #       cpu: "4"
 #   - users: [etl-bot]
