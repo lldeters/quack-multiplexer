@@ -462,6 +462,16 @@ func (sq *sessionQueries) holdsLocked() bool {
 	return false
 }
 
+// holds reports whether the limit may still have to cancel a query of s on
+// its engine (holdsLocked): a DISCONNECT of s would then wait for it (see
+// sessionClosed).
+func (l *queryLimits) holds(s *session.Session) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sq := l.sessions[s.ID]
+	return sq != nil && sq.sess == s && sq.holdsLocked()
+}
+
 // roomLocked makes room for one more query of sq and reports whether there
 // is room. It forgets only queries that the engine is done with: those
 // whose cancel at their limit it confirmed, or whose PREPARE the gateway

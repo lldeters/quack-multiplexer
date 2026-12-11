@@ -428,7 +428,7 @@ func cmdServe(args []string) error {
 	// requests that reach it until one serves, and relays them there (proxy,
 	// hold.go): the peer finder names the replica that serves.
 	var peers *ha.PeerFinder
-	var peer func() (string, bool)
+	var peer func(context.Context) (string, bool)
 	if elector != nil {
 		rd.holding = &holding
 		port, err := ha.ListenPort(cfg.Server.Listen)
@@ -440,8 +440,10 @@ func cmdServe(args []string) error {
 		if peers, err = ha.NewPeerFinder(po); err != nil {
 			return err
 		}
-		peer = func() (string, bool) {
-			ctx, cancel := context.WithTimeout(context.Background(), ha.DefaultPeerRequestTimeout)
+		peer = func(ctx context.Context) (string, bool) {
+			// A cached result comes back at once; a lookup takes as long as
+			// the caller allows, at most one request timeout.
+			ctx, cancel := context.WithTimeout(ctx, ha.DefaultPeerRequestTimeout)
 			defer cancel()
 			p, ok, err := peers.Current(ctx)
 			if err != nil || !ok {

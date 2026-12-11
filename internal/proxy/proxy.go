@@ -104,7 +104,7 @@ type Gateway struct {
 	relayPinWarned    atomic.Int64
 
 	// peer, holdTimeout and mayHold: see Options.Peer (hold.go).
-	peer        func() (string, bool)
+	peer        func(ctx context.Context) (string, bool)
 	holdTimeout time.Duration
 	mayHold     func() bool
 }
@@ -154,11 +154,14 @@ type Options struct {
 	PreviousSessionKeys [][]byte
 	// Peer, if set, returns the address (host:port) of the gateway replica
 	// that serves now, or false while none other does (with leader
-	// election: the leader, ha.PeerFinder). A request that this replica
-	// cannot serve (Ready) is then held until a replica serves, at most
-	// HoldTimeout, and relayed to it or served here (hold.go). Without Peer,
-	// or without a session key (no relay), it is refused at once.
-	Peer func() (addr string, ok bool)
+	// election: the leader, ha.PeerFinder). ctx bounds how long it may take
+	// to find out: a lookup that ctx cuts short counts as none, and a
+	// result at hand (a cache) should be returned even after ctx ended. A
+	// request that this replica cannot serve (Ready) is then held until a
+	// replica serves, at most HoldTimeout, and relayed to it or served here
+	// (hold.go). Without Peer, or without a session key (no relay), it is
+	// refused at once.
+	Peer func(ctx context.Context) (addr string, ok bool)
 	// HoldTimeout bounds the hold (ha.handoverTimeout).
 	HoldTimeout time.Duration
 	// MayHold, if set, reports whether requests may still be held: a leader

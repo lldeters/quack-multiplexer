@@ -893,8 +893,10 @@ kubectl -n quackmux rollout status deployment/quackmux
   3. **Weiterleiten:** Sobald der Nachfolger bedient (er hält die Lease, trägt das Label, ist ready und wird nicht
      gelöscht), leitet der alte Leader die gehaltenen und alle weiteren Requests an ihn weiter, an seine Pod-IP und
      den Port aus `server.listen`, ab dann auch Heartbeats und `DISCONNECT` seiner eigenen Sessions (der
-     Nachfolger kann die Session schon übernommen haben; kommt die Weiterleitung nicht binnen 1 s durch,
-     antwortet er doch selbst). Auch ein `ATTACH`, das noch auf den Start seiner Engine wartete, geht an den
+     Nachfolger kann die Session schon übernommen haben; kommt die Weiterleitung, die Suche nach dem
+     Nachfolger eingeschlossen, nicht binnen 1 s durch oder scheitert sie, antwortet er doch selbst, ebenso auf
+     ein `DISCONNECT`, solange das Query-Zeitlimit noch eine Query der Session abbrechen muss, die er
+     weiterleitet). Auch ein `ATTACH`, das noch auf den Start seiner Engine wartete, geht an den
      Nachfolger; der findet die startende Engine. Nur eine Engine mit `share_level=connection`, die der alte Leader
      für genau diesen Handshake gestartet hatte, beendet er: Der Nachfolger öffnet eine eigene Session und damit
      eine eigene Engine (`quackmux_engines_terminated_total{reason="handover"}`).

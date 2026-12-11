@@ -863,16 +863,16 @@ func TestRelayNotSent(t *testing.T) {
 	}
 	closed := ln.Addr().String()
 	ln.Close()
-	for name, peerFn := range map[string]func() (string, bool){
+	for name, peerFn := range map[string]func(context.Context) (string, bool){
 		"connection refused": StaticPeer(closed),
-		"no peer":            func() (string, bool) { return "", false },
+		"no peer":            func(context.Context) (string, bool) { return "", false },
 	} {
 		t.Run(name, func(t *testing.T) {
 			g, _ := newRelayGateway(t, func(c *config.Config) { c.Server.Upstream.MaxBufferedRequestBytes = 1 << 10 })
 			var asked atomic.Int32
 			var unread atomic.Int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, err := g.Relay(w, r, RelayRequest{Peer: func() (string, bool) { asked.Add(1); return peerFn() },
+				_, err := g.Relay(w, r, RelayRequest{Peer: func(ctx context.Context) (string, bool) { asked.Add(1); return peerFn(ctx) },
 					User: "alice", Deadline: deadlineIn(100 * time.Millisecond)})
 				if !errors.Is(err, ErrRelayNotSent) {
 					t.Errorf("Relay: %v", err)
@@ -1370,8 +1370,70 @@ func TestRelayStopsWhenRequestsAreNoLongerHeld(t *testing.T) {
 
 	// Without a peer until the deadline: errRelayDeadline.
 	_, err := g.Relay(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/quack", bytes.NewReader(msg)),
-		RelayRequest{Peer: func() (string, bool) { return "", false }, Deadline: deadlineIn(50 * time.Millisecond)})
+		RelayRequest{Peer: func(context.Context) (string, bool) { return "", false }, Deadline: deadlineIn(50 * time.Millisecond)})
 	if !errors.Is(err, ErrRelayNotSent) || !errors.Is(err, errRelayDeadline) || !errors.Is(err, errNoPeer) {
 		t.Fatalf("Relay without a peer: %v", err)
+	}
+}
+
+// With FallbackOnFailure (the HEARTBEAT or DISCONNECT of a session the
+// relaying gateway knows), every attempt that fails, also after the request
+// went out, ends the relay with ErrRelayNotSent and leaves the answer to the
+// caller instead of an error answer of the relay; AttemptDeadline ends the
+// wait for a peer that does not answer. Nothing is written to the client.
+func TestRelayFallbackOnFailure(t *testing.T) {
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+	for name, handle := range map[string]func(int, http.ResponseWriter, *http.Request) []byte{
+		"hang-up after the body": func(_ int, w http.ResponseWriter, r *http.Request) []byte { return hangUp(t, w, r) },
+		"unexpected status": func(_ int, w http.ResponseWriter, r *http.Request) []byte {
+			b := readBody(t, r)
+			http.Error(w, "nope", http.StatusBadGateway)
+			return b
+		},
+		"broken answer": func(_ int, w http.ResponseWriter, r *http.Request) []byte {
+			b := readBody(t, r)
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wire.EncodeEmpty(wire.Header{Type: wire.TypeSuccessResponse}))
+			w.(http.Flusher).Flush()
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return b
+		},
+		"no answer": func(_ int, w http.ResponseWriter, r *http.Request) []byte {
+			b := readBody(t, r)
+			select {
+			case <-stall:
+			case <-r.Context().Done():
+			}
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := newRelayGateway(t, nil)
+			peer := newRelayPeer(t, handle)
+			front := newRelayFront(t, g, func(r *http.Request) RelayRequest {
+				by := deadlineIn(300 * time.Millisecond)
+				return RelayRequest{Peer: StaticPeer(peer.addr()), User: "alice", Type: wire.TypeHeartbeatRequest,
+					Deadline: by, AttemptDeadline: by, FallbackOnFailure: true}
+			})
+			msg := wire.EncodeEmpty(wire.Header{Type: wire.TypeHeartbeatRequest, ConnectionID: "qmTestConnection"})
+			start := time.Now()
+			if m := errorMessage(t, mustPost(t, front.URL, msg, int64(len(msg)), nil)); !strings.HasPrefix(m, "local answer: ") {
+				t.Fatalf("client got %q, want the caller's answer", m)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("answered after %s with an attempt deadline of 300ms", d)
+			}
+			if _, err := front.result(t, 0); !errors.Is(err, ErrRelayNotSent) {
+				t.Fatalf("Relay: %v", err)
+			}
+			if n := peer.calls.Load(); n != 1 {
+				t.Fatalf("peer saw %d requests, want 1: a request that went out is not sent again", n)
+			}
+			waitBudgetFree(t, g, "alice")
+		})
 	}
 }

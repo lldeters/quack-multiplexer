@@ -632,7 +632,17 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     schon übernommen haben (ein anderer Request von ihr ging bereits an ihn), und nur seine Kopie kann sie
     beenden. Bestätigt er ein weitergeleitetes `DISCONNECT`, schließt die Replika ihre Kopie ohne zweites
     `DISCONNECT` an die Engine; sonst (Fehler, keine vollständige Antwort) wie bei einer eigenen Antwort, mit
-    `DISCONNECT`. Kommt die Weiterleitung nicht binnen 1 s durch, antwortet sie doch selbst.
+    `DISCONNECT`. Für den ganzen Weg hat sie 1 s ab Ankunft des Requests: Die Suche nach der Replika, die
+    bedient (ohne frisches Ergebnis im Cache eine Anfrage an den API-Server), und jeder Versuch enden
+    spätestens dann; eine Suche ohne Ergebnis zählt als „keine bedient“. Bleibt die Antwort bis dahin aus (ein
+    Verbindungsaufbau, den eine NetworkPolicy verschluckt, ein Nachfolger, dessen Übernahme der Session auf die
+    Engine wartet) oder scheitert ein Versuch, auch nachdem der Request hinausging, antwortet sie doch selbst:
+    Beide dürfen zweimal laufen. Ein `DISCONNECT` beantwortet sie außerdem immer selbst, solange das
+    Query-Zeitlimit noch eine Query der Session abbrechen muss, die sie weiterleitet (siehe „Schließen der
+    Session“): Der Nachfolger kennt die Query nicht und schickte der Engine sein `DISCONNECT` sofort, danach
+    liefe sie über ihr Limit hinaus. So wartet das `DISCONNECT` an die Engine, bis das Limit die Query anhand
+    ihrer uuid abgebrochen hat, was die Replika auch im Drain noch tut. Eine Kopie der Session, die der
+    Nachfolger schon übernommen hatte, endet in diesem Fall erst mit ihrer Heartbeat-Lease.
   * *TLS:* Mit `server.tls` spricht die Replika HTTPS zur Gegenseite und akzeptiert nur deren Blatt-Zertifikat,
     wenn es ihrem eigenen gleicht: dem beim Start geladenen oder dem aktuellen in ihrer Zertifikatsdatei (bei
     Abweichung höchstens alle 10 s neu gelesen). Hostname und CA prüft sie nicht, eine Pod-IP steht in keinem

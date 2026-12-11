@@ -138,9 +138,10 @@ var (
 // RelayRequest describes a request to relay.
 type RelayRequest struct {
 	// Peer returns the address (host:port) of the gateway that serves now,
-	// or false while none does. Relay asks it before every attempt, and
-	// waits for one until Deadline.
-	Peer func() (addr string, ok bool)
+	// or false while none does; ctx bounds how long it may take to find out
+	// (a lookup that ctx cuts short counts as none). Relay asks it before
+	// every attempt, and waits for one until Deadline.
+	Peer func(ctx context.Context) (addr string, ok bool)
 	// Message is the whole Quack message, if the caller holds it in memory
 	// (the handshake handleConnect has read). It may always be sent again,
 	// and takes no buffer budget.
@@ -164,8 +165,20 @@ type RelayRequest struct {
 	User string
 	// Deadline bounds the retries: after an answer "not ready" from the peer
 	// or a failure before the body went out, Relay tries again until then.
-	// Zero: one attempt.
+	// Zero: one attempt. It also bounds how long Peer may take.
 	Deadline time.Time
+	// AttemptDeadline, if set, bounds each attempt besides the client's
+	// context: the lookup of the peer, and the wait for the start of its
+	// answer (which is then copied to the client). An attempt that reaches
+	// it fails like one whose connection broke.
+	AttemptDeadline time.Time
+	// FallbackOnFailure marks a request that the caller can answer itself
+	// and that may run twice (a HEARTBEAT or a DISCONNECT of a session it
+	// knows): an attempt that fails after the request went out, or that got
+	// no answer the client could use, ends Relay with an error, as if
+	// nothing had been sent, instead of an error answer of the relay. The
+	// request may then have run on the peer; the caller answers it.
+	FallbackOnFailure bool
 	// Local, if set, reports whether this gateway serves now. Before every
 	// attempt Relay asks it, and once it reports true, Relay stops and
 	// returns an error that serveHere matches, if the request can still be
@@ -204,8 +217,8 @@ func serveHere(err error) (msg []byte, ok bool) {
 }
 
 // StaticPeer returns a RelayRequest.Peer that always names addr.
-func StaticPeer(addr string) func() (string, bool) {
-	return func() (string, bool) { return addr, true }
+func StaticPeer(addr string) func(context.Context) (string, bool) {
+	return func(context.Context) (string, bool) { return addr, true }
 }
 
 // IsRelayed reports whether r carries a relay header, valid or not. Such a
@@ -705,10 +718,11 @@ func (g *Gateway) relayPayloadOf(r *http.Request, rq RelayRequest) (*relayPayloa
 // certificate did not match, every answer was "not ready", the gateway
 // shuts down, rq.Hold reported false, rq.Local reported true (see
 // serveHere), or the request was relayed already (ErrRelayHopLimit). The
-// request did not run, nothing was written to w, and the caller must
-// answer it. A streamed body is then still unread; a buffered one may have
-// been read. An error that wraps errRelayDeadline or errRelayStopped means
-// that no peer took the request in time; others, that relaying failed.
+// request did not run (with rq.FallbackOnFailure: it may have run on the
+// peer, see there), nothing was written to w, and the caller must answer
+// it. A streamed body is then still unread; a buffered one may have been
+// read. An error that wraps errRelayDeadline or errRelayStopped means that
+// no peer took the request in time; others, that relaying failed.
 //
 // An answer "not ready" from the peer (NotReadyHeader), and a failure
 // before any byte of the body went out, are retried until rq.Deadline (the
@@ -760,12 +774,12 @@ func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest)
 		}
 		addr, ok := "", false
 		if rq.Peer != nil {
-			addr, ok = rq.Peer()
+			addr, ok = g.relayPeer(ctx, rq)
 		}
 		if !ok || addr == "" {
 			last = errNoPeer
 		} else {
-			out, step, err := g.relayOnce(w, r, p, addr)
+			out, step, err := g.relayOnce(w, r, p, addr, rq.AttemptDeadline, rq.FallbackOnFailure)
 			switch step {
 			case stepAnswered:
 				result = out
@@ -800,6 +814,21 @@ func (g *Gateway) Relay(w http.ResponseWriter, r *http.Request, rq RelayRequest)
 	}
 }
 
+// relayPeer asks rq.Peer for the gateway that serves, for at most as long
+// as rq.Deadline and rq.AttemptDeadline allow and the client waits.
+func (g *Gateway) relayPeer(ctx context.Context, rq RelayRequest) (string, bool) {
+	by := rq.Deadline
+	if a := rq.AttemptDeadline; !a.IsZero() && (by.IsZero() || a.Before(by)) {
+		by = a
+	}
+	if !by.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, by)
+		defer cancel()
+	}
+	return rq.Peer(ctx)
+}
+
 func (g *Gateway) observeRelay(result string, start time.Time) {
 	if g.met == nil {
 		return
@@ -813,11 +842,17 @@ type relayStep int
 const (
 	stepAnswered relayStep = iota // the client got an answer, or left
 	stepRetry                     // nothing went out: the request may be sent again
-	stepGiveUp                    // nothing went out, and another attempt would not help
+	// stepGiveUp: nothing went out (with FallbackOnFailure: or no usable
+	// answer came back), and another attempt would not help.
+	stepGiveUp
 )
 
-// relayOnce sends the request to addr once.
-func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayload, addr string) (string, relayStep, error) {
+// relayOnce sends the request to addr once. deadline, if set, ends the
+// wait for the start of the answer (RelayRequest.AttemptDeadline); with
+// fallback, a failure after the request went out, and an answer the client
+// could not use, are returned as stepGiveUp (RelayRequest.FallbackOnFailure).
+func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayload, addr string,
+	deadline time.Time, fallback bool) (string, relayStep, error) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	stopAbort := func() bool { return true }
@@ -826,20 +861,28 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 		// error (see AbortQueries), never cut off.
 		stopAbort = context.AfterFunc(g.abortCtx, cancel)
 	}
+	stopDeadline := func() bool { return true }
+	if !deadline.IsZero() {
+		stopDeadline = time.AfterFunc(time.Until(deadline), cancel).Stop
+	}
 	b := p.body()
 	req, err := g.relayRequest(ctx, r, addr, p, b)
 	if err != nil {
 		stopAbort()
+		stopDeadline()
 		b.Close()
 		return "", stepGiveUp, err
 	}
 	resp, err := g.relay.tr.RoundTrip(req)
 	aborted := !stopAbort() // the answer (or the failure) is in: a shutdown no longer cuts it off
 	if err != nil {
+		stopDeadline()
 		sent := b.settle()
 		switch {
 		case r.Context().Err() != nil:
 			return relayClientGone, stepAnswered, nil
+		case sent != 0 && fallback:
+			return "", stepGiveUp, fmt.Errorf("the request went out, but the serving gateway did not answer it: %w", err)
 		case sent != 0:
 			g.log.Warn("relaying a request failed after it was sent", "peer", addr, "remote", r.RemoteAddr, "type", p.typ, "err", err)
 			msg := "quackmux: the connection to the serving gateway broke after the request was sent; it may have run: " + err.Error()
@@ -863,7 +906,11 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 	if resp.StatusCode != http.StatusOK {
 		// Quack gateways answer every message with 200; the client reports
 		// anything else only as "Failed to send message".
+		stopDeadline()
 		g.log.Warn("the serving gateway answered a relayed request with an unexpected status", "peer", addr, "status", resp.StatusCode)
+		if fallback {
+			return "", stepGiveUp, fmt.Errorf("the serving gateway answered HTTP %d", resp.StatusCode)
+		}
 		writeError(w, fmt.Sprintf("quackmux: the serving gateway answered HTTP %d%s", resp.StatusCode, mayHaveRun(b.settle() != 0)),
 			wire.ExceptionConnection, false)
 		return metrics.OutcomeRelayFailed, stepAnswered, nil
@@ -883,9 +930,16 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 		n = int(cl)
 	}
 	head, perr := rb.Peek(n)
-	if len(head) < n {
+	// The start of the answer is in (or the answer broke off): from here on,
+	// the attempt deadline cuts nothing off. One that ended the wait leaves
+	// a broken answer.
+	expired := !stopDeadline()
+	if len(head) < n || (expired && fallback) {
 		if r.Context().Err() != nil {
 			return relayClientGone, stepAnswered, nil
+		}
+		if fallback {
+			return "", stepGiveUp, fmt.Errorf("the serving gateway broke off its answer: %w", cmp.Or(perr, context.DeadlineExceeded))
 		}
 		g.log.Warn("the serving gateway broke off its answer to a relayed request", "peer", addr, "err", perr)
 		writeError(w, "quackmux: the serving gateway broke off its answer; the request may have run", wire.ExceptionConnection, false)
@@ -896,6 +950,9 @@ func (g *Gateway) relayOnce(w http.ResponseWriter, r *http.Request, p *relayPayl
 		if p.buf != nil || b.settle() == 0 {
 			// It did not run, and its body can go out (again).
 			return "", stepRetry, errors.New(msg)
+		}
+		if fallback {
+			return "", stepGiveUp, errors.New(msg)
 		}
 		// A streamed body went out: the answer (the request did not run)
 		// goes to the client.

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -30,9 +31,16 @@ import (
 // (a request of it was relayed there before), and only its copy of the
 // session can close; a relayed DISCONNECT that it answered with success
 // closes the copy here without a second DISCONNECT to the engine. If the
-// relay does not get through within localAnswerAfter, they are answered here
-// after all. A request with an id that no key opens is answered "Invalid
-// connection id" here: every replica holds the same keys.
+// relay does not get through within localAnswerAfter of the request's
+// arrival (finding the replica that serves included), or fails, they are
+// answered here after all. A DISCONNECT is always answered here while the
+// query time limit may still have to cancel a query of the session that
+// this process forwards: the replica that serves does not know the query and
+// would send the engine its DISCONNECT at once, after which the engine lets
+// the query finish and no CANCEL reaches it; here the DISCONNECT waits for
+// the limit (queryLimits.sessionClosed). A request with an id that no key
+// opens is answered "Invalid connection id" here: every replica holds the
+// same keys.
 //
 // Nothing is adopted while holding: a replica that does not serve must not
 // attach engines (session.Manager.Peek).
@@ -41,8 +49,9 @@ import (
 const holdPoll = 50 * time.Millisecond
 
 // localAnswerAfter bounds how long a HEARTBEAT or a DISCONNECT of a session
-// that this process knows tries to reach the replica that serves before it
-// is answered here: the client's DETACH waits only 2s for its DISCONNECT.
+// that this process knows tries to reach the replica that serves (the
+// lookup of that replica and every relay attempt) before it is answered
+// here: the client's DETACH waits only 2s for its DISCONNECT.
 const localAnswerAfter = time.Second
 
 // mayRelay reports whether a request that this replica cannot serve is held
@@ -110,11 +119,15 @@ func (g *Gateway) holdQuack(w http.ResponseWriter, r *http.Request, why string, 
 				return h.Type, "session_closed"
 			}
 			if sess != nil {
-				if _, serving := g.peer(); !serving {
+				if h.Type == wire.TypeDisconnect && g.limits != nil && g.limits.holds(sess) {
+					return h.Type, g.answerLocally(w, sess, h.Type)
+				}
+				by := start.Add(min(g.holdTimeout, localAnswerAfter))
+				if _, serving := g.peerBy(r, by); !serving {
 					return h.Type, g.answerLocally(w, sess, h.Type)
 				}
 				own = sess
-				rq.Deadline = start.Add(min(g.holdTimeout, localAnswerAfter))
+				rq.Deadline, rq.AttemptDeadline, rq.FallbackOnFailure = by, by, true
 			}
 		}
 		rq.User = user
@@ -173,7 +186,7 @@ func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, rq Re
 		if ok, _ := g.ready(); ok {
 			return "local", serve(nil)
 		}
-		if _, ok := g.peer(); ok {
+		if _, ok := g.peerBy(r, rq.Deadline); ok {
 			break
 		}
 		left := rq.Deadline.Sub(g.now())
@@ -201,8 +214,10 @@ func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, rq Re
 	if msg, ok := serveHere(err); ok {
 		return "local", serve(msg)
 	}
-	// Not sent: nothing ran and nothing was written. A buffered body may
-	// have been read: from here on, only the answer of this replica is left.
+	// Not sent: nothing ran (an own session's HEARTBEAT or DISCONNECT may
+	// have run on the peer, which fallback allows) and nothing was written.
+	// A buffered body may have been read: from here on, only the answer of
+	// this replica is left.
 	g.log.Info("could not relay a request to the gateway that serves", "type", rq.Type.String(), "remote", r.RemoteAddr, "err", err)
 	if fallback != nil {
 		return "local", fallback()
@@ -213,6 +228,15 @@ func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, why string, rq Re
 	}
 	g.refuseRelayFailed(w, why, err)
 	return metrics.OutcomeRelayFailed, metrics.OutcomeRelayFailed
+}
+
+// peerBy asks Options.Peer whether another replica serves, waiting for a
+// lookup at most until by and while the client waits. A lookup that does not
+// complete in time counts as no replica.
+func (g *Gateway) peerBy(r *http.Request, by time.Time) (string, bool) {
+	ctx, cancel := context.WithDeadline(r.Context(), by)
+	defer cancel()
+	return g.peer(ctx)
 }
 
 // holding reports whether requests may still be held (Options.MayHold).

@@ -2,11 +2,15 @@ package proxy_test
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +36,7 @@ type holdOpts struct {
 	// leader that knows the sessions) or nil for a fresh one (a follower).
 	sessions *session.Manager
 	ready    func() (bool, string)
-	peer     func() (string, bool)
+	peer     func(context.Context) (string, bool)
 	hold     time.Duration
 	mayHold  func() bool
 }
@@ -85,7 +89,7 @@ func (g *holdGW) post(t *testing.T, msg []byte, headers map[string]string) []byt
 
 func notServing(why string) func() (bool, string) { return func() (bool, string) { return false, why } }
 
-func noPeer() (string, bool) { return "", false }
+func noPeer(context.Context) (string, bool) { return "", false }
 
 func prepareMsg(connID, sql string) []byte {
 	return wire.PrepareRequest{SQL: sql, QueryUUID: wire.Hugeint{Upper: 7, Lower: 9}}.Encode(wire.Header{ConnectionID: connID})
@@ -136,7 +140,7 @@ func TestHoldWaitsForAReplicaThatServes(t *testing.T) {
 	connID := h.connect("tok?user=alice", nil)
 	var serves atomic.Bool
 	addr := h.srv.Listener.Addr().String()
-	f := newHoldGW(t, h, holdOpts{ready: notServing("handing over to another gateway"), peer: func() (string, bool) {
+	f := newHoldGW(t, h, holdOpts{ready: notServing("handing over to another gateway"), peer: func(context.Context) (string, bool) {
 		return addr, serves.Load()
 	}})
 	time.AfterFunc(300*time.Millisecond, func() { serves.Store(true) })
@@ -412,7 +416,7 @@ func TestRelayedHandshakeGoesOnWhenTheReceiverStopsLeading(t *testing.T) {
 	}))
 	t.Cleanup(stoppingSrv.Close)
 	// The relaying gateway first finds the gateway that stops, then the next.
-	a := newHoldGW(t, next, holdOpts{ready: notServing("handing over to another gateway"), peer: func() (string, bool) {
+	a := newHoldGW(t, next, holdOpts{ready: notServing("handing over to another gateway"), peer: func(context.Context) (string, bool) {
 		if stoppingServed.Load() {
 			return next.srv.Listener.Addr().String(), true
 		}
@@ -563,5 +567,153 @@ func TestRelayedRequestAtAFollowerIsNoMisroutedService(t *testing.T) {
 		"quackmux: gateway is not ready: "+proxy.ReasonNotLeader)
 	if n := strings.Count(f.logs.String(), "does not lead"); n != 1 {
 		t.Fatalf("logged the follower warning %d times, want 1:\n%s", n, f.logs)
+	}
+}
+
+// stallingPeer is an address that accepts connections and never answers
+// (a peer that hangs, or a proxy that swallows the request).
+func stallingPeer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	return ln.Addr().String()
+}
+
+// postWithin is post with a client that gives up after d.
+func (g *holdGW) postWithin(t *testing.T, msg []byte, d time.Duration) []byte {
+	t.Helper()
+	resp, err := (&http.Client{Timeout: d}).Post(g.srv.URL+"/quack", wire.ContentType, bytes.NewReader(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// localAnswerAfter bounds the whole way to the replica that serves for the
+// HEARTBEAT and the DISCONNECT of an own session, not only the start of new
+// attempts: a lookup of that replica that hangs (a slow API server behind a
+// stale cache), and a peer that takes the request but never answers (the
+// relay has no response header timeout), end in the local answer within
+// about a second, well within the 2s of the client's DETACH.
+func TestOwnSessionsAreAnsweredHereWithinASecond(t *testing.T) {
+	for name, peer := range map[string]func(*testing.T) func(context.Context) (string, bool){
+		"peer never answers": func(t *testing.T) func(context.Context) (string, bool) { return proxy.StaticPeer(stallingPeer(t)) },
+		"lookup hangs": func(*testing.T) func(context.Context) (string, bool) {
+			return func(ctx context.Context) (string, bool) { <-ctx.Done(); return "", false }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			connID := h.connect("tok?user=alice", nil)
+			engineID := h.sessionEngine(connID)
+			old := newHoldGW(t, h, holdOpts{sessions: h.sessions, ready: notServing("handing over to another gateway"),
+				hold: 10 * time.Second, peer: peer(t)})
+
+			for _, typ := range []wire.MessageType{wire.TypeHeartbeatRequest, wire.TypeDisconnect} {
+				start := time.Now()
+				mustType(t, old.postWithin(t, wire.EncodeEmpty(wire.Header{Type: typ, ConnectionID: connID}), 5*time.Second),
+					wire.TypeSuccessResponse)
+				if d := time.Since(start); d > 1500*time.Millisecond {
+					t.Fatalf("%s answered after %s", typ, d)
+				}
+			}
+			if got := requestCount(t, old.met, "ok_local"); got != 2 {
+				t.Errorf("requests answered locally: %v, want 2", got)
+			}
+			if n := h.sessions.Count(); n != 0 {
+				t.Fatalf("%d sessions open after the DISCONNECT", n)
+			}
+			eventually(t, "the DISCONNECT on the engine", func() bool {
+				return h.prov.Server(engineID).CountType(wire.TypeDisconnect) == 1
+			})
+		})
+	}
+}
+
+// A DISCONNECT of an own session while the query time limit may still have
+// to cancel a query of it (a PREPARE that the old leader forwards, whose
+// client waits or went away) is answered here although a successor serves:
+// relayed, the successor, which does not know the query, would send the
+// engine the DISCONNECT at once, and the query would run past its limit
+// (the engine lets it finish, and a CANCEL no longer reaches it). Here the
+// DISCONNECT to the engine waits until the limit cancelled the query by its
+// uuid, which a gateway that drains after its handover still does.
+func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
+	for _, left := range []bool{false, true} {
+		t.Run(fmt.Sprintf("client left=%v", left), func(t *testing.T) {
+			h := newHarness(t, "limits: {queryTimeout: 500ms}\n", nil)
+			c := h.connect("tok?user=alice", nil)
+			srv := h.prov.Server(h.sessionEngine(c))
+			succSessions := session.NewManager(h.cfg, h.engines, upstream.New(h.cfg.Server.Upstream), h.sealer,
+				slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+			succ := newHoldGW(t, h, holdOpts{sessions: succSessions, ready: func() (bool, string) { return true, "" }})
+			var serving atomic.Bool
+			serving.Store(true)
+			old := newHoldGW(t, h, holdOpts{sessions: h.sessions, peer: proxy.StaticPeer(succ.addr()),
+				ready: func() (bool, string) { return serving.Load(), "handing over to another gateway" }})
+
+			msg := wire.PrepareRequest{SQL: "SLEEP 5000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c, ClientQueryID: wire.SomeIdx(5)})
+			answer := make(chan []byte, 1)
+			if left {
+				postAndLeave(t, old.srv.URL, msg)
+			} else {
+				go func() { answer <- old.post(t, msg, nil) }()
+			}
+			eventually(t, "the PREPARE at the engine", func() bool { return old.gw.InFlight() == 1 })
+
+			// The handover: the successor serves, and the old leader drains.
+			serving.Store(false)
+			proxy.SetFence(old.gw, func() bool { return false })
+			proxy.SetDrainFence(old.gw, func() bool { return true })
+			start := time.Now()
+			mustType(t, old.post(t, wire.EncodeEmpty(wire.Header{Type: wire.TypeDisconnect, ConnectionID: c}), nil),
+				wire.TypeSuccessResponse)
+			if d := time.Since(start); d > time.Second {
+				t.Fatalf("the DISCONNECT was answered after %s", d)
+			}
+
+			if !left {
+				mustTimeout(t, wait(t, "the PREPARE", answer), "500ms", "limits.queryTimeout")
+			}
+			waitCancels(t, srv, uuidA)
+			disconnectedAfterCancel(t, srv)
+			if got := requestCount(t, old.met, "ok_local"); got != 1 {
+				t.Errorf("DISCONNECTs answered locally: %v, want 1", got)
+			}
+			if got := requestsOfType(t, succ.met, wire.TypeDisconnect); got != 0 {
+				t.Errorf("the successor got %v DISCONNECTs, want none", got)
+			}
+			if n := h.sessions.Count(); n != 0 {
+				t.Fatalf("the old leader's copy of the session is still open (%d)", n)
+			}
+		})
 	}
 }
