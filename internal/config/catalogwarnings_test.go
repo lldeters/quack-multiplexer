@@ -90,3 +90,79 @@ profiles:
 		t.Errorf("no static warning:\n%s", w)
 	}
 }
+
+func TestCatalogViewsWarnings(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider: {type: process}
+profileDefaults:
+  catalogViews: true
+profiles:
+  default: {}
+  lazy:
+    initSQL: "ATTACH 'w' AS lake (TYPE iceberg)"
+  hardened:
+    initSQL: |
+      .read /usr/local/share/quackmux/authorize.sql
+      SET GLOBAL quack_authorization_function = 'quackmux_authorize_listing';
+    postStartSQL: "SET enable_external_access = false; SET lock_configuration = true;"
+  lockedInit:
+    initSQL: "SET lock_configuration = true"
+  lockedSetting:
+    settings: {lock_configuration: "true"}
+  custom:
+    initSQL: |
+      CREATE MACRO my_auth(connection_id, sql) AS true;
+      SET GLOBAL quack_authorization_function = 'my_auth';
+  late:
+    postStartSQL: ".read /usr/local/share/quackmux/authorize.sql"
+  plain:
+    catalogViews: false
+    initSQL: "ATTACH 'w' AS lake (TYPE iceberg)"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Profiles["lazy"].CatalogViews || c.Profiles["plain"].CatalogViews {
+		t.Fatalf("catalogViews not inherited from profileDefaults or not overridden: lazy %v, plain %v",
+			c.Profiles["lazy"].CatalogViews, c.Profiles["plain"].CatalogViews)
+	}
+	warnings := strings.Join(c.Warnings(), "\n")
+	for _, want := range []string{
+		"profiles.lockedInit locks the configuration (lock_configuration) in settings or initSQL",
+		"profiles.lockedSetting locks the configuration",
+		"profiles.custom.initSQL sets quack_authorization_function = 'my_auth'",
+		"profiles.late.postStartSQL sets the authorization function",
+		"profiles.plain.initSQL attaches an Iceberg catalog without TABLE_RESOLUTION 'eager'",
+		"set profiles.plain.catalogViews: true",
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("missing warning %q in:\n%s", want, warnings)
+		}
+	}
+	for _, unwanted := range []string{"profiles.lazy", "profiles.hardened"} {
+		if strings.Contains(warnings, unwanted) {
+			t.Errorf("unexpected warning %q in:\n%s", unwanted, warnings)
+		}
+	}
+}
+
+func TestCatalogViewsWithStatic(t *testing.T) {
+	c, err := Parse([]byte(`
+auth: {mode: none}
+provider:
+  type: static
+  static:
+    engines: [{name: shared, url: 'http://engine:9494', token: t, shareLevel: SERVER}]
+profiles:
+  default:
+    catalogViews: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := strings.Join(c.Warnings(), "\n")
+	if !strings.Contains(w, "profiles.default.catalogViews has no effect with provider.type static") {
+		t.Errorf("no static warning for catalogViews:\n%s", w)
+	}
+}

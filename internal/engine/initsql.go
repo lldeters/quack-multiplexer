@@ -55,7 +55,11 @@ const (
 
 // RenderInitSQL turns a profile's settings and init SQL into the script the
 // engine runs before it starts serving. Settings come first (sorted by name)
-// so that InitSQL can rely on them.
+// so that InitSQL can rely on them. With catalogViews, the macros of
+// catalogviews.sql follow the settings, before any USE of the init SQL (the
+// Quack server looks the authorization function up in the default database),
+// and the authorization function is selected after the init SQL, which may
+// read authorize.sql (catalogViewsSelectSQL).
 func RenderInitSQL(p config.Profile) string {
 	var b strings.Builder
 	names := make([]string, 0, len(p.Settings))
@@ -71,7 +75,13 @@ func RenderInitSQL(p config.Profile) string {
 		b.WriteString(QuoteSQLString(p.Settings[k]))
 		b.WriteString(";\n")
 	}
+	if p.CatalogViews {
+		b.WriteString(catalogViewsSQL)
+	}
 	writeScript(&b, p.InitSQL)
+	if p.CatalogViews {
+		b.WriteString(catalogViewsSelectSQL)
+	}
 	return b.String()
 }
 

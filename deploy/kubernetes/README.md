@@ -814,6 +814,7 @@ spec:
 | `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes nach Grund (`malformed`, `version`, `loop`: Verbindung einer Engine, siehe [Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz), `options`, `auth`, `denied`, `limit`, `engine`, `engine_error`: Engine lehnte den Handshake ab, `not_ready`: das Gateway übergibt gerade an ein anderes oder fährt herunter und konnte den Handshake nicht an das bedienende weiterleiten, ein gehaltener Handshake bekam binnen `ha.handoverTimeout` keine bedienende Replika, oder ein weitergeleiteter Handshake erreichte ein Gateway, dessen Leader-Rolle endete, während er auf seine Engine wartete (dann zählt es das empfangende Gateway, und das weiterleitende schickt ihn an den nächsten Leader), `internal`), fehlgeschlagene Authentifizierungen |
 | `quackmux_query_timeouts_total{profile,result}` | Queries, die das Query-Zeitlimit abgebrochen hat (`limits.queryTimeout`, siehe Fehlersuche). `result="failed"`: Das Gateway konnte die Query nicht auf der Engine abbrechen, sie kann dort weiterlaufen; jeder Anstieg verdient einen Alarm. Requests, die das Gateway deshalb beantwortet, zählt `quackmux_requests_total` mit `outcome="query_timeout"`. |
 | `quackmux_engine_resets_total{profile,result}` | Zurücksetzen von Engines mit `resetOnIdle` nach ihrer letzten Session: `clean` (nichts zu lösen), `detached` (Datenbanken gelöst), `failed` (gescheitert, Engine beendet), `unknown_baseline` (Ausgangsstand unbekannt, Engine beendet); siehe [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle) |
+| `quackmux_catalog_queries_total{profile,kind,client_version}` | Katalogabfragen der Clients auf Profilen mit `catalogViews`: `kind="schemas"` und `"tables"` beim `ATTACH` und nach eigenem DDL; `"unknown"`: Abfrage einer Katalogfunktion, die `catalogViews` nicht kennt, siehe Fehlersuche. Mehr als 32 Client-Versionen zählen unter `other`. |
 | `quackmux_engine_deadline_renewals_total{result}` | Verlängerungen der Gateway-Deadline von Engines ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout)): `ok`; `failed` (API-Fehler, nächste Runde versucht es wieder); `not_found` (Pod schon weg); `expired` (Deadline vorbei, nicht mehr verlängert); `disarmed` (Deadline abgeschaltet, Annotation entfernt) |
 | `quackmux_engine_deadline_min_remaining_seconds` | kürzeste Restzeit einer Engine vor ihrer Verlängerung in der letzten Runde (NaN ohne Engines mit Deadline und auf Followern). Normal ist `gatewayTimeout` minus Rundenabstand (Default 6600). Alarm, wenn der Wert unter die Hälfte des kürzesten `gatewayTimeout` fällt, mit dem Default `min(quackmux_engine_deadline_min_remaining_seconds > 0) < 3600`: Dann scheitern die Verlängerungen seit knapp der halben Frist (Default etwa 1 h), und die Engines stoppen sich, wenn das so bleibt. Auf Followern und ohne Leader ist der Wert NaN, der Ausdruck schlägt dann nicht an; ein Gateway ohne Leader melden die Alarme zu `quackmux_leader_label` (HA) bzw. `up`. Engines, die sich gestoppt haben oder gleich stoppen, zählt `increase(quackmux_engine_deadline_renewals_total{result="expired"}[1h]) > 0` (einmal pro Engine), ein zweiter Alarm. |
 | `quackmux_requests_in_flight`, `quackmux_is_leader` | laufende Requests; 1 auf der Replika, die bedient |
@@ -1628,21 +1629,83 @@ DuckDB dokumentiert das ([Troubleshooting Quack](https://duckdb.org/docs/2.0/qua
 sind **(a)** eine zweite Verbindung desselben Benutzers, solange die erste offen ist, **(b)** ein neues `ATTACH`
 nach dem Ende der Session, solange die Engine noch läuft (bis `engine.idleTimeout`), und **(c)** eine Engine, die
 sich über den Ingress mit ihrem eigenen Gateway verbindet; das lehnt das Gateway inzwischen ab
-([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Filtern kann das Gateway den Katalog-Traffic nicht: Es
-reicht die Nachrichten byte-genau durch, und die SQL, mit der der Client den Katalog abfragt, ist ein internes
-Detail von DuckDB.
+([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Betroffen ist auch **(d)** die Session, die
+den Katalog angehängt hat, sobald ihr Client den Katalog neu lädt, etwa nach `CREATE TABLE lake.…`; das trifft auch
+CONNECTION-Engines. Und **(e)** Tabellen, die DuckDB nicht laden kann (fremde oder Nicht-Iceberg-Tabellen, fehlende
+Rechte), behalten den Platzhalter auch unter `TABLE_RESOLUTION 'eager'`.
 
 | Option | Deckt ab | Kosten und Grenzen |
 |---|---|---|
+| **G. `catalogViews: true` im Profil** (unten, empfohlen) | (a), (b), (d), (e), auch ein lazy `ATTACH` zur Laufzeit | lazy bleibt schnell, kein zusätzlicher Pod, keine zusätzlichen Rechte. Ungelöste Tabellen erscheinen im Client als Views ohne Spalten, bis eine Abfrage sie auf der Engine aufgelöst hat und der Client neu anhängt; ein Upload lokaler Zeilen in eine solche View scheitert. Hängt am Text der Katalogabfrage von DuckDB 2.0.0 und 2.0.1; eine neue Client-Version, die anders fragt, meldet das Gateway. |
 | **A. eager im Profil:** `ATTACH … (TYPE iceberg, …, TABLE_RESOLUTION 'eager')` im `initSQL` | (a), (b) | Das `ATTACH` beim Start holt nur die Konfiguration des Katalogs; die Metadaten aller Tabellen lädt DuckDB beim ersten Auflisten, meist beim ersten Quack-`ATTACH` eines Clients, das entsprechend dauert. Jedes Quack-`ATTACH` überträgt die Spalten aller Tabellen. Lässt sich eine Tabelle nicht laden (fremde oder Nicht-Iceberg-Tabellen, etwa in Glue), bekommt sie trotzdem den Platzhalter `UNKNOWN`, und jedes Quack-`ATTACH` scheitert wieder: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). Ein lazy `ATTACH` einer Session zur Laufzeit macht es ebenfalls kaputt. |
 | **B. `resetOnIdle: true` im Profil** (unten) | (b) | lazy bleibt schnell. Parallele Sessions (a) deckt es nicht ab. |
 | **C. CONNECTION-Engines:** `allowedShareLevels: [CONNECTION]` im Profil (Token `share_level=connection`) | (a), (b) | Jede Session startet eine Engine (ein Warm-Pool verbirgt das, `warmPool`), kein geteilter Zustand, mehr Pods, `maxEnginesPerUser` ist schneller erreicht. |
 | **D. lazy `ATTACH` ablehnen** | verhindert das Fehlerbild | Nicht eingebaut: Das Gateway müsste den SQL-Text prüfen, ein Hinweis für Benutzer, keine Grenze. Gehärtete Engines lehnen jedes `ATTACH` einer Session ohnehin ab ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)). |
 
-Welche Option passt, hängt davon ab, wie lange das erste Auflisten des Katalogs mit eager dauert (das erste
-Quack-`ATTACH` auf eine neue Engine): Sekunden sprechen für A, Minuten für B (Benutzer arbeiten nacheinander) oder C
-(parallele Sessions). B und C lassen sich kombinieren:
-CONNECTION-Engines eines Profils mit `resetOnIdle` enden ohnehin mit ihrer Session.
+G löst das Fehlerbild, ohne dass jemand eager braucht, und lässt sich mit B kombinieren: B räumt Kataloge weg, die
+niemand mehr nutzt, und hält so jedes Quack-`ATTACH` kurz, denn der Client lässt bei jedem `ATTACH` alle Kataloge der
+Engine auflisten. A, C und D braucht es mit G nicht. Die Analyse mit Messungen steht in
+[docs/iceberg-lazy-catalogs.md](../../docs/iceberg-lazy-catalogs.md).
+
+### Ungelöste Tabellen als Views (`catalogViews`)
+
+```yaml
+profiles:
+  lakehouse:
+    extends: m
+    description: "Lakehouse-Arbeit: Iceberg-Kataloge lazy, ungelöste Tabellen als Views"
+    catalogViews: true
+    resetOnIdle: true
+    initSQL: |
+      -- lazy genügt: Der Katalog ist sofort da, ohne Ladezeit beim Start.
+      ATTACH '111122223333' AS lakehouse (TYPE iceberg, ENDPOINT_TYPE glue, SECRET glue);
+```
+
+* **Wirkung:** Der Quack-Client lädt beim `ATTACH` die Definitionen aller Tabellen der Engine und bindet sie lokal;
+  an der Platzhalterspalte `UNKNOWN` scheitert er. Views bindet er dagegen nicht: Er legt sie als
+  `quack_query_by_name(…)` an und fragt sie erst bei Gebrauch auf der Engine ab. Mit `catalogViews` erkennt die
+  Autorisierungsfunktion der Engine die Abfrage, mit der der Client die Tabellen lädt, und liefert ihm Tabellen mit
+  Platzhalter als Views gleichen Namens. Fragt jemand eine solche View ab, lädt DuckDB auf der Engine die Tabelle,
+  wie unter lazy üblich. Filter, Projektionen und Aggregate gehen weiterhin ganz zur Engine. Aufgelöste Tabellen
+  bleiben Tabellen, alle anderen Abfragen bleiben unverändert.
+* **Was das Gateway tut:** Es setzt vor das `initSQL` des Profils die Makros `quackmux_catalog_views` und die
+  Autorisierungsfunktionen mit Views (`quackmux_authorize_views`, `quackmux_authorize_views_hardened`,
+  `quackmux_authorize_listing_views`; Quelle: [internal/engine/catalogviews.sql](../../internal/engine/catalogviews.sql)).
+  Nach dem `initSQL` wählt es per `SET GLOBAL quack_authorization_function` die Variante, die zur bisherigen Funktion
+  passt: ohne Funktion (`quack_nop_authorization`) die einfache, nach `.read …/authorize.sql` die gehärtete, nach dem
+  Umschalten auf `quackmux_authorize_listing` deren Variante. Die Prüfung der gehärteten Engine läuft unverändert
+  zuerst; umgeschrieben wird nur, was sie zulässt. Ein Engine-Image braucht es dafür nicht, und es kostet etwa
+  0,2 ms pro Query.
+* **Einschalten:** `catalogViews: true` im Profil oder in `profileDefaults`. Das ändert das `initSQL` und damit die
+  Pod-Spezifikation: Mit `engine.replaceOnSpecChange` ersetzt das Gateway laufende Engines wie bei jeder Änderung
+  des `initSQL`, sonst gilt es für neue Engines.
+* **Provider:** `kubernetes` und `process`. Statische Engines starten nicht durch das Gateway (die Validierung
+  warnt); dort gehört der Inhalt von `catalogviews.sql` an den Anfang des Init-SQL der Engine und nach dem Init-SQL
+  `SET GLOBAL quack_authorization_function = 'quackmux_authorize_views'` (gehärtet: `…_views_hardened` bzw.
+  `quackmux_authorize_listing_views`).
+
+Grenzen:
+
+* **Spalten im Client:** Views zeigen im Client keine Spalten in `information_schema.columns` und `duckdb_columns()`,
+  auch nicht nach einer Abfrage in derselben Session; SQL-Editoren zeigen sie ohne Spalten. `DESCRIBE lake.…`
+  funktioniert. Wurde eine Tabelle auf der Engine einmal abgefragt, kommt sie beim nächsten Quack-`ATTACH` als
+  Tabelle mit Spalten an.
+* **Uploads:** `INSERT INTO lake.… SELECT … FROM <lokale Tabelle>` in eine noch ungelöste Tabelle scheitert mit
+  `… is not an table`. `INSERT … VALUES` und alles, was als Ganzes zur Engine geht (`CONNECT`, `lake.query(…)`),
+  funktionieren. Abhilfe: die Tabelle einmal abfragen und neu anhängen.
+* **Nicht ladbare Tabellen** erscheinen ebenfalls als Views; erst ihre Abfrage liefert den Fehler von Iceberg.
+* **Client-Versionen:** Erkannt wird der Text, mit dem DuckDB 2.0.0 und 2.0.1 die Tabellen laden. Fragt eine spätere
+  Version anders, schreibt die Engine nichts um: Ihr `ATTACH` scheitert wieder wie ohne `catalogViews`. Das Gateway
+  zählt die Katalogabfragen der Clients auf solchen Profilen (`quackmux_catalog_queries_total{profile,kind,
+  client_version}`) und loggt die erste unbekannte je Client-Version als Warnung (`catalogViews does not recognize
+  the catalog query of this client version`). `kind="unknown"` größer 0 ist der Anlass, quackmux zu aktualisieren.
+* **Eigene Autorisierungsfunktion:** `catalogViews` erweitert nur die des Images. Setzt das `initSQL` eine andere,
+  startet die Engine nicht (`catalogViews: the init SQL sets quack_authorization_function = '…'`), ebenso wenn
+  `settings` oder `initSQL` die Konfiguration sperren (`lock_configuration` gehört ins `postStartSQL`). Die
+  Validierung warnt in beiden Fällen, und auch, wenn das `postStartSQL` die Autorisierungsfunktion setzt: Sie
+  ersetzte die mit Views.
+* **Datenbankdatei:** Wie `authorize.sql` legt `catalogViews` seine Makros in der Default-Datenbank an, mit
+  `persistence` also in der Datei; jeder Start legt sie neu an.
 
 ### Zurücksetzen im Leerlauf (`resetOnIdle`)
 
@@ -2194,6 +2257,10 @@ Die Teile brauchen einander:
    mit `Authorization callback failed: … quackmux_authorize: not allowed on this engine: "quack_stop"` bzw.
    `… the engine is not hardened yet …; try again`.
 
+   Mit `catalogViews: true` bleibt das Profil wie oben. Das Gateway setzt nach dem `initSQL` die Variante mit Views
+   der gewählten Funktion; sie prüft zuerst genauso und schreibt nur zugelassene Katalogabfragen um
+   ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews)).
+
 **Laufzeit der Engine begrenzen:** `SET GLOBAL max_execution_time = <ms>` vor `SET lock_configuration = true` lässt
 die Engine jede Anweisung nach dieser Zeit abbrechen („Query exceeded maximum execution time“), auch eine, deren
 Ergebnis kein Client abholt und die das Query-Zeitlimit des Gateways deshalb nicht trifft (siehe „Laufzeit“ oben).
@@ -2321,7 +2388,10 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | `quackmux: the gateway is shutting down; the query was cancelled and may not have run. Run it again.` | Die Query wartete beim Herunterfahren noch auf ihre Engine, als `server.drainTimeout` fast abgelaufen war; das Gateway hat sie dort abgebrochen ([Neustarts](#neustarts-und-verwaiste-verbindungen)). Neu ausführen. Kommt das bei jedem Rollout vor, laufen Queries länger als der Drain: mit `overlays/ha` `server.drainTimeout` und die Grace-Period erhöhen (bis 600 s, siehe [Hochverfügbarkeit](#hochverfügbarkeit-overlaysha)); ohne HA verlängert ein längerer Drain jede Unterbrechung. |
 | `quackmux: the gateway is shutting down; the query did not run. Run it again.` | Nur mit Query-Zeitlimit: Das PREPARE wartete noch auf den Abbruch einer früheren Query der Session, als das Gateway kurz vor Ende von `server.drainTimeout` die wartenden Queries beantwortete. Die Query lief nicht. |
 | `Permission Error: quackmux: connections from quackmux engines are refused: a session on engine "…" attached a quackmux gateway, which would route it back to an engine` | Eine Session hat ihre Engine ein quackmux-Gateway anhängen lassen (`ATTACH 'quack:…'` in `remote.query` oder `quack_query`), oft das eigene über den Ingress. Das Gateway lehnt Verbindungen von Engines ab, sonst hielte die Engine eine Session zu sich selbst, bliebe belegt und listete jede Tabelle doppelt ([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Daten der eigenen Engine direkt abfragen; Daten einer anderen Engine über den Client holen, der beide anhängt. Ist die Verbindung gewollt (etwa zu einer anderen quackmux-Installation), braucht das `ATTACH` eine eigene Kennung: `CLIENT_ID '…'`. |
-| `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). |
+| `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: `catalogViews: true` im Profil ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews)). Hat das Profil `catalogViews` schon, erkennt es die Katalogabfrage dieser Client-Version nicht (siehe unten). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken), oder `catalogViews: true`. |
+| Gateway-Log `catalogViews does not recognize the catalog query of this client version` (Warnung), Metrik `quackmux_catalog_queries_total{kind="unknown"}` steigt | Ein Client fragt den Katalog mit einem Text ab, den `catalogViews` nicht kennt, meist eine neuere DuckDB-Version (`clientVersion` im Log). Die Engine liefert ihm den Katalog unverändert, sein `ATTACH` scheitert also wieder an ungelösten Iceberg-Tabellen. Die Abfrage steht im Log (`sql`); quackmux aktualisieren oder ein Issue mit ihr eröffnen. Bis dahin hilft `TABLE_RESOLUTION 'eager'` für Kataloge im `initSQL`. |
+| Engine startet nicht, Log: `Invalid Input Error: Cannot change configuration option "quack_authorization_function" - the configuration has been locked` | Profil mit `catalogViews`, dessen `settings` oder `initSQL` `lock_configuration` setzen: Das Gateway setzt die Autorisierungsfunktion nach dem `initSQL`. `lock_configuration` gehört ins `postStartSQL` ([Gehärtete geteilte Engines](#gehärtete-geteilte-engines)); `quackmux validate` warnt. |
+| Engine startet nicht, Log: `catalogViews: the init SQL sets quack_authorization_function = '…', which catalog views cannot extend` | Das `initSQL` setzt eine eigene Autorisierungsfunktion. `catalogViews` erweitert nur `quackmux_authorize` und `quackmux_authorize_listing` aus `authorize.sql`; die eigene Funktion um `quackmux_catalog_views(sql)` ergänzen und `catalogViews` ausschalten ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews)). |
 | Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |
 | Gehärtete Engine: `Permission Error: Cannot access "https://…/v1/namespaces" - file system operations are disabled by configuration` | Die URL des Iceberg-REST-Katalogs fehlt in `allowed_directories` ([Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog)). |
 | `quackmux: could not provide an engine: engine failed: engine quack-…: engine container terminated: Error (exit code 1): the init SQL failed (DuckDB exit status 1); DuckDB's error is in the engine log` | Der Start der Engine ist gescheitert, und die Meldung nennt den Schritt: `the init SQL` (`settings`, `initSQL`, `initSQLFile` des Profils), `the post-start SQL` (`postStartSQL`), `starting the Quack server` oder `opening the database or loading the quack extension` (`database`, Image). DuckDBs eigene Fehlermeldung steht nur im Log der Engine, weil sie das SQL zitieren kann: `kubectl -n quackmux logs <engine-pod>` (der Name steht in der Meldung und im Gateway-Log `engine failed`). Der Pod bleibt `engine.failedRetention` lang stehen (Standard 10 Minuten). Häufige Gründe: eine Extension, die das Image nicht enthält (`Extension "…" not found`, [Weitere Extensions](../../images/engine/README.md#weitere-extensions)), fehlende Rechte oder Credentials (Zeilen unten), ein Tippfehler im SQL. Das nächste `ATTACH` startet eine neue Engine und scheitert genauso, bis das Profil korrigiert ist. |
