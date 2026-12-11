@@ -89,7 +89,11 @@ import (
 // the session's queries and holds the DISCONNECT to the engine until it is
 // done with them (the client's DISCONNECT is answered at once all the same).
 // Requests of the session that it has not forwarded yet are not forwarded
-// any more.
+// any more. During a handover a DISCONNECT may instead go to the replica
+// that serves (hold.go), which does not know the queries and sends the
+// engine its DISCONNECT at once; while it is on its way, requests of the
+// session that this process admitted before do not begin to be followed:
+// they wait, and are not forwarded if the session closed (relayDisconnect).
 
 // msgCancelOther starts the engine's answer to a CANCEL for a query that is
 // not the statement of the connection (quack_server.cpp).
@@ -174,6 +178,12 @@ type sessionQueries struct {
 	// DISCONNECT to the engine (see sessionClosed).
 	closed bool
 	hold   chan struct{}
+	// relaying counts the DISCONNECTs of the session on their way to the
+	// replica that serves (see relayDisconnect). relayed is open while there
+	// are any: until it is closed, the gateway begins to follow no request of
+	// the session.
+	relaying int
+	relayed  chan struct{}
 	// strays are the FETCHes and uploads in flight that no query claims
 	// (see strayLocked).
 	strays map[*queryRequest]struct{}
@@ -440,8 +450,8 @@ func (l *queryLimits) forgetIdleLocked(sq *sessionQueries) {
 		}
 		return
 	}
-	if len(sq.queries) == 0 && len(sq.strays) == 0 && sq.cancels == 0 && (!sq.sess.Adopted || sq.adopting) &&
-		l.sessions[sq.sess.ID] == sq {
+	if len(sq.queries) == 0 && len(sq.strays) == 0 && sq.cancels == 0 && sq.relaying == 0 &&
+		(!sq.sess.Adopted || sq.adopting) && l.sessions[sq.sess.ID] == sq {
 		delete(l.sessions, sq.sess.ID)
 	}
 }
@@ -462,14 +472,49 @@ func (sq *sessionQueries) holdsLocked() bool {
 	return false
 }
 
-// holds reports whether the limit may still have to cancel a query of s on
-// its engine (holdsLocked): a DISCONNECT of s would then wait for it (see
-// sessionClosed).
-func (l *queryLimits) holds(s *session.Session) bool {
+// relayDisconnect decides about a DISCONNECT of s, a session that this
+// process knows, that it may relay to the replica that serves (holdQuack).
+// local reports that the DISCONNECT must be answered here: the limit may
+// still have to cancel a query of s on its engine (holdsLocked), and only
+// here does the DISCONNECT to the engine wait for that (sessionClosed).
+//
+// Otherwise the replica that serves may get the DISCONNECT, and it does not
+// know the queries of s: it sends the engine its DISCONNECT at once. A
+// request of s that this process admitted before it stopped serving, and
+// that it began to follow and forwarded meanwhile, could reach the engine
+// before that DISCONNECT and run on there past its limit, out of reach of a
+// CANCEL; the copy of s here then closes without waiting for the limit. So,
+// in the same critical section as the decision, the gateway stops beginning
+// to follow requests of s: they wait until done is called, once this
+// process is done with the DISCONNECT (if it got through, the copy of s here
+// is closed by then), and are not forwarded if s closed (errSessionClosed).
+// done may be called more than once.
+func (l *queryLimits) relayDisconnect(s *session.Session) (local bool, done func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	sq := l.sessions[s.ID]
-	return sq != nil && sq.sess == s && sq.holdsLocked()
+	if sq := l.sessions[s.ID]; sq != nil && sq.sess == s && sq.holdsLocked() {
+		return true, func() {}
+	}
+	if !l.limited(s) {
+		return false, func() {}
+	}
+	sq := l.sessionLocked(s, true)
+	if sq == nil || sq.closed {
+		return false, func() {} // s closed: nothing of it is forwarded any more
+	}
+	if sq.relaying == 0 {
+		sq.relayed = make(chan struct{})
+	}
+	sq.relaying++
+	return false, sync.OnceFunc(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if sq.relaying--; sq.relaying == 0 {
+			close(sq.relayed)
+			sq.relayed = nil
+			l.forgetIdleLocked(sq)
+		}
+	})
 }
 
 // roomLocked makes room for one more query of sq and reports whether there
@@ -606,8 +651,9 @@ func (l *queryLimits) sessionClosed(s *session.Session, keep bool) <-chan struct
 // follow the request. local is set if the gateway must answer with that query's
 // timeout error instead of forwarding the request. err reports that ctx
 // ended, or that the gateway shut down, while a PREPARE waited for the
-// gateway to finish with an earlier query, or errTooManyQueries, or
-// errSessionClosed.
+// gateway to finish with an earlier query or with a relayed DISCONNECT
+// (relayDisconnect; a FETCH or an upload waits for the latter until ctx
+// ends), or errTooManyQueries, or errSessionClosed.
 func (l *queryLimits) track(ctx context.Context, h wire.Header, sess *session.Session, body, head []byte,
 	scan *prepareUUIDSink, abort context.CancelFunc, in *bodyGate) (r *queryRequest, local *trackedQuery, err error) {
 	if body != nil {
@@ -650,7 +696,8 @@ func (l *queryLimits) track(ctx context.Context, h wire.Header, sess *session.Se
 
 // beginPrepare follows a new query; without a clock if it ends a
 // transaction. It first waits until the gateway is done with the queries of
-// the session that reached their limit.
+// the session that reached their limit, and with a DISCONNECT of the session
+// that it relays (relayDisconnect).
 func (l *queryLimits) beginPrepare(ctx context.Context, sess *session.Session, clientQueryID wire.OptionalIdx,
 	uuid wire.Hugeint, known, endsTxn bool, abort context.CancelFunc, in *bodyGate) (*queryRequest, error) {
 	limit, source := l.limitFor(sess)
@@ -667,7 +714,14 @@ func (l *queryLimits) beginPrepare(ctx context.Context, sess *session.Session, c
 		if sq == nil || sq.closed {
 			return nil, errSessionClosed
 		}
-		if done := sq.cancelsDone; done != nil {
+		// Wait while a DISCONNECT of the session is on its way to the replica
+		// that serves (relayDisconnect), and until the gateway is done with
+		// the queries at their limit.
+		done := sq.relayed
+		if done == nil {
+			done = sq.cancelsDone
+		}
+		if done != nil {
 			l.mu.Unlock()
 			select {
 			case <-done:
@@ -733,7 +787,8 @@ func (sq *sessionQueries) findLocked(uuid *wire.Hugeint) (q *trackedQuery, known
 }
 
 // beginReading follows a FETCH (of the query with *uuid) or an upload (uuid
-// nil). decoded marks a FETCH the engine certainly decodes.
+// nil). decoded marks a FETCH the engine certainly decodes. It first waits
+// for a DISCONNECT of the session that the gateway relays (relayDisconnect).
 func (l *queryLimits) beginReading(ctx context.Context, sess *session.Session, uuid *wire.Hugeint, decoded bool,
 	abort context.CancelFunc) (*queryRequest, *trackedQuery, error) {
 	l.mu.Lock()
@@ -742,6 +797,17 @@ func (l *queryLimits) beginReading(ctx context.Context, sess *session.Session, u
 		if l.closedLocked(sess, sq) {
 			l.mu.Unlock()
 			return nil, nil, errSessionClosed
+		}
+		if sq != nil && sq.relayed != nil {
+			done := sq.relayed
+			l.mu.Unlock()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			l.mu.Lock()
+			continue
 		}
 		var q *trackedQuery
 		known := false

@@ -195,7 +195,9 @@ Ausgeliefert mit 0.3.0 ([Release-Notes](releases/0.3.0.md)). Ziel: Ein geordnete
   mit dem Kopf `X-Quackmux-Not-Ready: 1`, nicht schon der Text. Bedient die haltende Replika selbst, während ein
   Request noch in der Weiterleitung wartet, bedient sie ihn selbst. `HEARTBEAT`/`DISCONNECT` eigener Sessions
   leitet sie weiter, sobald eine andere Replika bedient, mit höchstens 1 s bis zur eigenen Antwort; ein
-  `DISCONNECT`, dessen Query das Zeitlimit noch abbrechen muss, bleibt lokal. Das Zeitlimit bricht im Drain
+  `DISCONNECT`, dessen Query das Zeitlimit noch abbrechen muss, bleibt lokal; solange eines weitergeleitet
+  wird, warten Requests der Session, die die Replika vorher angenommen hat (`queryLimits.relayDisconnect`,
+  nach 0.3.0: vorher konnten sie in dieser Zeit noch an die Engine gehen). Das Zeitlimit bricht im Drain
   Queries über ihre `query_uuid` ab (`DrainFence`). Neues Ergebnis `relay_failed` statt `held_timeout`, wenn
   die Weiterleitung aus einem anderen Grund als der Zeit scheitert; ein gehaltener Handshake, der aufgibt, zählt
   in `quackmux_connect_failures_total{reason="not_ready"}`.
