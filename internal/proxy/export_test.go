@@ -1,5 +1,7 @@
 package proxy
 
+import "time"
+
 // TrackedQueries returns how many sessions and queries the query time limit
 // follows.
 func TrackedQueries(g *Gateway) (sessions, queries int) {
@@ -19,3 +21,13 @@ func SetFence(g *Gateway, fence func() bool) { g.fence = fence }
 
 // MaxSessionQueries is the bound of the queries followed per session.
 const MaxSessionQueries = maxSessionQueries
+
+// SignRelayHeader returns the value of RelayHeader that a peer holding
+// sessionKey signs at now for a request with method and path from addr.
+func SignRelayHeader(sessionKey []byte, now time.Time, method, path, addr string) string {
+	key, err := deriveRelayKey(sessionKey)
+	if err != nil {
+		panic(err)
+	}
+	return signRelay(key, now, method, path, addr)
+}
