@@ -48,8 +48,20 @@ server:
   # Keep-alive timeout of idle client connections (the stock
   # quack_server_keep_alive_timeout).
   idleTimeout: 300s
-  # Graceful shutdown: time in-flight requests get to finish.
-  shutdownTimeout: 30s
+  # Drain at shutdown: how long the requests in flight may still run after
+  # the Quack listener closed (default 30s; with ha.enabled 9m, where a
+  # successor serves meanwhile). The gateway deregisters, accepts nothing
+  # new, finishes what runs and only then ends. Shortly before the end
+  # (a quarter of it, at most 5s), queries that still wait for their engine
+  # get an error and are cancelled on the engine; what still runs at the end
+  # is cut off. Without ha.enabled a rollout (strategy Recreate) starts the
+  # new gateway only once the old one has ended: every second of the drain
+  # is an outage. terminationGracePeriodSeconds of the pod must exceed it
+  # (with ha.enabled: ha.handoverTimeout + ha.deregistrationDelay +
+  # drainTimeout) by a margin. With ha.enabled, raise it or leave it out.
+  # The former name shutdownTimeout still works when drainTimeout is not
+  # set; validate warns.
+  drainTimeout: 30s
 
   # HTTP client of the gateway towards the engines.
   upstream:
@@ -797,10 +809,13 @@ ha:
   retryPeriod: 2s
   # A leader that shuts down keeps answering new connections this long after
   # it removed its label: until kube-proxy has caught up, it still sends them
-  # to the old pod, where they would hang in connect once the pod is gone.
-  # Counts towards server.shutdownTimeout and must be shorter (default 3s,
-  # at most half of server.shutdownTimeout; 0s = off).
+  # to the old pod, where they would hang in connect once the pod is gone
+  # (default 3s; 0s = off). The drain (server.drainTimeout) starts after it.
   deregistrationDelay: 3s
+  # Bounds the handover of a leader that shuts down: it waits at most this
+  # long for a successor that serves. Must stay below 30s, the http_timeout
+  # after which clients that pin ssl_fingerprint give up on a request.
+  handoverTimeout: 20s
 
 # -----------------------------------------------------------------------------
 # Logging (to stderr).

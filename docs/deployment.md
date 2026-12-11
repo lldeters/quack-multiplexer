@@ -40,7 +40,7 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
 | Frage | Empfehlung |
 |---|---|
 | Helm oder Kustomize | Helm: Es erzeugt Session-Key und Admin-Token selbst. Mit Argo CD siehe Schritt 4. |
-| HA | Gleich mit `ha.enabled: true` installieren. Ein späterer Umstieg braucht eine kurze Unterbrechung. |
+| HA | Gleich mit `ha.enabled: true` installieren. Nur so lässt sich das Gateway ohne Unterbrechung ersetzen: Ein Nachfolger bedient, während das alte Gateway seine laufenden Requests abwickelt (bis `server.drainTimeout`, mit HA 9 min). Ohne HA ist jeder Rollout eine kurze Unterbrechung (`Recreate`): Das neue Gateway startet erst, wenn das alte fertig ist. Ein späterer Umstieg auf HA braucht ebenfalls eine kurze Unterbrechung. |
 | Zugriff | Nur im Cluster oder von außen über einen L4-Load-Balancer (`externalService`). **Kein HTTP-Ingress** davor: Lange Queries und große Uploads scheitern an dessen Timeouts und Body-Limits. |
 | TLS | Zertifikat eurer CA bzw. von cert-manager im Gateway. Alternativen: TLS am L4-Load-Balancer, oder ein selbstsigniertes Zertifikat. |
 | Auth | Zum Start `static` (Token-Hashes in den Values). JWT (`auth.mode: jwt`), wenn ihr einen IdP anbinden wollt. |
@@ -553,6 +553,14 @@ Das gilt ohne Neustart nach etwa einer Minute.
 Release Notes lesen, `VERSION` und damit `CHART` auf das neue Release setzen, dann `helm upgrade` wie oben mit
 `-f meine-werte.yaml`. **Nie `--reuse-values`:** Neue Defaults des Charts kämen so nicht an. Die Engines ersetzt das
 Gateway schrittweise; bestehende Sessions laufen auf der alten Engine höchstens `engine.drainTimeout` (1 h) weiter.
+
+Das Gateway selbst ersetzt ein Rollout so: Der alte Leader meldet sich ab, übergibt an einen neuen Pod, nimmt
+nichts Neues mehr an und lässt seine laufenden Requests bis zu `server.drainTimeout` (mit HA 9 min) auslaufen;
+erst danach endet er. So lange bleibt sein Pod `Terminating`, und kurz laufen drei Gateway-Pods. Die
+Grace-Period (`terminationGracePeriodSeconds`) berechnet das Chart aus `config.server.drainTimeout`,
+`config.ha.handoverTimeout` und `config.ha.deregistrationDelay` (mit den Defaults 578 s). Bei mehr als 600 s
+warnen `helm install`/`helm upgrade` in ihrer Ausgabe: Der Cluster-Autoscaler beendet Pods auf einem Node, den er
+entfernt, nach höchstens 600 s.
 
 Wer das Engine-Image selbst setzt (`config.profileDefaults.image` oder `config.profiles.<name>.image`, etwa mit
 eigener Registry), hebt es dort vor dem Upgrade auf das Image des neuen Releases an; das neue Chart ändert diesen

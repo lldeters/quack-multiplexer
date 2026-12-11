@@ -67,9 +67,13 @@ Sessions beendet das Gateway sie nach `engine.idleTimeout` (USER/GROUP/SERVER 30
 | PersistentVolumeClaims `quackmux-data-…` | nur mit persistenten Profilen: Daten eines Engine-Schlüssels, angelegt vom Gateway. Sie überleben Engines und Gateway, nicht aber ihren Namespace: `kubectl delete -k` löscht den Namespace samt allen Daten ([Persistente Daten](#persistente-daten)) |
 
 Warum `Recreate` und nur eine Replika? Ohne Leader-Election darf genau ein Gateway die Engines verwalten. Ein
-Update unterbricht den Betrieb daher kurz. Die Sessions überleben das (versiegelte Connection-IDs, gemeinsamer
-Session-Key); nur gerade laufende Requests brechen ab. Zwei Replikas: siehe
-[Hochverfügbarkeit](#hochverfügbarkeit-overlaysha).
+Rollout ist daher eine kurze Unterbrechung: Das neue Gateway startet erst, wenn das alte geendet hat. Das alte
+nimmt ab dem Herunterfahren nichts Neues mehr an, lässt laufende Requests bis zu `server.drainTimeout` (30 s)
+auslaufen und endet dann ([Neustarts](#neustarts-und-verwaiste-verbindungen)). Jede Sekunde davon ist für alle
+Clients Ausfall; neue Verbindungen scheitern bis zum Start des neuen Gateways mit „Could not connect to server“.
+Die Sessions überleben das (versiegelte Connection-IDs, gemeinsamer Session-Key). Ohne Unterbrechung lässt sich
+das Gateway nur mit Leader-Election ersetzen: Dort bedient ein Nachfolger, während das alte Gateway seine Requests
+abwickelt ([Hochverfügbarkeit](#hochverfügbarkeit-overlaysha)). Für die Produktion ist das der empfohlene Weg.
 
 Ressourcen des Gateways: Requests 250m CPU / 512 MiB, Limits 2 CPU / 2 GiB, `GOMEMLIMIT=1800MiB`. Der größte
 Verbraucher ist der Nachrichtenpuffer (`server.upstream.bufferBudgetBytes`, 1 GiB). Wer das Speicherlimit
@@ -814,18 +818,30 @@ kubectl -n quackmux rollout status deployment/quackmux
   Requests auch beim Follower. Der führt sie nicht aus, sondern antwortet mit dem Quack-Fehler
   `quackmux: gateway is not ready: not the leader`, zählt sie als `quackmux_requests_total{outcome="not_leader"}`
   und warnt im Log (höchstens einmal pro Minute).
-* **Geordnetes Herunterfahren** (Pod löschen, Rollout, Drain): Der Leader nimmt keine neuen Requests mehr an,
-  schließt ruhende Keep-Alive-Verbindungen, entfernt sein Label, gibt die Lease frei und lässt danach seine
-  laufenden Requests auslaufen. Der wartende Follower übernimmt innerhalb von Sekunden, synchronisiert die
-  Engine-Registry und setzt sein Label. In kind war der Service dabei 0,5–3,6 s ohne bereiten Endpunkt; meist
-  wartet der Follower auf seinen nächsten Versuch (alle `ha.retryPeriod` plus Jitter, bis 4,4 s). Ein frisch
-  gestarteter Pod bewirbt sich erst nach `3 × ha.retryPeriod`. Bis kube-proxy seine Regeln erneuert hat
+* **Geordnetes Herunterfahren** (Pod löschen, Rollout, Drain): Der Leader meldet sich ab, nimmt nichts Neues mehr
+  an und wickelt zuerst alles Laufende ab; erst danach endet er. Er schließt ruhende Keep-Alive-Verbindungen,
+  entfernt sein Label und gibt die Lease frei. Der wartende Follower übernimmt innerhalb von Sekunden,
+  synchronisiert die Engine-Registry und setzt sein Label. In kind war der Service dabei 0,5–3,6 s ohne bereiten
+  Endpunkt; meist wartet der Follower auf seinen nächsten Versuch (alle `ha.retryPeriod` plus Jitter, bis 4,4 s).
+  Ein frisch gestarteter Pod bewirbt sich erst nach `3 × ha.retryPeriod`. Bis kube-proxy seine Regeln erneuert hat
   (höchstens einmal pro Sekunde), schickt er neue Verbindungen noch zum alten Pod. Der alte Leader beantwortet sie
-  deshalb noch `ha.deregistrationDelay` (Default 3 s, bei kurzem `server.shutdownTimeout` dessen Hälfte; ein
-  gesetzter Wert muss kürzer sein als `server.shutdownTimeout`) nach dem
-  Entfernen des Labels mit einem Fehler; ein beendeter Pod ließe sie bis zu zwei Minuten im Verbindungsaufbau
-  hängen. Queries, die beim Herunterfahren noch laufen, bekommen kurz vor `server.shutdownTimeout` einen Fehler und
-  werden auf der Engine abgebrochen, damit libcurl sie nicht unbemerkt ein zweites Mal sendet.
+  deshalb noch `ha.deregistrationDelay` (Default 3 s, `0s` schaltet ab) nach dem Entfernen des Labels mit dem
+  Fehler `quackmux: gateway is not ready: shutting down`; ein beendeter Pod ließe sie bis zu zwei Minuten im
+  Verbindungsaufbau hängen. `ha.handoverTimeout` (Default 20 s) begrenzt diese Übergabe.
+* **Drain:** Danach schließt der alte Leader seinen Quack-Port und lässt die laufenden Requests bis zu
+  `server.drainTimeout` (mit HA Default 9 min) auslaufen, während der Nachfolger schon bedient. Die Frist zählt ab
+  dem Schließen des Ports, nicht ab dem Signal. Kurz vor ihrem Ende (ein Viertel der Frist, höchstens 5 s vorher)
+  bekommen Queries, die noch auf ihre Engine warten, einen Fehler und werden auf der Engine abgebrochen, damit
+  libcurl sie nicht unbemerkt ein zweites Mal sendet: `quackmux: the gateway is shutting down; the query was
+  cancelled and may not have run. Run it again.` Was am Ende der Frist noch läuft, bricht ab. Das
+  Query-Zeitlimit bricht auf dem alten Leader keine Query mehr ab (er hält keine frische Lease); eine Query läuft
+  dort also höchstens bis kurz vor Ende von `server.drainTimeout`.
+* **Grace-Period:** `terminationGracePeriodSeconds: 600` (`overlays/ha/deployment-patch.yaml`) muss
+  `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` (20 s + 3 s + 9 min = 563 s) mit
+  Reserve abdecken, sonst beendet das Kubelet das Gateway mitten im Drain. Länger als 600 s hilft nicht: Der
+  Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, spätestens nach 600 s
+  (`--max-graceful-termination-sec`). `quackmux validate` warnt, wenn die Summe plus 10 s darüber liegt. Wer
+  `server.drainTimeout` ändert, ändert die Grace-Period mit.
 * **Ausfall des Leaders** (Node weg, Prozess hängt): Der Follower übernimmt, wenn die Lease abgelaufen ist
   (`ha.leaseDuration`, 15 s, plus Retry; in kind gemessen: 16–20 s). Er entfernt das Label vom Pod des alten
   Leaders, damit der Service diesen nicht weiter nennt, auch wenn dessen Node nicht mehr antwortet und der Pod
@@ -841,8 +857,8 @@ kubectl -n quackmux rollout status deployment/quackmux
   PodDisruptionBudget und ein Rollout von Pods, die die Lease nicht nutzen dürfen, mit angehängten
   DuckDB-2.0-Clients.
 * Eine bevorzugte `podAntiAffinity` verteilt die Replikas auf verschiedene Nodes.
-* `overlays/ha/config.yaml` ersetzt `base/config.yaml` vollständig. Halten Sie beide Dateien bis auf den
-  Abschnitt `ha` gleich.
+* `overlays/ha/config.yaml` ersetzt `base/config.yaml` vollständig. Halten Sie beide Dateien bis auf
+  `server.drainTimeout` und den Abschnitt `ha` gleich.
 
 **Rollout (neues Image, neue Konfiguration):** `kubectl apply -k …` genügt, `kubectl rollout status` meldet Erfolg
 (in kind nach 13–17 s). Mit `maxSurge: 1` und `maxUnavailable: 0` startet Kubernetes zuerst einen neuen Pod
@@ -857,8 +873,8 @@ der Follower, und bis sein Ersatz ready ist, gibt es keinen Standby.
 `kubectl rollout status` meldet Erfolg, sobald der alte Leader zu enden beginnt, also vor der Übergabe: Erst dann
 entfernt er sein Label und gibt die Lease frei, und ein neuer Pod übernimmt (bis etwa 4,4 s ohne Endpunkt, in kind
 0,5–3,1 s). Seine laufenden Requests lässt der alte Leader danach noch auslaufen (höchstens
-`server.shutdownTimeout`). Wer gleich nach dem Rollout testet (Smoke-Test, PostSync-Hook von Argo CD), wartet
-zuerst auf einen bereiten Endpunkt:
+`server.drainTimeout`); so lange bleibt sein Pod `Terminating`. Wer gleich nach dem Rollout testet (Smoke-Test,
+PostSync-Hook von Argo CD), wartet zuerst auf einen bereiten Endpunkt:
 
 ```sh
 until kubectl -n quackmux get endpointslices -l kubernetes.io/service-name=quackmux \
@@ -894,8 +910,9 @@ führt (Start und `3 × ha.retryPeriod`). Ergänzen Sie im selben Schritt den Se
 **Zurückrollen auf einen Stand ohne Leader-Label:** das alte Overlay anwenden (`kubectl apply -k` mit dem alten
 Stand), wieder erst nach dem Skalieren auf 0. Das entfernt auch den Selektor `quackmux.io/leader` aus dem Service.
 `kubectl rollout undo` oder `kubectl set image` genügen nicht: Der Service behielte den Selektor, und sobald ein
-alter Pod führt, hätte er keinen Endpunkt mehr. Ein älteres Gateway lehnt außerdem `ha.deregistrationDelay` in der
-Konfiguration ab.
+alter Pod führt, hätte er keinen Endpunkt mehr. Ein älteres Gateway lehnt außerdem `ha.deregistrationDelay`,
+`ha.handoverTimeout` und `server.drainTimeout` in der Konfiguration ab (Gateways bis 0.2.x kennen nur
+`server.shutdownTimeout`).
 
 ## Entwicklung mit kind (`overlays/dev`)
 
@@ -948,8 +965,15 @@ müssen neu attachen). Die End-to-End-Tests in [test/e2e/kind](../../test/e2e/ki
   Cluster prüft `validate` auch, was das Gateway beim Start ablehnen würde: Provider-Einstellungen, jedes Profil
   einmal als Pod gerendert, Lease-Name und Timings der Leader-Election. Token- und Secret-Dateien liest es nicht.
 * `kubectl apply -k …` erzeugt eine neue ConfigMap (neuer Hash) und rollt das Gateway neu aus (Base: kurze
-  Unterbrechung, Sessions bleiben; HA: siehe oben). Die alten ConfigMaps und Secrets mit Hash-Suffix bleiben
-  liegen; `kubectl rollout undo` braucht sie. Löschen Sie sie erst, wenn Sie nicht mehr zurückrollen wollen.
+  Unterbrechung bis zu `server.drainTimeout` plus Start, Sessions bleiben; HA: Übergabe an einen Nachfolger,
+  siehe oben). Die alten ConfigMaps und Secrets mit Hash-Suffix bleiben liegen; `kubectl rollout undo` braucht
+  sie. Löschen Sie sie erst, wenn Sie nicht mehr zurückrollen wollen.
+* `server.drainTimeout` und `terminationGracePeriodSeconds` gehören zusammen: Die Grace-Period muss
+  `server.drainTimeout` (mit HA zusätzlich `ha.handoverTimeout` und `ha.deregistrationDelay`) mit Reserve
+  abdecken. Die Base hat 30 s und 45 s (`base/deployment.yaml`), `overlays/ha` 9 min und 600 s. Ohne HA ist jede
+  Sekunde des Drains bei einem Rollout Ausfall für alle Clients; wer lange Queries auslaufen lassen will, nimmt
+  `overlays/ha`. Der frühere Name `server.shutdownTimeout` gilt weiter, wenn `server.drainTimeout` fehlt;
+  `validate` warnt dann und empfiehlt den neuen Namen.
 * Mit `overlays/ha` ändern `ha.namespace`, `ha.leaseName`, `provider.kubernetes.instance` und, ohne
   `ha.namespace`, `provider.kubernetes.namespace` die Lease: nicht per Rollout, sondern wie beim Umstieg (siehe
   „Hochverfügbarkeit“, „Lease nicht per Rollout ändern“).
@@ -969,6 +993,23 @@ müssen neu attachen). Die End-to-End-Tests in [test/e2e/kind](../../test/e2e/ki
   ([Persistente Daten](#persistente-daten)).
 
 ## Neustarts und verwaiste Verbindungen
+
+Fährt das Gateway herunter (Rollout, gelöschter Pod, Räumung eines Nodes), meldet es sich ab, nimmt nichts Neues
+mehr an und wickelt zuerst alles Laufende ab. Erst danach endet es:
+
+1. Abmelden: `/readyz` meldet `shutting down`. Mit `overlays/ha` entfernt der Leader außerdem sein Label, gibt die
+   Lease frei und beantwortet neue Verbindungen noch `ha.deregistrationDelay` lang mit einem Fehler
+   ([Hochverfügbarkeit](#hochverfügbarkeit-overlaysha)).
+2. Nichts Neues: Es schließt den Quack-Port und ruhende Keep-Alive-Verbindungen. Neue Verbindungen erreichen mit
+   `overlays/ha` den Nachfolger; ohne HA scheitern sie, bis das neue Gateway läuft (`Recreate`).
+3. Abwickeln: Laufende Requests dürfen noch bis zu `server.drainTimeout` laufen, gezählt ab dem Schließen des
+   Ports (Base 30 s, `overlays/ha` 9 min). Kurz vor Ablauf bekommen Queries, die noch auf ihre Engine warten, einen
+   Fehler und werden auf der Engine abgebrochen; was danach noch läuft, bricht ab. Sind alle Requests früher
+   fertig, endet das Gateway früher.
+4. Ende: Erst dann endet der Prozess. Engines und Sessions bleiben.
+
+Die Grace-Period des Pods (`terminationGracePeriodSeconds`) muss das abdecken, sonst beendet das Kubelet das
+Gateway mitten im Drain ([Konfiguration ändern](#konfiguration-ändern)).
 
 Ein Neustart des Gateways (Rollout, Absturz, mit `overlays/ha` die Übernahme durch einen Follower) beendet weder
 Engines noch Sessions: Die Clients schicken weiter Heartbeats, und das Gateway übernimmt ihre Sessions mit dem
@@ -2125,6 +2166,9 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | HA: Leader bleibt `0/1 READY` mit `starting up`, Service ohne Endpunkt, Log: `not allowed to list/watch engine pods …` | Der Leader kann seine Engine-Registry nicht synchronisieren, und solange er die Lease verlängert, übernimmt niemand. Rechte im Engine-Namespace ergänzen (`base/rbac.yaml`); danach bedient er ohne Neustart. |
 | HA: Gateway startet nicht, Log: `ha: leader election needs the gateway to run as a Kubernetes pod …`, `ha: the gateway pod … does not exist`, `ha: the gateway may not label its pod …` oder `ha: this replica could never lead …` | `POD_NAME` und `POD_NAMESPACE` fehlen oder nennen nicht diesen Pod (Downward-API wie in `base/deployment.yaml`), der Role fehlt `patch` auf Pods im Namespace des Gateways, oder im Namespace der Lease oder der Engines fehlen Role und RoleBinding (`base/rbac.yaml`; die Meldung nennt die fehlenden Rechte). |
 | `quackmux: gateway is not ready: stepping down: the lease is no longer fresh` | Die Verbindung des Clients führte noch zu einem Leader, der seine Lease verloren hat (etwa nach einem Einfrieren); er startet als Follower neu. Der Request lief nicht und kann wiederholt werden. |
+| `quackmux: gateway is not ready: shutting down` | Der Request erreichte ein Gateway, das herunterfährt: ohne HA kurz vor dem Schließen des Ports, mit `overlays/ha` in den `ha.deregistrationDelay` nach dem Entfernen des Labels, bis kube-proxy den Nachfolger kennt. Der Request lief nicht und kann wiederholt werden. |
+| `quackmux: the gateway is shutting down; the query was cancelled and may not have run. Run it again.` | Die Query wartete beim Herunterfahren noch auf ihre Engine, als `server.drainTimeout` fast abgelaufen war; das Gateway hat sie dort abgebrochen ([Neustarts](#neustarts-und-verwaiste-verbindungen)). Neu ausführen. Kommt das bei jedem Rollout vor, laufen Queries länger als der Drain: mit `overlays/ha` `server.drainTimeout` und die Grace-Period erhöhen (bis 600 s, siehe [Hochverfügbarkeit](#hochverfügbarkeit-overlaysha)); ohne HA verlängert ein längerer Drain jede Unterbrechung. |
+| `quackmux: the gateway is shutting down; the query did not run. Run it again.` | Nur mit Query-Zeitlimit: Das PREPARE wartete noch auf den Abbruch einer früheren Query der Session, als das Gateway kurz vor Ende von `server.drainTimeout` die wartenden Queries beantwortete. Die Query lief nicht. |
 | `Permission Error: quackmux: connections from quackmux engines are refused: a session on engine "…" attached a quackmux gateway, which would route it back to an engine` | Eine Session hat ihre Engine ein quackmux-Gateway anhängen lassen (`ATTACH 'quack:…'` in `remote.query` oder `quack_query`), oft das eigene über den Ingress. Das Gateway lehnt Verbindungen von Engines ab, sonst hielte die Engine eine Session zu sich selbst, bliebe belegt und listete jede Tabelle doppelt ([Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz)). Daten der eigenen Engine direkt abfragen; Daten einer anderen Engine über den Client holen, der beide anhängt. Ist die Verbindung gewollt (etwa zu einer anderen quackmux-Installation), braucht das `ATTACH` eine eigene Kennung: `CLIENT_ID '…'`. |
 | `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). |
 | Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |

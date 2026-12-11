@@ -93,7 +93,7 @@ zurück.
 | `resources` | Requests 250m/512 MiB, Limits 2 CPU/2 GiB | wie `base` |
 | `readinessProbe`, `livenessProbe` | wie `base` | |
 | `podSecurityContext`, `securityContext` | wie `base` (Pod Security `restricted`) | |
-| `terminationGracePeriodSeconds` | 45 | `server.shutdownTimeout` (30 s) plus Reserve; beide zusammen ändern. Einen Wert, der nicht größer ist als `server.shutdownTimeout`, lehnt das Chart ab: Kurz vorher beantwortet das Gateway die Queries, die noch warten |
+| `terminationGracePeriodSeconds` | `null`: berechnet, 45, mit `ha.enabled` 578 | Ohne Wert rechnet das Chart `server.drainTimeout` + 15 s, mit `ha.enabled` `ha.handoverTimeout` + `ha.deregistrationDelay` + `server.drainTimeout` + 15 s, aus der Konfiguration samt `config`. Einen gesetzten Wert, der nicht größer ist als diese Summe ohne die 15 s, lehnt das Chart ab: Das Kubelet beendete das Gateway sonst, bevor es jeden gelesenen Request beantwortet hat. Über 600 s warnen die NOTES: Der Cluster-Autoscaler beendet Pods auf einem Node, den er entfernt, nach höchstens 600 s |
 | `podAnnotations`, `podLabels` | `prometheus.io/*`, keine | am Pod-Template |
 | `extraEnv`, `extraVolumes`, `extraVolumeMounts` | keine | etwa ein TLS-Zertifikat für `server.tls` (Beispiel in `values.yaml`) |
 | `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | keine; mit `ha.enabled` eine bevorzugte `podAntiAffinity` | Scheduling des Gateways (nicht der Engines: die stehen im Profil). Die `podAntiAffinity` von `ha.enabled` bleibt neben anderen Regeln wie einer `nodeAffinity`; `affinity.podAntiAffinity` ersetzt sie, `{}` schaltet sie ab |
@@ -161,7 +161,10 @@ helm template quackmux deploy/helm/quackmux -n quackmux -f meine-werte.yaml --ku
 
 * Eine geänderte Konfiguration rollt das Gateway aus: Wie bei Kustomize trägt der Name der ConfigMap einen Hash
   des Inhalts (`quackmux-config-<hash>`), jede Konfiguration bekommt eine eigene. Ohne HA ist das eine kurze
-  Unterbrechung, die Sessions überleben; mit HA übergibt der Rollout an einen neuen Pod.
+  Unterbrechung (`Recreate`: das neue Gateway startet erst, wenn das alte seine Requests bis zu
+  `server.drainTimeout` abgewickelt hat), die Sessions überleben; mit HA übergibt der Rollout an einen neuen Pod,
+  der schon bedient, während der alte seine Requests abwickelt. Ohne Unterbrechung lässt sich das Gateway nur mit
+  HA ersetzen.
 * **Frühere ConfigMaps bleiben** (`helm.sh/resource-policy: keep`), auch nach `helm uninstall`: Startet während
   eines Rollouts ein Pod des alten ReplicaSets neu (Verlust der Lease, OOM, Eviction), kommt er mit seiner
   bisherigen Konfiguration zurück, nicht mit der neuen, die sein Gateway vielleicht ablehnt. So bleibt ein
@@ -249,7 +252,13 @@ kubectl -n quackmux rollout status deployment/quackmux
 `maxSurge: 1` und `maxUnavailable: 0`, das Label `quackmux.io/leader: "true"` im Selektor des Services (und von
 `externalService`), ein PodDisruptionBudget mit `minAvailable: 1` und eine bevorzugte `podAntiAffinity`. Beide
 Replikas sind ready, Quack-Traffic bekommt nur der Leader. Verhalten bei Übergabe, Ausfall, Rollout und
-Node-Wartung: [Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha).
+Node-Wartung: [Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha). Für die Produktion ist
+das der empfohlene Weg: Nur mit HA lässt sich das Gateway ohne Unterbrechung ersetzen.
+
+* **Drain:** Ein Leader, der herunterfährt, übergibt an einen Nachfolger und lässt seine laufenden Requests danach
+  bis zu `server.drainTimeout` auslaufen (mit HA Default 9 min). Die Grace-Period berechnet das Chart daraus
+  (`terminationGracePeriodSeconds`, siehe [Werte](#werte)); wer `config.server.drainTimeout`,
+  `config.ha.handoverTimeout` oder `config.ha.deregistrationDelay` ändert, braucht sonst nichts anzupassen.
 
 * **Umstieg eines laufenden Releases:** zuerst das einzelne Gateway stoppen und warten, bis sein Pod weg ist,
   damit nie ein Gateway ohne Leader-Election neben einem Leader läuft. `helm install` und `helm upgrade` prüfen
@@ -287,6 +296,11 @@ Default des (neuen) Charts; ganz ohne `-f` und `--set` übernimmt `helm upgrade`
 `--reuse-values` nicht verwenden: Es setzt die alten Werte an die Stelle der Defaults des neuen Charts, neue oder
 geänderte Defaults kommen so nie an, und ein Schlüssel, den das neue Chart nicht mehr kennt, scheitert am Schema.
 Wer auf den letzten Werten aufbauen will, nimmt `--reset-then-reuse-values` (Helm 3.14 und neuer, Helm 4).
+
+Charts bis 0.2.x hatten `terminationGracePeriodSeconds: 45` als Default und kannten nur `server.shutdownTimeout`.
+Einen selbst gesetzten Wert lieber entfernen: Das Chart berechnet ihn jetzt, und mit `ha.enabled` lehnt es einen
+Wert ab, der Übergabe und Drain (Default 9 min) nicht abdeckt. `config.server.shutdownTimeout` gilt weiter, wenn
+`config.server.drainTimeout` fehlt; `quackmux validate` empfiehlt den neuen Namen.
 
 Ein neues Chart bringt das Gateway-Image seines Releases und dessen Konfiguration mit. Laufende Engines behalten
 ihr Image, bis sie enden; ändert sich ihr Profil, ersetzt das Gateway sie (`engine.replaceOnSpecChange`). Werden
@@ -384,6 +398,9 @@ alles außer:
 3. **Secret-Inhalte** (verglichen werden nur die Schlüssel): Kustomize liefert öffentliche Platzhalter, das Chart
    erzeugt Session-Key und Admin-Token und baut `users.yaml` aus den Werten.
 4. **Kein Namespace-Objekt:** Das Release kommt in einen vorhandenen Namespace (siehe Installation).
+5. **Grace-Period:** Das Chart berechnet `terminationGracePeriodSeconds` aus der Konfiguration (45, mit
+   `ha.enabled` 578), `overlays/ha` setzt 600. Der Test prüft beide gegen ihre Regel: das Chart genau die Summe
+   plus 15 s, Kustomize mehr als die Summe und höchstens 600.
 
 Dazu kommt Verhalten, das Kustomize nicht hat: Die mitgelieferte Konfiguration folgt dem Namespace des Releases,
 und das Chart bricht ab bei mehreren Replikas ohne `ha.enabled`, bei einer Replika mit `ha.enabled`, bei
