@@ -464,6 +464,14 @@ type Profile struct {
 	// (package engine, reset.go). A gateway policy that does not shape the
 	// pod: changing it does not replace running engines.
 	ResetOnIdle bool `json:"resetOnIdle,omitempty"`
+	// CatalogViews lets Quack clients attach the engine although it lists
+	// tables they cannot bind (Iceberg tables not loaded yet, with a column
+	// of type UNKNOWN): the engine's authorization function lists them as
+	// views, which the client resolves on the engine when they are used.
+	// The init SQL creates the macros (package engine, catalogviews.sql) and
+	// selects the authorization function after the profile's own init SQL;
+	// it combines with the hardening of images/engine/authorize.sql.
+	CatalogViews bool `json:"catalogViews,omitempty"`
 	// Kubernetes pod shaping.
 	Resources          corev1.ResourceRequirements   `json:"resources,omitempty"`
 	Env                []corev1.EnvVar               `json:"env,omitempty"`

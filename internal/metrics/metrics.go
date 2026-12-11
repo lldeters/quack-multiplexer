@@ -55,6 +55,11 @@ type Metrics struct {
 	// QueryTimeouts counts queries cancelled at their time limit
 	// (limits.queryTimeout and the profile and override values).
 	QueryTimeouts *prometheus.CounterVec
+	// CatalogQueries counts the catalog queries of Quack clients on
+	// profiles with catalogViews, by profile, kind (schemas, tables or
+	// unknown: not recognized, so catalog views cannot rewrite it) and
+	// client version.
+	CatalogQueries *prometheus.CounterVec
 
 	// LeaderLabel and LeaderLabelUpdates follow the label quackmux.io/leader
 	// on the gateway's own pod. Only leader election (ha.enabled) uses them:
@@ -162,6 +167,10 @@ func New() *Metrics {
 			Name: "quackmux_query_timeouts_total",
 			Help: "Queries the gateway cancelled at their time limit, by profile and result (cancelled: the engine confirmed, or the query had not reached it; failed: the gateway could not cancel it on the engine).",
 		}, []string{"profile", "result"}),
+		CatalogQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "quackmux_catalog_queries_total",
+			Help: "Catalog queries of Quack clients (at ATTACH and after DDL) on profiles with catalogViews, by profile, kind (schemas; tables: rewritten by catalog views; unknown: a query that lists the catalog but is not recognized, so tables the client cannot bind break its ATTACH again) and DuckDB version of the client (other beyond the first 32 versions).",
+		}, []string{"profile", "kind", "client_version"}),
 		LeaderLabel: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "quackmux_leader_label", Help: "1 if this replica's pod carries the label quackmux.io/leader (as confirmed by the API server).",
 		}),
@@ -181,7 +190,7 @@ func New() *Metrics {
 	r.MustRegister(m.SessionsOpen, m.SessionsOpened, m.SessionsClosed, m.ConnectFailures, m.AuthFailures,
 		m.Engines, m.EngineStarts, m.EngineStartTime, m.EngineTerminated, m.EngineResets, m.EngineDeadlineRenewals,
 		m.EngineDeadlineMinRemaining, m.Requests, m.RequestSeconds, m.RelaySeconds, m.HoldSeconds,
-		m.Bytes, m.InFlight, m.IsLeader, m.QueryTimeouts)
+		m.Bytes, m.InFlight, m.IsLeader, m.QueryTimeouts, m.CatalogQueries)
 	return m
 }
 

@@ -26,6 +26,22 @@ var (
 	lineCommentRE      = regexp.MustCompile(`--[^\n]*`)
 )
 
+// Text heuristics for the warnings about catalogViews: the configuration
+// locked before the init SQL ends, an authorization function set in the
+// engine SQL, and authorize.sql read in the post-start SQL.
+var (
+	lockConfigurationRE = regexp.MustCompile(`(?i)\block_configuration\s*(=|\bto\b)\s*'?true\b`)
+	authorizationFuncRE = regexp.MustCompile(`(?i)\bquack_authorization_function\s*(?:=|\bto\b)\s*'([^']*)'`)
+	authorizeSQLRE      = regexp.MustCompile(`(?i)\bauthorize\.sql\b`)
+)
+
+// catalogViewsFunctions are the authorization functions that catalog views
+// extend, and their extended variants (engine.catalogViewsSelectSQL).
+var catalogViewsFunctions = []string{
+	"quack_nop_authorization", "quackmux_authorize", "quackmux_authorize_listing",
+	"quackmux_authorize_views", "quackmux_authorize_views_hardened", "quackmux_authorize_listing_views",
+}
+
 // Warnings returns what is valid but probably not meant, as sentences for
 // "quackmux validate" and the start-up log.
 func (c *Config) Warnings() []string {
@@ -50,6 +66,7 @@ func (c *Config) Warnings() []string {
 		}
 		if c.Provider.Type != "static" { // static ignores the engine SQL (staticProfileWarnings)
 			warnings = append(warnings, catalogWarnings(name, c.Profiles[name])...)
+			warnings = append(warnings, catalogViewsWarnings(name, c.Profiles[name])...)
 		}
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
@@ -204,20 +221,24 @@ func (c *Config) shutdownWarnings() []string {
 }
 
 // catalogWarnings warns about engine SQL that attaches an Iceberg catalog
-// without TABLE_RESOLUTION 'eager' (DuckDB 2.0 lists its tables with a
-// placeholder column of type UNKNOWN, and every Quack ATTACH to the engine
-// fails on it) and about the AWS credential chain on an engine that switches
-// off external access (DuckDB then refuses the provider, also when the secret
-// refreshes its expired credentials).
+// without TABLE_RESOLUTION 'eager' and without catalogViews (DuckDB 2.0 lists
+// its tables with a placeholder column of type UNKNOWN, and every Quack
+// ATTACH to the engine fails on it) and about the AWS credential chain on an
+// engine that switches off external access (DuckDB then refuses the
+// provider, also when the secret refreshes its expired credentials).
 func catalogWarnings(name string, p Profile) []string {
 	var out []string
 	initSQL, postStartSQL := lineCommentRE.ReplaceAllString(p.InitSQL, ""), lineCommentRE.ReplaceAllString(p.PostStartSQL, "")
 	for _, f := range []struct{ field, sql string }{{"initSQL", initSQL}, {"postStartSQL", postStartSQL}} {
+		if p.CatalogViews {
+			break
+		}
 		for stmt := range strings.SplitSeq(f.sql, ";") {
 			if attachRE.MatchString(stmt) && icebergTypeRE.MatchString(stmt) && !eagerResolutionRE.MatchString(stmt) {
 				out = append(out, fmt.Sprintf("profiles.%s.%s attaches an Iceberg catalog without "+
 					"TABLE_RESOLUTION 'eager': DuckDB lists its tables with a column of type UNKNOWN, and every "+
-					"Quack ATTACH to the engine fails (\"Type with name UNKNOWN does not exist\")", name, f.field))
+					"Quack ATTACH to the engine fails (\"Type with name UNKNOWN does not exist\"); set "+
+					"profiles.%s.catalogViews: true", name, f.field, name))
 				break
 			}
 		}
@@ -227,6 +248,39 @@ func catalogWarnings(name string, p Profile) []string {
 		out = append(out, fmt.Sprintf("profiles.%s uses PROVIDER credential_chain and sets enable_external_access "+
 			"= false: DuckDB refuses the credential chain once external access is off, so the secret cannot "+
 			"refresh its credentials, and catalog and object store requests fail once they expire", name))
+	}
+	return out
+}
+
+// catalogViewsWarnings warns about engine SQL that keeps catalogViews from
+// working: a configuration locked before the authorization function is
+// selected after the init SQL, or an authorization function that catalog
+// views cannot extend (the engine does not start), and an authorization
+// function set in the post-start SQL (it replaces the one with catalog
+// views).
+func catalogViewsWarnings(name string, p Profile) []string {
+	if !p.CatalogViews {
+		return nil
+	}
+	var out []string
+	initSQL, postStartSQL := lineCommentRE.ReplaceAllString(p.InitSQL, ""), lineCommentRE.ReplaceAllString(p.PostStartSQL, "")
+	if lockConfigurationRE.MatchString(initSQL) || strings.EqualFold(strings.TrimSpace(p.Settings["lock_configuration"]), "true") {
+		out = append(out, fmt.Sprintf("profiles.%s locks the configuration (lock_configuration) in settings or "+
+			"initSQL: with catalogViews the engine selects its authorization function after the init SQL and "+
+			"does not start; set lock_configuration in postStartSQL", name))
+	}
+	for _, m := range authorizationFuncRE.FindAllStringSubmatch(initSQL, -1) {
+		if !slices.Contains(catalogViewsFunctions, m[1]) {
+			out = append(out, fmt.Sprintf("profiles.%s.initSQL sets quack_authorization_function = '%s': "+
+				"catalogViews extends only quackmux_authorize and quackmux_authorize_listing "+
+				"(images/engine/authorize.sql), so the engine does not start", name, m[1]))
+			break
+		}
+	}
+	if authorizationFuncRE.MatchString(postStartSQL) || authorizeSQLRE.MatchString(postStartSQL) {
+		out = append(out, fmt.Sprintf("profiles.%s.postStartSQL sets the authorization function: it replaces the "+
+			"one of catalogViews, which the engine selects after the init SQL; read authorize.sql and choose "+
+			"the function in initSQL", name))
 	}
 	return out
 }
@@ -321,6 +375,11 @@ func staticProfileWarnings(name string, p Profile) []string {
 	}
 	if strings.TrimSpace(p.PostStartSQL) != "" {
 		add("postStartSQL", "QUACKMUX_POST_START_SQL")
+	}
+	if p.CatalogViews {
+		out = append(out, fmt.Sprintf("profiles.%s.catalogViews has no effect with provider.type static: the "+
+			"gateway does not start these engines; create the macros of catalog views in their init SQL "+
+			"instead (deploy/kubernetes/README.md)", name))
 	}
 	return out
 }

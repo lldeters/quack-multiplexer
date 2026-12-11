@@ -272,6 +272,17 @@ höchstens ~140 Zeichen und lehnt alles ab, was länger würde.
   die die Engine nicht laden kann, zu Platzhaltern mit einer Spalte vom Typ `UNKNOWN`, an denen jedes
   Quack-`ATTACH` scheitert; die Validierung warnt bei einem Iceberg-`ATTACH` ohne eager im `initSQL` oder
   `postStartSQL` (Betriebsdoku: `deploy/kubernetes/README.md`, „Kataloge pro Profil einschränken“).
+* `profiles.<name>.catalogViews` (Default aus; Provider `kubernetes` und `process`): ungelöste Tabellen als Views.
+  Das Gateway setzt die Makros aus `internal/engine/catalogviews.sql` vor das `initSQL` und wählt danach per
+  `SET GLOBAL quack_authorization_function` eine Variante der bisherigen Funktion (keine, `quackmux_authorize` oder
+  `quackmux_authorize_listing`). Sie ersetzt die Tabellen-Katalogabfrage des Quack-Clients (Text von DuckDB 2.0.0
+  und 2.0.1, Leerzeichen normalisiert) durch eine, die Tabellen mit `UNKNOWN`-Spalte als Views liefert. Views
+  bindet der Client nicht, er legt sie als `quack_query_by_name` an; ihre Abfrage löst die Tabelle auf der Engine
+  lazy auf. Anders als ein Filter versteckt das keine Tabelle, und ein unbekannter Text bleibt unverändert
+  (Verhalten wie ohne die Option). Das Gateway zählt die Katalogabfragen (`query_uuid {0,0}`) solcher Profile
+  (`quackmux_catalog_queries_total`) und warnt einmal je Client-Version bei einer unbekannten. Verworfen: eager
+  (scheitert an nicht ladbaren Tabellen und dauert), das Umschreiben im Gateway (hinge zusätzlich an Framing und
+  Antwortformat). Analyse und Messungen: [docs/iceberg-lazy-catalogs.md](iceberg-lazy-catalogs.md).
 * `engine.gatewayTimeout` (Provider `kubernetes`, Default max(2 h, 2 × `session.backendHeartbeatTimeout`), pro
   Profil überschreibbar, 0 aus): Engines stoppen sich selbst, wenn kein Gateway ihre Deadline so lange verlängert
   hat (Abschnitt 7). Ein zurückkehrendes Gateway meldet eine Engine mit abgelaufener Deadline als FAILED („gateway
