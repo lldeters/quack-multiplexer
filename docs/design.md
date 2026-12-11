@@ -46,7 +46,7 @@ Details und Byte-Layouts: [protocol.md](protocol.md).
 |---|---|
 | **Session** | Eine Quack-Verbindung eines Clients (ein `ATTACH` bzw. ein `quack_query`-Aufruf). Entspricht einer Kyuubi-Session. |
 | **Engine** | Ein DuckDB-Prozess mit Quack-Server, in Kubernetes ein Pod. Entspricht einer Kyuubi-Engine. |
-| **Engine-Key** | `(ShareLevel, Owner, Subdomain, Profil, PoolIndex)`. Sessions mit gleichem Key teilen sich eine Engine. |
+| **Engine-Key** | `(ShareLevel, Owner, Subdomain, Profil, Größe, PoolIndex)`. Sessions mit gleichem Key teilen sich eine Engine. Die Größe ist leer, außer der Client wählt mit `memory`/`cpu` eine eigene (`profiles.<name>.sizing`). |
 | **Profil** | Engine-Typ: Image, Ressourcen, Init- und Post-Start-SQL, DuckDB-Settings, Pod-Template, Pool-Größe, Rechte. |
 | **Backend-Connection-ID** | Die von der Engine vergebene `connection_id`. |
 | **Gateway-Connection-ID** | Die ID, die der Client sieht: eine versiegelte Route (siehe 4.2). |
@@ -638,6 +638,7 @@ Weitere Provider:
   * `subdomain`
   * `profile`
   * `group`
+  * `memory`, `cpu`: Größe der Engine innerhalb von `profiles.<name>.sizing` (siehe unten)
   * `user` (nur bei `auth.mode=none`)
 * Beispiele (Client):
 
@@ -650,11 +651,23 @@ Weitere Provider:
                  EXTRA_HTTP_HEADERS MAP {'X-Quackmux-Share-Level': 'server', 'X-Quackmux-Subdomain': 'bi'});
   ATTACH 'quack:quackmux.example.com:9494' AS lake;   -- ggf. (DISABLE_SSL true) ohne TLS
   ```
+* Größe pro Session (`profiles.<name>.sizing`): Das Profil ist die Vorlage, der Client wählt Speicher und CPU
+  in den Grenzen `min`/`max`, aufgerundet auf `step`. `config.Config.SizedProfile` skaliert eine Kopie des Profils:
+  Speicher-Limit (sonst -Request) wird der gewünschte Wert, der andere behält sein Verhältnis, ebenso
+  `memory_limit`, `max_temp_directory_size` und das `ephemeral-storage`-Limit (Auslagerung plus bisheriger
+  Abstand); CPU-Request (sonst -Limit) wird der gewünschte Wert, ein CPU-Limit und `threads` skalieren mit. Die
+  Größe ist Teil des Engine-Keys, im Text hinter dem Profil: `USER/alice/default/s;cpu=2,memory=8Gi#0`. Keys ohne
+  Größe bleiben wie in 0.2, damit Hashes, Labels und Volume-Namen gleich bleiben; ein Gateway 0.2 liest einen Key
+  mit Größe als Profil `s;cpu=2,memory=8Gi`, findet den Pod also, hält seine Spec für veraltet und lässt ihn
+  auslaufen. Der Spec-Hash gilt pro Profil und Größe; eine Größe, die das Profil nicht mehr erlaubt, ist veraltet.
+  Engines eigener Größe kommen nie aus dem Warm-Pool. `maxEngines` und `maxEnginesPerUser` eines Profils zählen
+  alle seine Größen zusammen. Nicht mit `persistence` und nicht mit dem Provider `static`.
 * Policy:
   * Profile: `allowedShareLevels`, `allowedUsers`, `allowedGroups`, `allowedSubdomains` (Pflicht mit
     `persistence`, ohne Wirkung bei `CONNECTION`).
   * `overrides[]` (erster Treffer gewinnt): eigene Defaults, `allowedShareLevels`, `allowedProfiles` und
-    `maxSessions` je Benutzer- oder Gruppenmatch.
+    `maxSessions` je Benutzer- oder Gruppenmatch. Die Defaults `memory` und `cpu` gelten nur, wo das Profil die
+    Größe für das Share-Level erlaubt; sonst behält die Session die Größe des Profils.
   * Limits:
     * `maxSessions`
     * `maxSessionsPerUser`

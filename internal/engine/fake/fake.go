@@ -39,6 +39,7 @@ type Provider struct {
 	seq       atomic.Int64
 	launches  atomic.Int64
 	claims    map[string]engine.Key
+	requests  map[string]engine.LaunchRequest
 	synced    chan struct{}
 }
 
@@ -53,6 +54,7 @@ func New() *Provider {
 		instances: map[string]*entry{},
 		events:    make(chan engine.Instance, 1024),
 		claims:    map[string]engine.Key{},
+		requests:  map[string]engine.LaunchRequest{},
 		synced:    make(chan struct{}),
 	}
 }
@@ -160,6 +162,7 @@ func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine
 	}
 	p.mu.Lock()
 	p.instances[req.ID] = &entry{inst: inst, server: srv}
+	p.requests[req.ID] = req
 	delay := p.StartDelay
 	p.mu.Unlock()
 	if !p.NeverReady {
@@ -236,6 +239,15 @@ func (p *Provider) Server(id string) *quacktest.Server {
 		return e.server
 	}
 	return nil
+}
+
+// Request returns the launch request of an engine (tests: the profile it
+// was started with).
+func (p *Provider) Request(id string) (engine.LaunchRequest, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	req, ok := p.requests[id]
+	return req, ok
 }
 
 // Launches counts Launch calls.

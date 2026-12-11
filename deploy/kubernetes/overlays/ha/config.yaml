@@ -97,6 +97,15 @@ profiles:
     resources:
       requests: {cpu: "1", memory: 4Gi, ephemeral-storage: 1Gi}
       limits: {memory: 4Gi, ephemeral-storage: 10Gi}
+    # Clients may choose their own size with the token options memory and
+    # cpu (TOKEN '<token>?memory=12Gi&cpu=3'): the values above then scale
+    # in the same proportions. Off without sizing. Every size is an engine
+    # of its own; the limits of the profile count all its sizes together
+    # (README.md, "Größe frei wählen").
+    # sizing:
+    #   shareLevels: [CONNECTION, USER]
+    #   memory: {min: 1Gi, max: 32Gi, step: 1Gi}
+    #   cpu: {min: 500m, max: "8", step: 500m}
 
   m:
     description: "M: 2 CPUs, 8 GiB memory"

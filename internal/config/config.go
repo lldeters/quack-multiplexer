@@ -186,6 +186,10 @@ type SessionOptions struct {
 	ShareLevel string `json:"shareLevel,omitempty"`
 	Subdomain  string `json:"subdomain,omitempty"`
 	Profile    string `json:"profile,omitempty"`
+	// Memory and CPU choose the engine size like the token options memory
+	// and cpu, within the profile's sizing (profiles.<name>.sizing).
+	Memory string `json:"memory,omitempty"`
+	CPU    string `json:"cpu,omitempty"`
 }
 
 // Override adjusts defaults and permissions for some users or groups.
@@ -392,6 +396,9 @@ type Profile struct {
 	PostStartSQL string `json:"postStartSQL,omitempty"`
 	// Settings are applied with SET before the server starts.
 	Settings map[string]string `json:"settings,omitempty"`
+	// Sizing lets clients choose memory and CPU of their engine per session
+	// (token options memory and cpu) within bounds; nil: they cannot.
+	Sizing *SizingConfig `json:"sizing,omitempty"`
 	// Pool spreads sessions of one key over several engines.
 	Pool PoolConfig `json:"pool,omitempty"`
 	// WarmPool keeps idle engines ready for CONNECTION share level.
@@ -812,6 +819,16 @@ func (c *Config) Validate() error {
 				add("overrides[%d].defaults.profile %q is not defined", i, o.Defaults.Profile)
 			}
 		}
+		if o.Defaults.Memory != "" {
+			if _, err := ParseMemoryOption(o.Defaults.Memory); err != nil {
+				add("overrides[%d].defaults.memory: %v", i, err)
+			}
+		}
+		if o.Defaults.CPU != "" {
+			if _, err := ParseCPUOption(o.Defaults.CPU); err != nil {
+				add("overrides[%d].defaults.cpu: %v", i, err)
+			}
+		}
 		for _, l := range o.AllowedShareLevels {
 			checkLevel(fmt.Sprintf("overrides[%d].allowedShareLevels", i), l)
 		}
@@ -924,6 +941,9 @@ func (c *Config) Validate() error {
 		}
 		if p.Persistence != nil {
 			errs = append(errs, validatePersistence(name, p, c.Provider.Type)...)
+		}
+		if p.Sizing != nil {
+			errs = append(errs, validateSizing(name, p, c.Provider.Type)...)
 		}
 		if p.ResetOnIdle && c.Provider.Type == "static" {
 			add("profiles.%s.resetOnIdle needs a provider that launches engines (kubernetes or process): the gateway "+

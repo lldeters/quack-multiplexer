@@ -48,6 +48,8 @@ CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com
 | `subdomain` | `X-Quackmux-Subdomain` | `[a-z0-9-]`, max. 32 Zeichen (Default `default`) |
 | `profile` | `X-Quackmux-Profile` | ein in der Konfiguration definiertes Engine-Profil; in Kubernetes die Größen `xs`, `s` (Default), `m`, `l`, `xl` |
 | `group` | `X-Quackmux-Group` | Gruppe für `GROUP` (Default: erste Gruppe des Benutzers) |
+| `memory` | `X-Quackmux-Memory` | Speicher der Engine, z. B. `12Gi`, `12GiB`, `1536Mi`, `8G`; nur bei Profilen mit `sizing` |
+| `cpu` | `X-Quackmux-Cpu` | CPU der Engine in Kernen (`2`, `1.5`) oder Millikernen (`500m`); nur bei Profilen mit `sizing` |
 
 Welche Kombinationen ein Benutzer wählen darf, regeln Profile (`allowedShareLevels`, `allowedUsers`,
 `allowedGroups`, Grenzen wie `maxEnginesPerUser`) und `overrides` in der Konfiguration.
@@ -67,6 +69,11 @@ Die Kubernetes-Konfiguration bringt fünf Größen als Profile mit; ohne Option 
 Mit `s` anfangen; die nächste Größe lohnt sich, wenn Queries viel auslagern oder an der Grenze der Auslagerung
 scheitern. Jede Größe ist eine eigene Engine. Werte, Regeln, Grenzen pro Größe und die Vererbung zwischen Profilen
 (`profileDefaults`, `extends`): [deploy/kubernetes/README.md](deploy/kubernetes/README.md#engine-größen).
+
+Erlaubt ein Profil es (`profiles.<name>.sizing`, in der mitgelieferten Konfiguration aus), wählen Clients Speicher
+und CPU auch selbst, z. B. `TOKEN 'mein-token?memory=12Gi&cpu=3'`: Das Profil skaliert dann in seinen eigenen
+Verhältnissen (`memory_limit`, Auslagerung, `threads`), innerhalb der Grenzen, die der Betreiber setzt
+([Größe frei wählen](deploy/kubernetes/README.md#größe-frei-wählen-sizing)).
 
 ## Session-Management
 

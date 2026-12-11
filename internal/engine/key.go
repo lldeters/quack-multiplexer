@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"quackmux/internal/config"
@@ -59,15 +60,28 @@ type Key struct {
 	Owner     string
 	Subdomain string
 	Profile   string
+	// Size is the engine size the session chose within the profile's sizing
+	// (config.Size.String, e.g. "cpu=2,memory=8Gi"); empty for the profile
+	// as configured. Every size is an engine of its own.
+	Size string
 	// PoolIndex selects one of the engines of a pool (pool size > 1).
 	PoolIndex int
 }
 
 // String renders the key in a stable, human readable form. Components are
-// path-escaped, so owners containing '/' or '#' cannot collide.
+// path-escaped, so owners containing '/' or '#' cannot collide. A size
+// follows the profile after a raw ';' (PathEscape escapes ';' in names):
+// "USER/alice/default/s;cpu=2,memory=8Gi#0". Keys without a size render as
+// in quackmux 0.2, so their hashes, labels and volume names stay the same.
+// A 0.2 gateway parses a sized key with the profile "s;cpu=2,memory=8Gi":
+// it does not lose the engine, but finds its spec outdated and drains it.
 func (k Key) String() string {
+	profile := url.PathEscape(k.Profile)
+	if k.Size != "" {
+		profile += ";" + k.Size
+	}
 	return fmt.Sprintf("%s/%s/%s/%s#%d", k.ShareLevel, url.PathEscape(k.Owner), url.PathEscape(k.Subdomain),
-		url.PathEscape(k.Profile), k.PoolIndex)
+		profile, k.PoolIndex)
 }
 
 // Base returns the key without pool index (the identity of the whole pool).
@@ -94,6 +108,10 @@ func UIDOf(engineID string) UID {
 	return u
 }
 
+// sizeRE is the syntax of the size in an engine key: what config.Size.String
+// produces (names, '=', ',' and Kubernetes quantities).
+var sizeRE = regexp.MustCompile(`^[a-z]+=[0-9]+[A-Za-z]*(,[a-z]+=[0-9]+[A-Za-z]*)*$`)
+
 // ParseKey parses the output of Key.String.
 func ParseKey(s string) (Key, error) {
 	var k Key
@@ -110,8 +128,19 @@ func ParseKey(s string) (Key, error) {
 		return k, err
 	}
 	k.ShareLevel = lvl
+	profile, size, sized := strings.Cut(parts[3], ";")
+	if sized {
+		if !sizeRE.MatchString(size) {
+			return k, fmt.Errorf("invalid size in engine key %q", s)
+		}
+		k.Size = size
+	}
 	for i, dst := range []*string{&k.Owner, &k.Subdomain, &k.Profile} {
-		if *dst, err = url.PathUnescape(parts[i+1]); err != nil {
+		v := parts[i+1]
+		if i == 2 {
+			v = profile
+		}
+		if *dst, err = url.PathUnescape(v); err != nil {
 			return k, fmt.Errorf("invalid engine key %q: %w", s, err)
 		}
 	}

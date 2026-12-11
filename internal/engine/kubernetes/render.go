@@ -709,31 +709,20 @@ func (r *renderer) validateProfiles() error {
 	sort.Strings(names)
 	var errs []error
 	for _, name := range names {
-		prof := r.cfg.Profiles[name]
-		pod := r.pod(podInput{
-			Name: placeholderName, Key: placeholderKey, User: placeholderUser,
-			ProfileName: name, Profile: prof,
-		})
-		base := field.NewPath("profiles").Key(name)
-		if el := metav1validation.ValidateLabels(pod.Labels, base.Child("labels")); len(el) > 0 {
-			errs = append(errs, el.ToAggregate())
-		}
-		if el := apivalidation.ValidateAnnotations(pod.Annotations, base.Child("annotations")); len(el) > 0 {
-			errs = append(errs, el.ToAggregate())
-		}
-		switch policy := pod.Spec.Containers[engineContainer(&pod.Spec)].ImagePullPolicy; policy {
-		case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
-		default:
-			errs = append(errs, fmt.Errorf("profiles.%s.imagePullPolicy: %q is not Always, IfNotPresent or Never", name, policy))
-		}
-		if prof.Persistence != nil {
-			if err := r.validatePersistence(name, prof, pod); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if r.gatewayTimeout(name) > 0 {
-			if err := checkDeadlineMount(&pod.Spec); err != nil {
-				errs = append(errs, fmt.Errorf("profiles.%s: %w", name, err))
+		errs = append(errs, r.validateProfile(name, r.cfg.Profiles[name])...)
+		// A profile with sizing launches scaled copies of itself: check the
+		// smallest and the largest size a session may choose, too.
+		if r.cfg.Profiles[name].Sizing != nil {
+			lo, hi := r.cfg.Profiles[name].SizeBounds()
+			for _, sz := range []config.Size{lo, hi} {
+				sized, err := r.cfg.SizedProfile(name, sz)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("profiles.%s.sizing: size %s: %w", name, sz, err))
+					continue
+				}
+				for _, err := range r.validateProfile(name, sized) {
+					errs = append(errs, fmt.Errorf("size %s: %w", sz, err))
+				}
 			}
 		}
 	}
@@ -741,6 +730,39 @@ func (r *renderer) validateProfiles() error {
 		return fmt.Errorf("kubernetes provider: invalid profile: %w", err)
 	}
 	return nil
+}
+
+// validateProfile renders one profile and returns what the API server would
+// reject.
+func (r *renderer) validateProfile(name string, prof config.Profile) []error {
+	var errs []error
+	pod := r.pod(podInput{
+		Name: placeholderName, Key: placeholderKey, User: placeholderUser,
+		ProfileName: name, Profile: prof,
+	})
+	base := field.NewPath("profiles").Key(name)
+	if el := metav1validation.ValidateLabels(pod.Labels, base.Child("labels")); len(el) > 0 {
+		errs = append(errs, el.ToAggregate())
+	}
+	if el := apivalidation.ValidateAnnotations(pod.Annotations, base.Child("annotations")); len(el) > 0 {
+		errs = append(errs, el.ToAggregate())
+	}
+	switch policy := pod.Spec.Containers[engineContainer(&pod.Spec)].ImagePullPolicy; policy {
+	case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
+	default:
+		errs = append(errs, fmt.Errorf("profiles.%s.imagePullPolicy: %q is not Always, IfNotPresent or Never", name, policy))
+	}
+	if prof.Persistence != nil {
+		if err := r.validatePersistence(name, prof, pod); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.gatewayTimeout(name) > 0 {
+		if err := checkDeadlineMount(&pod.Spec); err != nil {
+			errs = append(errs, fmt.Errorf("profiles.%s: %w", name, err))
+		}
+	}
+	return errs
 }
 
 // ceilSeconds converts d to whole seconds, rounding up; negative durations

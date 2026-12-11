@@ -123,12 +123,15 @@ func (e *engine) target() Target {
 
 // View is a snapshot of an engine.
 type View struct {
-	ID          string    `json:"id"`
-	Key         string    `json:"key"`
-	ShareLevel  string    `json:"shareLevel"`
-	Owner       string    `json:"owner"`
-	Subdomain   string    `json:"subdomain"`
-	Profile     string    `json:"profile"`
+	ID         string `json:"id"`
+	Key        string `json:"key"`
+	ShareLevel string `json:"shareLevel"`
+	Owner      string `json:"owner"`
+	Subdomain  string `json:"subdomain"`
+	Profile    string `json:"profile"`
+	// Size is the size the session chose within the profile's sizing
+	// (empty: the profile as configured).
+	Size        string    `json:"size,omitempty"`
 	PoolIndex   int       `json:"poolIndex"`
 	Warm        bool      `json:"warm"`
 	User        string    `json:"user,omitempty"`
@@ -207,7 +210,7 @@ type Manager struct {
 	engines       map[string]*engine
 	byUID         map[UID]string
 	polling       map[Key]uint64
-	specHashes    map[string]string
+	specHashes    map[string]specHash
 	recoveryUntil time.Time
 	closer        SessionCloser
 	// warmFailures counts warm engines of a profile that failed in a row;
@@ -235,7 +238,7 @@ func NewManager(cfg *config.Config, prov Provider, log *slog.Logger, met *metric
 		engines:      map[string]*engine{},
 		byUID:        map[UID]string{},
 		polling:      map[Key]uint64{},
-		specHashes:   map[string]string{},
+		specHashes:   map[string]specHash{},
 		warmFailures: map[string]int{},
 		warmRetryAt:  map[string]time.Time{},
 		volumeOps:    map[Key]int{},
@@ -535,9 +538,9 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 	if !m.Synced() {
 		return nil, ErrNotSynced
 	}
-	prof, ok := m.cfg.Profiles[key.Profile]
-	if !ok {
-		return nil, fmt.Errorf("unknown profile %q", key.Profile)
+	prof, err := m.profileFor(key)
+	if err != nil {
+		return nil, err
 	}
 	key.PoolIndex = 0
 	if key.ShareLevel != ShareConnection && prof.Pool.Size > 1 {
@@ -689,7 +692,9 @@ func (m *Manager) claimWarmLocked(key Key, user string) *engine {
 	inRecovery := m.now().Before(m.recoveryUntil)
 	now := m.now()
 	for _, e := range m.engines {
-		if !e.Warm || e.ProfileName != key.Profile || e.State != StateReady {
+		// Warm engines have the profile's own size; a session that chose
+		// another one starts its engine.
+		if !e.Warm || e.ProfileName != key.Profile || key.Size != "" || e.State != StateReady {
 			continue
 		}
 		if max := m.cfg.EngineMaxLifetime(e.ProfileName); max > 0 && now.Sub(e.CreatedAt) > max {
@@ -733,23 +738,62 @@ func (m *Manager) replaceOnSpecChange() bool {
 	return m.cfg.Engine.ReplaceOnSpecChange == nil || *m.cfg.Engine.ReplaceOnSpecChange
 }
 
-// currentSpecHashLocked caches the provider's spec hash per profile (the
-// configuration does not change at runtime).
-func (m *Manager) currentSpecHashLocked(profile string) (string, bool) {
-	if h, ok := m.specHashes[profile]; ok {
-		return h, true
+// profileFor returns the profile an engine of key runs: the configured
+// profile, scaled to the key's size (config.Config.SizedProfile).
+func (m *Manager) profileFor(key Key) (config.Profile, error) {
+	return m.sizedProfile(key.Profile, key.Size)
+}
+
+func (m *Manager) sizedProfile(profile, size string) (config.Profile, error) {
+	if size == "" {
+		prof, ok := m.cfg.Profiles[profile]
+		if !ok {
+			return config.Profile{}, fmt.Errorf("unknown profile %q", profile)
+		}
+		return prof, nil
 	}
-	prof, ok := m.cfg.Profiles[profile]
-	if !ok {
+	sz, err := config.ParseSize(size)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	return m.cfg.SizedProfile(profile, sz)
+}
+
+// currentSpecHashLocked caches the provider's spec hash per profile and size
+// (the configuration does not change at runtime). A size the profile no
+// longer allows has no current spec: its engines count as outdated. The
+// cache holds one entry per size in use; the sizes are bounded by the
+// profiles' sizing steps.
+func (m *Manager) currentSpecHashLocked(profile, size string) (string, bool) {
+	cacheKey := profile
+	if size != "" {
+		cacheKey += "\x00" + size // profile names may contain any character
+	}
+	if c, ok := m.specHashes[cacheKey]; ok {
+		return c.hash, c.ok
+	}
+	prof, err := m.sizedProfile(profile, size)
+	if err != nil {
+		if size == "" {
+			return "", false // unknown profile: nothing to cache
+		}
+		m.specHashes[cacheKey] = specHash{}
 		return "", false
 	}
 	h := m.prov.SpecHash(profile, prof)
-	m.specHashes[profile] = h
+	m.specHashes[cacheKey] = specHash{hash: h, ok: true}
 	return h, true
 }
 
+// specHash is a cached spec hash; ok is false for a size its profile does
+// not allow (any more). Providers without specs (static) hash to "".
+type specHash struct {
+	hash string
+	ok   bool
+}
+
 func (m *Manager) specCurrentLocked(e *engine) bool {
-	h, ok := m.currentSpecHashLocked(e.ProfileName)
+	h, ok := m.currentSpecHashLocked(e.ProfileName, e.Key.Size)
 	if !ok {
 		return false
 	}
@@ -834,7 +878,7 @@ func (m *Manager) checkUserLimitLocked(profile, user string) error {
 		return fmt.Errorf("%w: user %q already has %d engines (limits.maxEnginesPerUser)", ErrLimit, user, all)
 	}
 	if maxProfile > 0 && inScope >= maxProfile {
-		return fmt.Errorf("%w for profile %s: user %q already has %d engines of this size (profiles.%s.maxEnginesPerUser)",
+		return fmt.Errorf("%w for profile %s: user %q already has %d engines of this profile (profiles.%s.maxEnginesPerUser)",
 			ErrLimit, profile, user, inScope, scope)
 	}
 	return nil
@@ -850,7 +894,7 @@ func newToken() string {
 
 func (m *Manager) newEngineLocked(key Key, user string, warm bool) *engine {
 	now := m.now()
-	hash, _ := m.currentSpecHashLocked(key.Profile)
+	hash, _ := m.currentSpecHashLocked(key.Profile, key.Size)
 	e := &engine{
 		ID:          m.prov.NewID(key, warm),
 		Key:         key,
@@ -1219,7 +1263,7 @@ func (m *Manager) Get(id string) (View, bool) {
 func (m *Manager) viewLocked(e *engine) View {
 	return View{
 		ID: e.ID, Key: e.Key.String(), ShareLevel: string(e.Key.ShareLevel), Owner: e.Key.Owner,
-		Subdomain: e.Key.Subdomain, Profile: e.ProfileName, PoolIndex: e.Key.PoolIndex, Warm: e.Warm,
+		Subdomain: e.Key.Subdomain, Profile: e.ProfileName, Size: e.Key.Size, PoolIndex: e.Key.PoolIndex, Warm: e.Warm,
 		User: e.User, State: e.State, Endpoint: e.Endpoint, CreatedAt: e.CreatedAt, ReadyAt: e.ReadyAt,
 		StateSince: e.StateSince, LastUsed: e.idleSince(), Message: e.Message, Recovered: e.Recovered,
 		Sessions: e.Sessions, Reserved: e.Reserved, InFlight: e.inFlight.Load(), SpecHash: e.SpecHash,

@@ -133,3 +133,83 @@ overrides:
 		t.Fatal("allowedProfiles not enforced")
 	}
 }
+
+func TestSizeOptions(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-Quackmux-Memory", "4Gi")
+	h.Set("X-Quackmux-Cpu", "2")
+	opts, err := Options(url.Values{"memory": {"8GiB"}}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts[OptMemory] != "8GiB" || opts[OptCPU] != "2" {
+		t.Fatalf("options %v", opts)
+	}
+	for _, tc := range []struct {
+		token url.Values
+		want  string
+	}{
+		{url.Values{"memory": {"8 Gi"}}, `invalid option memory "8 Gi"`},
+		{url.Values{"cpu": {"lots"}}, `invalid option cpu "lots"`},
+		{url.Values{"mem": {"8Gi"}}, `unknown option "mem" in token (known: cpu, group, memory, profile, share_level, subdomain, user)`},
+	} {
+		if _, err := Options(tc.token, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: error %v, want %q", tc.token, err, tc.want)
+		}
+	}
+
+	c := testConfig(t, `
+defaults: {profile: s}
+overrides:
+  - users: [carol]
+    defaults: {memory: 8Gi, cpu: "2"}
+profiles:
+  s:
+    resources:
+      requests: {cpu: "1", memory: 4Gi}
+      limits: {memory: 4Gi}
+    sizing:
+      memory: {max: 16Gi, step: 1Gi}
+  fixed:
+    resources: {limits: {memory: 4Gi}}
+`)
+	for _, tc := range []struct {
+		user string
+		opts map[string]string
+		want string // the key's size
+	}{
+		{"alice", map[string]string{}, ""},
+		{"alice", map[string]string{OptMemory: "8Gi"}, "memory=8Gi"},
+		{"alice", map[string]string{OptMemory: "7.5Gi", OptShareLevel: "connection"}, "memory=8Gi"},
+		{"alice", map[string]string{OptMemory: "4Gi"}, ""},
+		// The override's memory applies, its cpu not: s lets nobody choose
+		// the CPU.
+		{"carol", map[string]string{}, "memory=8Gi"},
+		{"carol", map[string]string{OptMemory: "2Gi"}, "memory=2Gi"},
+		// Neither applies to a profile without sizing, nor to GROUP.
+		{"carol", map[string]string{OptProfile: "fixed"}, ""},
+		{"carol", map[string]string{OptShareLevel: "group"}, ""},
+	} {
+		d, err := Resolve(c, auth.Identity{User: tc.user, Groups: []string{"g"}}, tc.opts, "sess")
+		if err != nil || d.Key.Size != tc.want {
+			t.Errorf("%s %v: size %q, %v; want %q", tc.user, tc.opts, d.Key.Size, err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		opts map[string]string
+		want string
+	}{
+		{map[string]string{OptMemory: "32Gi"}, `not permitted: memory 32Gi is above the maximum 16Gi of profile "s"`},
+		{map[string]string{OptCPU: "2"}, `profile "s" does not allow choosing the CPU`},
+		{map[string]string{OptMemory: "8Gi", OptProfile: "fixed"}, `profile "fixed" does not allow choosing the engine size`},
+		{map[string]string{OptMemory: "8Gi", OptShareLevel: "server"}, `allows choosing the engine size only with share level CONNECTION or USER`},
+	} {
+		_, err := Resolve(c, alice, tc.opts, "sess")
+		if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: error %v, want ErrDenied with %q", tc.opts, err, tc.want)
+		}
+		if err != nil && strings.Contains(err.Error(), "size not allowed") {
+			t.Errorf("%v: internal error prefix in %q", tc.opts, err)
+		}
+	}
+}

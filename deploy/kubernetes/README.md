@@ -321,6 +321,8 @@ CREATE SECRET (TYPE quack, TOKEN 'mein-token', SCOPE 'quack:quackmux.example.com
 | `subdomain` | `X-Quackmux-Subdomain` | `[a-z0-9-]`, max. 32 Zeichen (Default `default`) |
 | `profile` | `X-Quackmux-Profile` | ein Profil aus `config.yaml` (Base: `xs`, `s`, `m`, `l`, `xl`, siehe [Engine-Größen](#engine-größen); Default `s`) |
 | `group` | `X-Quackmux-Group` | eine Gruppe des Benutzers |
+| `memory` | `X-Quackmux-Memory` | Speicher der Engine, z. B. `12Gi`; nur bei Profilen mit `sizing` ([Größe frei wählen](#größe-frei-wählen-sizing)) |
+| `cpu` | `X-Quackmux-Cpu` | CPU der Engine, z. B. `3` oder `1500m`; nur bei Profilen mit `sizing` |
 
 Priorität: Token-Optionen vor Headern, Header vor `overrides[].defaults`, diese vor `defaults`. Was ein
 Benutzer wählen darf, regeln `profiles.<name>.allowedShareLevels`, `allowedUsers`, `allowedGroups`,
@@ -403,7 +405,7 @@ Zwei Felder je Profil begrenzen die Engines einer Größe, zusätzlich zu `limit
   oder aus dem Warm-Pool übernommen haben, jedes Share-Levels: Auch eine `server`-Engine für eine neue Subdomain
   zählt für den, dessen Session sie gestartet hat. Sessions auf einer Engine, die schon läuft, zählen nicht,
   ebenso wenig auslaufende Engines (sie enden mit ihrer letzten Session, für `maxEngines` zählen sie weiter).
-  Meldung: `engine limit reached for profile xl: user "alice" already has 1 engines of this size
+  Meldung: `engine limit reached for profile xl: user "alice" already has 1 engines of this profile
   (profiles.xl.maxEnginesPerUser)`.
 
 **Geerbte Grenzen teilen sich das Budget.** Erbt ein Profil eine Grenze über `extends`, zählen seine Engines mit
@@ -415,6 +417,87 @@ beiden Felder nicht erlaubt; für alle Größen zusammen gelten `limits.maxEngin
 Abgelehnte Starts zählt `quackmux_connect_failures_total{reason="limit"}`. Welche Engines welcher Größe laufen,
 zeigt `GET /api/v1/engines` (Feld `profile`) oder `kubectl -n quackmux get pods -L quackmux.io/profile`. Die
 Grenzen in `base` sind Startwerte: an die Zahl und Größe der Nodes anpassen.
+
+### Größe frei wählen (`sizing`)
+
+Statt nur zwischen den festen Größen zu wählen, kann ein Client Speicher und CPU auch selbst angeben, wenn das Profil
+es erlaubt. Das Profil bleibt die Vorlage; der Betreiber gibt nur die Grenzen vor. In `base` ist das aus (ein
+auskommentiertes Beispiel steht bei `s` in `config.yaml`). Einschalten pro Profil:
+
+```yaml
+profiles:
+  s:
+    # ... wie bisher ...
+    sizing:
+      shareLevels: [CONNECTION, USER]   # Default; GROUP und SERVER behalten die Größe des Profils
+      memory: {min: 1Gi, max: 32Gi, step: 1Gi}
+      cpu: {min: 500m, max: "8", step: 500m}
+```
+
+Der Client gibt die Größe als Option an, im Token oder als Header (`X-Quackmux-Memory`, `X-Quackmux-Cpu`):
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN 'mein-token?memory=12Gi&cpu=3', SCOPE 'quack:quackmux.example.com:9494');
+ATTACH 'quack:quackmux.example.com:9494' AS lake;
+```
+
+Ohne `memory` und `cpu` gilt das Profil wie konfiguriert. Gibt der Client nur eins von beiden an, behält das andere
+den Wert des Profils.
+
+**Was skaliert wird.** `memory` ersetzt das Speicher-Limit des Engine-Containers (ohne Limit den Request).
+Ein Request unter dem Limit behält sein Verhältnis zum Limit. Mit demselben Faktor skalieren `memory_limit`,
+`max_temp_directory_size` und, bei Auslagerung auf die Platte des Nodes, das `ephemeral-storage`-Limit: die neue
+Auslagerung plus der bisherige Abstand zwischen Auslagerung und Limit. Bei `s` mit `memory=12Gi` sind das 12 Gi
+Request und Limit, `memory_limit` 8584MiB (wie `3GB` von 4 Gi etwa 70 %), 24 GiB Auslagerung und 26 Gi
+`ephemeral-storage`. `cpu` ersetzt den CPU-Request (ohne Request das Limit); ein CPU-Limit und `threads` skalieren
+mit (`s` mit `cpu=3`: 3 CPUs Request, 6 Threads). Werte, die das Profil nicht setzt, bleiben ungesetzt. Liegen die
+Ressourcen im `podTemplate`, skaliert das Gateway diese, wie sie auch im Pod gelten.
+
+**Einheiten.** Speicher mit `Ki`, `Mi`, `Gi`, `Ti` (1024er) oder `k`, `M`, `G`, `T` (1000er), auch in der
+Schreibweise von DuckDB (`GiB`, `GB`) und in beliebiger Groß- und Kleinschreibung; `m` heißt hier Mega, nicht
+Milli. Ohne Einheit sind es Bytes. CPU in Kernen mit bis zu drei Nachkommastellen (`2`, `1.5`) oder in Millikernen
+(`1500m`).
+
+**Rundung und Grenzen.** Das Gateway rundet auf ein Vielfaches von `step` auf (Default 256Mi bzw. 250m) und prüft
+dann `min` (Default `step`) und `max` (Pflicht). `memory=8GB` wird bei `step: 1Gi` zu 8 Gi. Über `max` meldet
+der Client `quackmux: not permitted: memory 64Gi is above the maximum 32Gi of profile "s"`, bei einem Profil ohne
+`sizing` `profile "m" does not allow choosing the engine size (profiles.m.sizing is not set)`, bei `group`
+oder `server` `profile "s" allows choosing the engine size only with share level CONNECTION or USER`. Eine
+unlesbare Angabe ist `invalid option memory "8 Gi": use a size such as 8Gi, 8GiB, 1536Mi or 8G`. Wer genau die
+Größe des Profils angibt, landet auf dessen normaler Engine.
+
+**Jede Größe ist eine eigene Engine.** Die Größe gehört zum Engine-Schlüssel: `alice` mit `memory=12Gi` und
+`alice` ohne Option haben zwei Engines, mit getrennten Tabellen. Ein grober `step` hält die Zahl der Varianten
+klein. Für Engines eigener Größe gibt es keinen Warm-Pool: Eine `connection`-Session mit eigener Größe wartet auf
+den Start ihres Pods, und auf einem vollen Cluster auch auf einen neuen Node.
+
+**Grenzen.** `maxEngines` und `maxEnginesPerUser` des Profils zählen seine Engines aller Größen zusammen,
+`limits.maxEngines` und `limits.maxEnginesPerUser` wie immer alle. `max` ist das, was ein einzelner Benutzer
+anfordern kann, ohne den Betreiber zu fragen: Jeder darf `maxEnginesPerUser` Engines dieser Größe starten. Eine
+ResourceQuota im Namespace begrenzt die Summe; Pods, die keinen Platz finden, bleiben `Pending`, bis
+`startupTimeout` abläuft.
+
+**Defaults pro Benutzer oder Gruppe.** `overrides[].defaults` nimmt `memory` und `cpu` wie die anderen Optionen.
+Sie gelten nur, wo das Profil die Größe für das Share-Level erlaubt; sonst bekommt die Session die Größe des
+Profils, ohne Fehler:
+
+```yaml
+overrides:
+  - groups: [data-science]
+    defaults: {memory: 16Gi}
+```
+
+**Nicht möglich** mit `persistence` (jede Größe bekäme ein eigenes Volume) und mit dem Provider `static`.
+`quackmux validate` prüft die Grenzen und warnt, wenn die kleinste oder größte Größe gegen die Regeln oben verstößt
+(z. B. `memory_limit` über 90 % des Limits) oder `memory_limit` keine Byte-Angabe ist (`75%` skaliert nicht).
+Mit Helm entfernt `config.profiles.s.sizing: null` nur den Schlüssel aus den Werten; ein von `profileDefaults`
+geerbtes `sizing` schaltet erst `sizing: null` in der Datei ab ([`null` in Helm-Werten](#werte-erben-profiledefaults-und-extends)).
+
+**Sichtbar** im Feld `size` von `GET /api/v1/engines` und in der Annotation `quackmux.io/key` des Pods
+(`USER/alice/default/s;cpu=3,memory=12Gi#0`); das Label `quackmux.io/profile` bleibt `s`. Wird `max` gesenkt
+oder `sizing` entfernt, gelten laufende Engines einer nicht mehr erlaubten Größe als veraltet und laufen aus wie
+nach einer Profiländerung. **Zurück auf 0.2:** Ein Gateway 0.2 findet Engines eigener Größe, hält sie für veraltet
+und lässt sie auslaufen; neue Sessions mit `memory` oder `cpu` lehnt es als unbekannte Option ab.
 
 ### Werte erben: `profileDefaults` und `extends`
 

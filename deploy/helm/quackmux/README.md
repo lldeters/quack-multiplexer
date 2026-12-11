@@ -128,11 +128,15 @@ Originalen abweichen. Zwei Wege, sie zu ändern:
       xl: null                                                # Größe entfernen
       l:
         maxEngines: 4                                         # höchstens 4 Engines der Größe l
+      s:
+        sizing:                                               # Clients wählen ?memory=12Gi&cpu=3
+          memory: {min: 1Gi, max: 32Gi, step: 1Gi}
+          cpu: {min: 500m, max: "8", step: 500m}
   ```
 
   Werte für alle Engines eures Clusters (Registry, Pull-Secrets, Service-Account, Labels, Annotationen,
   Node-Auswahl) gehören nach `config.profileDefaults`, die Größen selbst (`xs` bis `xl`) bleiben die des Charts
-  ([Engine-Größen](../../kubernetes/README.md#engine-größen)). Ein `null` in `config` entfernt den Schlüssel aus der
+  ([Engine-Größen](../../kubernetes/README.md#engine-größen), [Größe frei wählen](../../kubernetes/README.md#größe-frei-wählen-sizing)). Ein `null` in `config` entfernt den Schlüssel aus der
   Datei, bevor das Gateway sie liest: Ein Profil erbt den Wert dann wieder von `profileDefaults` oder seinem
   `extends`. Einen geerbten Wert entfernt nur ein `null` in einer eigenen Datei (`configYaml`).
 
