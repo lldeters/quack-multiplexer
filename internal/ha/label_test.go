@@ -79,7 +79,23 @@ func newLabeler(t *testing.T, client kubernetes.Interface, want *atomic.Bool, me
 	}
 	l.poll, l.resync, l.requestTimeout = 10*time.Millisecond, time.Hour, time.Second
 	l.minBackoff, l.maxBackoff = 5*time.Millisecond, 20*time.Millisecond
+	l.presentPoll = 5 * time.Millisecond
 	return l
+}
+
+// labelOwnPod sets the label on the own pod, as Run does once the process
+// serves (Run must not be running).
+func labelOwnPod(t *testing.T, l *Labeler) {
+	t.Helper()
+	want := l.want
+	l.want = func() bool { return true }
+	defer func() { l.want = want }()
+	if err := l.apply(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !l.Present() {
+		t.Fatal("the own label is not present after it was set")
+	}
 }
 
 // runLabeler runs l.Run until the test ends.
@@ -570,13 +586,18 @@ func TestLabelerCloseGivesUpWithTheContext(t *testing.T) {
 	}
 }
 
+// RemoveStale removes the label of the previous leader once this replica
+// serves (its own label is present), and gives up when it no longer leads.
+// The subtests that expect a removal label the own pod first: before, the
+// removal did not wait for it.
 func TestRemoveStale(t *testing.T) {
 	fresh := func() bool { return true }
 	t.Run("removes the label of the previous leader", func(t *testing.T) {
-		client := fake.NewSimpleClientset(gatewayPod(testPod, true), gatewayPod(otherPod, true))
+		client := fake.NewSimpleClientset(gatewayPod(testPod, false), gatewayPod(otherPod, true))
 		met := metrics.New()
 		var want atomic.Bool
 		l := newLabeler(t, client, &want, met)
+		labelOwnPod(t, l)
 		if err := l.RemoveStale(context.Background(), otherPod, fresh); err != nil {
 			t.Fatal(err)
 		}
@@ -591,7 +612,8 @@ func TestRemoveStale(t *testing.T) {
 		}
 	})
 	t.Run("a deleted pod is fine", func(t *testing.T) {
-		l := newLabeler(t, fake.NewSimpleClientset(), new(atomic.Bool), nil)
+		l := newLabeler(t, fake.NewSimpleClientset(gatewayPod(testPod, false)), new(atomic.Bool), nil)
+		labelOwnPod(t, l)
 		if err := l.RemoveStale(context.Background(), otherPod, fresh); err != nil {
 			t.Fatal(err)
 		}
@@ -609,10 +631,11 @@ func TestRemoveStale(t *testing.T) {
 		}
 	})
 	t.Run("retries until it works", func(t *testing.T) {
-		client := fake.NewSimpleClientset(gatewayPod(otherPod, true))
+		client := fake.NewSimpleClientset(gatewayPod(testPod, false), gatewayPod(otherPod, true))
 		failure := failPatches(client)
-		failure.Store(&errUnavailable)
 		l := newLabeler(t, client, new(atomic.Bool), nil)
+		labelOwnPod(t, l)
+		failure.Store(&errUnavailable)
 		time.AfterFunc(50*time.Millisecond, func() { failure.Store(nil) })
 		if err := l.RemoveStale(context.Background(), otherPod, fresh); err != nil {
 			t.Fatal(err)
@@ -639,6 +662,78 @@ func TestRemoveStale(t *testing.T) {
 		}
 		if err := l.RemoveStale(context.Background(), otherPod, fresh); err == nil || !labelled(t, client, otherPod) {
 			t.Fatalf("RemoveStale after Close = %v", err)
+		}
+	})
+	// Until this replica serves, the previous leader keeps its label: a
+	// leader that hands over holds it, so that its terminating pod stays the
+	// endpoint the Service falls back to.
+	t.Run("waits until the own pod is labelled", func(t *testing.T) {
+		client := fake.NewSimpleClientset(gatewayPod(testPod, false), gatewayPod(otherPod, true))
+		l := newLabeler(t, client, new(atomic.Bool), nil)
+		done := make(chan error, 1)
+		go func() { done <- l.RemoveStale(context.Background(), otherPod, fresh) }()
+		select {
+		case err := <-done:
+			t.Fatalf("RemoveStale returned before the own pod was labelled: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if !labelled(t, client, otherPod) {
+			t.Fatal("the label of the previous leader went before this replica serves")
+		}
+		labelOwnPod(t, l)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatal("RemoveStale did not return after the own pod was labelled")
+		}
+		if labelled(t, client, otherPod) {
+			t.Fatal("the previous leader is still labelled")
+		}
+	})
+	t.Run("gives up while it waits", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			ctx   func() (context.Context, context.CancelFunc)
+			fresh func() bool
+			close bool
+		}{
+			{name: "context ends", ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 50*time.Millisecond)
+			}, fresh: fresh},
+			{name: "lease goes stale", fresh: func() func() bool {
+				start := time.Now()
+				return func() bool { return time.Since(start) < 50*time.Millisecond }
+			}()},
+			{name: "closed", fresh: fresh, close: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := fake.NewSimpleClientset(gatewayPod(testPod, false), gatewayPod(otherPod, true))
+				l := newLabeler(t, client, new(atomic.Bool), nil)
+				ctx, cancel := context.Background(), context.CancelFunc(func() {})
+				if tc.ctx != nil {
+					ctx, cancel = tc.ctx()
+				}
+				defer cancel()
+				if tc.close {
+					time.AfterFunc(50*time.Millisecond, func() { _ = l.Close(context.Background()) })
+				}
+				done := make(chan error, 1)
+				go func() { done <- l.RemoveStale(ctx, otherPod, tc.fresh) }()
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Fatal("RemoveStale succeeded without the own label")
+					}
+				case <-time.After(waitTimeout):
+					t.Fatal("RemoveStale did not give up")
+				}
+				if !labelled(t, client, otherPod) {
+					t.Fatal("the label of the previous leader went although this replica never served")
+				}
+			})
 		}
 	})
 }
@@ -773,10 +868,27 @@ func TestStandbyReadyLeaderIsNoStandby(t *testing.T) {
 }
 
 // The handover as the gateway does it: the new leader takes over the expired
-// lease of a frozen leader, labels its own pod and removes the label of the
-// frozen one; at shutdown it removes its label before it releases the lease.
+// lease of a frozen leader, labels its own pod once it serves and only then
+// removes the label of the frozen one; at shutdown it removes its label
+// before it releases the lease.
 func TestLabelHandover(t *testing.T) {
 	client := fake.NewSimpleClientset(gatewayPod(testPod, false), gatewayPod(otherPod, true))
+	// The order of the label patches: the new leader labels its pod before
+	// the old leader's label goes, so that the Service always has a pod to
+	// route to.
+	var mu sync.Mutex
+	var patches []string
+	client.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		p := a.(k8stesting.PatchAction)
+		action := "remove"
+		if strings.Contains(string(p.GetPatch()), leaderLabelValue) {
+			action = "set"
+		}
+		mu.Lock()
+		patches = append(patches, action+" "+p.GetName())
+		mu.Unlock()
+		return false, nil, nil
+	})
 	// otherPod led and froze: its lease expired, its label is still there.
 	holderID := otherPod
 	d := int32(1)
@@ -808,11 +920,21 @@ func TestLabelHandover(t *testing.T) {
 		defer wg.Done()
 		_ = l.RemoveStale(lctx, e.Displaced(), e.Fresh)
 	}()
+	time.Sleep(100 * time.Millisecond) // the new leader does not serve yet (its engine registry syncs)
+	if !labelled(t, client, otherPod) {
+		t.Fatal("the old leader's label went before the new leader serves")
+	}
 	serving.Store(true) // synced
 	l.Kick()
 	waitFor(t, "the new leader's label", func() bool { return labelled(t, client, testPod) })
 	waitFor(t, "the old leader's label to go", func() bool { return !labelled(t, client, otherPod) })
 	wg.Wait()
+	mu.Lock()
+	order := strings.Join(patches, ", ")
+	mu.Unlock()
+	if set, remove := strings.Index(order, "set "+testPod), strings.Index(order, "remove "+otherPod); set < 0 || remove < set {
+		t.Fatalf("label patches %q: want the new leader's label set before the old leader's goes", order)
+	}
 
 	// Shutdown: label first, then the lease.
 	serving.Store(false)

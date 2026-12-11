@@ -7,13 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"quackmux/internal/config"
 )
 
-// budgetSeconds is the shutdown budget of a configuration (handover,
-// deregistration delay and drain, config.ShutdownBudget) in whole seconds,
-// rounded down.
+// budgetSeconds is the shutdown budget of a configuration (handover, label
+// removal, deregistration delay and drain, config.ShutdownBudget) in whole
+// seconds, rounded down.
 func budgetSeconds(cfg *config.Config) int64 {
 	return int64(math.Floor(cfg.ShutdownBudget().Seconds()))
 }
@@ -49,7 +50,9 @@ func checkGracePeriods(t *testing.T, chart, kustomized []object) {
 // shutdownCases are configurations with different shutdown budgets, as
 // arguments of helm template. The shipped configurations set
 // server.drainTimeout; null removes it (and the other settings) so that the
-// gateway's defaults and the deprecated server.shutdownTimeout apply.
+// gateway's defaults apply. The deprecated server.shutdownTimeout applies
+// without that: the chart drops the shipped drainTimeout when the values set
+// server.shutdownTimeout but not server.drainTimeout.
 type shutdownCase struct {
 	name string
 	args []string
@@ -68,33 +71,40 @@ var shutdownCases = []shutdownCase{
 	{"base, default drainTimeout", []string{"--set-json", `config.server.drainTimeout=null`}},
 	{"base, shutdownTimeout alias", []string{"--set-json", `config.server.drainTimeout=null`, "--set-json", `config.server.shutdownTimeout="45s"`}},
 	{"base, both", []string{"--set-json", `config.server.drainTimeout="1m"`, "--set-json", `config.server.shutdownTimeout="45s"`}},
+	// Values of charts up to 0.2.x, which knew only server.shutdownTimeout.
+	{"base, shutdownTimeout only", []string{"--set-json", `config.server.shutdownTimeout="120s"`}},
+	{"base, shutdownTimeout null", []string{"--set-json", `config.server.shutdownTimeout=null`}},
 	{"ha", []string{"--set", "ha.enabled=true"}},
 	{"ha, drainTimeout 1m", []string{"--set", "ha.enabled=true", "--set-json", `config.server.drainTimeout="1m"`}},
-	// The sum is exact: 10.5 + 0.7 + 30.9 = 42.1s, not 10 + 0 + 30.
+	// The sum is exact: 10.5 + 2 + 0.7 + 30.9 = 44.1s, not 10 + 2 + 0 + 30.
 	{"ha, fractions", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.handoverTimeout="10.5s"`,
 		"--set-json", `config.ha.deregistrationDelay=0.7`, "--set-json", `config.server.drainTimeout="30.9s"`}},
 	{"ha, gateway defaults", []string{"--set", "ha.enabled=true", "--set-json", `config.server.drainTimeout=null`,
 		"--set-json", `config.ha.handoverTimeout=null`, "--set-json", `config.ha.deregistrationDelay=null`}},
 	{"ha, shutdownTimeout alias", []string{"--set", "ha.enabled=true", "--set-json", `config.server.drainTimeout=null`,
 		"--set-json", `config.server.shutdownTimeout="2m"`}},
+	{"ha, shutdownTimeout only", []string{"--set", "ha.enabled=true", "--set-json", `config.server.shutdownTimeout="1m"`}},
 	{"ha, no delay", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.deregistrationDelay="0s"`}},
 }
 
 // TestChartGracePeriod checks terminationGracePeriodSeconds: by default the
 // chart computes it from the configuration, the shutdown budget
-// (ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout with
-// ha.enabled, server.drainTimeout without) plus 15s, and it refuses an
+// (ha.handoverTimeout + 2s for the label removal + ha.deregistrationDelay +
+// server.drainTimeout with ha.enabled, server.drainTimeout without) plus 15s,
+// and it refuses an
 // explicit value that is not greater than the budget: the kubelet would kill
 // the gateway before it answers the requests it has read (shortly before
 // the end of the drain), and a client may send a query again. The chart
 // reads the durations like the gateway: every case is checked against
 // config.Parse.
 func TestChartGracePeriod(t *testing.T) {
-	want := map[string]int64{"base": 45, "ha": 578, "ha, fractions": 57, "ha, gateway defaults": 578, "base, drainTimeout 44.5": 59}
+	want := map[string]int64{"base": 45, "ha": 580, "ha, fractions": 59, "ha, gateway defaults": 580, "base, drainTimeout 44.5": 59,
+		"base, shutdownTimeout only": 135, "base, shutdownTimeout null": 45, "ha, shutdownTimeout only": 100}
 	for _, tc := range shutdownCases {
 		t.Run(tc.name, func(t *testing.T) {
 			objs := render(t, "quackmux", tc.args...)
-			budget := budgetSeconds(validateConfig(t, configText(t, objs)))
+			cfg := validateConfig(t, configText(t, objs))
+			budget := budgetSeconds(cfg)
 			got := gracePeriod(t, objs)
 			if got != budget+15 {
 				t.Errorf("computed terminationGracePeriodSeconds %d, want the shutdown budget %ds plus 15", got, budget)
@@ -109,7 +119,10 @@ func TestChartGracePeriod(t *testing.T) {
 			_, err := helmTemplate(t, "quackmux", append(tc.args, "--set", fmt.Sprintf("terminationGracePeriodSeconds=%d", budget))...)
 			sum := "server.drainTimeout of the configuration"
 			if strings.HasPrefix(tc.name, "ha") {
-				sum = "ha.handoverTimeout + ha.deregistrationDelay + server.drainTimeout of the configuration"
+				sum = "ha.handoverTimeout + 2s + ha.deregistrationDelay + server.drainTimeout of the configuration"
+			}
+			if want := cfg.ShutdownBudgetSum() + " of the configuration"; sum != want {
+				t.Errorf("the test expects %q, the gateway names the sum %q", sum, want)
 			}
 			if err == nil || !strings.Contains(err.Error(), "must be greater than "+sum) {
 				t.Errorf("budget %ds: want a refusal of terminationGracePeriodSeconds %d naming %q, got %v", budget, budget, sum, err)
@@ -164,8 +177,9 @@ func TestChartNotesWarnAboutTheAutoscalerCap(t *testing.T) {
 	cases := append([]shutdownCase{
 		{"base, at the cap", []string{"--set-json", `config.server.drainTimeout="590s"`}},
 		{"base, above the cap", []string{"--set-json", `config.server.drainTimeout="590.5s"`}},
-		{"ha, at the cap", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.deregistrationDelay="30s"`}},
-		{"ha, above the cap", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.deregistrationDelay="31s"`}},
+		// 20s + 2s + 28s + 9m + 10s = 600s.
+		{"ha, at the cap", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.deregistrationDelay="28s"`}},
+		{"ha, above the cap", []string{"--set", "ha.enabled=true", "--set-json", `config.ha.deregistrationDelay="29s"`}},
 		{"long grace period alone", []string{"--set", "terminationGracePeriodSeconds=900"}},
 	}, shutdownCases...)
 	// Whether validate warns, for the cases where it matters.
@@ -184,6 +198,43 @@ func TestChartNotesWarnAboutTheAutoscalerCap(t *testing.T) {
 			}
 			if w, ok := want[tc.name]; ok && validateWarns != w {
 				t.Errorf("quackmux validate warns about the cap: %v, want %v", validateWarns, w)
+			}
+		})
+	}
+}
+
+// TestChartShutdownTimeoutAlias: values that set only the deprecated
+// config.server.shutdownTimeout, as charts up to 0.2.x documented, get it
+// applied: the chart drops the server.drainTimeout of the shipped
+// configuration, which would otherwise win. With config.server.drainTimeout
+// set too, that one applies, as in the gateway.
+func TestChartShutdownTimeoutAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		drain      time.Duration
+		deprecated bool // the warning that server.shutdownTimeout is deprecated (in use), else none about it
+		ignored    bool // the warning that server.shutdownTimeout is ignored
+	}{
+		{"base", []string{"--set-json", `config.server.shutdownTimeout="120s"`}, 2 * time.Minute, true, false},
+		{"ha", []string{"--set", "ha.enabled=true", "--set-json", `config.server.shutdownTimeout="1m"`}, time.Minute, true, false},
+		{"both", []string{"--set-json", `config.server.drainTimeout="1m"`, "--set-json", `config.server.shutdownTimeout="45s"`},
+			time.Minute, false, true},
+		{"null", []string{"--set-json", `config.server.shutdownTimeout=null`}, 30 * time.Second, false, false},
+		{"neither", nil, 30 * time.Second, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := configText(t, render(t, "quackmux", tc.args...))
+			cfg := validateConfig(t, text)
+			if got := cfg.Server.DrainTimeout.Duration; got != tc.drain {
+				t.Errorf("the gateway drains for %s, want %s:\n%s", got, tc.drain, text)
+			}
+			w := strings.Join(cfg.Warnings(), "\n")
+			if got := strings.Contains(w, "server.shutdownTimeout") && strings.Contains(w, "is deprecated"); got != tc.deprecated {
+				t.Errorf("deprecation warning %v, want %v: %q", got, tc.deprecated, w)
+			}
+			if got := strings.Contains(w, "server.shutdownTimeout") && strings.Contains(w, "is ignored"); got != tc.ignored {
+				t.Errorf("warning that server.shutdownTimeout is ignored %v, want %v: %q", got, tc.ignored, w)
 			}
 		})
 	}

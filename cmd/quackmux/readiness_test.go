@@ -92,3 +92,53 @@ func TestReadiness(t *testing.T) {
 		})
 	}
 }
+
+// Only an orderly shutdown (a signal) of a leader that serves holds on to
+// its label and readiness. A leader that lost its lease, one that steps
+// down, or one that ends with a fatal error stays not ready ("shutting
+// down") while it exits.
+func TestReadinessHoldsOn(t *testing.T) {
+	follower := &fakeLeadership{}
+	leader := &fakeLeadership{fresh: true}
+	stale := &fakeLeadership{steppingDown: true}
+	for _, tc := range []struct {
+		name    string
+		s       state
+		orderly bool
+		holds   bool
+	}{
+		{name: "leader serving, signal", s: state{ha: leader, leading: true, started: true, synced: true}, orderly: true, holds: true},
+		{name: "leader serving, fatal error", s: state{ha: leader, leading: true, started: true, synced: true}},
+		// "lost leadership": the term ended before the error was sent.
+		{name: "lost lease", s: state{ha: follower, started: true, synced: true}},
+		{name: "lost lease, signal at the same time", s: state{ha: follower, started: true, synced: true}, orderly: true},
+		{name: "stepping down, signal", s: state{ha: stale, leading: true, started: true, synced: true}, orderly: true},
+		{name: "leader starting up, signal", s: state{ha: leader, leading: true}, orderly: true},
+		{name: "follower, signal", s: state{ha: follower}, orderly: true},
+		{name: "without leader election", s: state{started: true, synced: true}, orderly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked bool
+			r := tc.s.readiness(t, &asked)
+			holds := r.holdsOn(tc.orderly)
+			if holds != tc.holds {
+				t.Fatalf("holdsOn(%v) = %v, want %v", tc.orderly, holds, tc.holds)
+			}
+			// What the shutdown does next (cmdServe).
+			if holds {
+				r.holding.Store(true)
+			}
+			r.stopping.Store(true)
+			wantReady, wantWhy := false, "shutting down"
+			if tc.holds {
+				wantReady, wantWhy = true, ""
+			}
+			if ok, why := r.ready(); ok != wantReady || why != wantWhy {
+				t.Errorf("ready while it shuts down = %v %q, want %v %q", ok, why, wantReady, wantWhy)
+			}
+			if r.holdsOn(tc.orderly) {
+				t.Error("holdsOn once stopping is set")
+			}
+		})
+	}
+}
