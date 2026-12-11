@@ -54,6 +54,7 @@ func (c *Config) Warnings() []string {
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
 			warnings = append(warnings, sizingWarnings(name, c.Profiles[name])...)
+			warnings = append(warnings, extensionWarnings(name, c.Profiles[name])...)
 		}
 	}
 	for _, name := range names {

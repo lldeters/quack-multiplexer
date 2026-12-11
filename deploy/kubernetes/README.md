@@ -575,6 +575,78 @@ Chart beim Rendern ab (`profiles.large extends l, which the configuration does n
 `config.profiles.large: null` dazu geht es. Ebenso `s` nur zusammen mit `default`; `defaults.profile` muss dann
 auf eine verbliebene Größe zeigen. Mit Kustomize lehnt `quackmux validate` die Datei ab.
 
+## Eigene Profile mit Setup-SQL
+
+Ein Profil ist die Vorlage für Engines: Größe, Image, Rechte und das SQL, das jede neue Engine ausführt, bevor sich
+der erste Client verbindet. Clients wählen es mit `profile=<name>` im Token
+([Optionen](#share-levels-und-optionen)). Was das SQL anlegt, sehen alle Sessions der Engine: Secrets,
+angehängte Datenbanken und Kataloge, Makros, Views und globale Einstellungen (`SET GLOBAL`). Eigene Profile stehen
+neben den Größen in `config.yaml` oder in den Helm-Werten; das Repository liefert keine, weil sie von Ihren
+Datenquellen und Rechten abhängen.
+
+Vorlage (alle Werte in spitzen Klammern sind Platzhalter):
+
+```yaml
+profiles:
+  <name>:
+    extends: m                          # Größe, Ressourcen und Settings von m erben (Engine-Größen)
+    description: "<wofür das Profil da ist>"
+    image: <registry>/duckdb-engine:<duckdb>-<variante>   # nur, wenn das SQL Extensions außer quack/httpfs braucht
+    serviceAccountName: <service-account>                  # Cloud-Rechte der Engine (IRSA, Workload Identity …)
+    env:
+      - {name: <VARIABLE>, value: "<wert>"}
+      - name: <GEHEIMNIS>
+        valueFrom:
+          secretKeyRef: {name: <kubernetes-secret>, key: <schlüssel>}
+    allowedGroups: [<gruppe>]           # wer das Profil wählen darf (oder allowedUsers)
+    allowedShareLevels: [USER, CONNECTION]
+    settings:
+      <duckdb_setting>: "<wert>"        # wird zu SET <duckdb_setting> = '<wert>';
+    initSQL: |
+      -- läuft vor quack_serve; der erste Fehler bricht den Start ab
+      CREATE OR REPLACE SECRET <secret> (TYPE <typ>, <optionen>);
+      ATTACH IF NOT EXISTS '<ziel>' AS <alias> (TYPE <typ>, <optionen>);
+    postStartSQL: |
+      -- optional, läuft nach quack_serve, z. B. die Härtung geteilter Engines
+```
+
+Mit Helm dasselbe unter `config.profiles.<name>` in der eigenen Werte-Datei. Zugangsdaten gehören nicht als Klartext
+ins SQL: Besser ist eine Cloud-Identität über den ServiceAccount (`PROVIDER credential_chain`), sonst ein
+Kubernetes-Secret als Umgebungsvariable, die das `initSQL` mit `getenv('<GEHEIMNIS>')` liest. Ungehärtet kann
+jede Session dieselben Variablen lesen; wie man das verhindert, steht unter
+[Härtung geteilter Engines](#härtung-geteilter-engines).
+
+Ablauf:
+
+1. **Image:** Das Default-Image enthält nur `quack` und `httpfs` (dazu, was DuckDB fest eingebaut hat: `parquet`,
+   `json`, `icu`), und Engines installieren zur Laufzeit nichts. Braucht das SQL mehr (`iceberg` und `avro`, `aws`
+   für `credential_chain`, `ducklake`, `postgres_scanner` …), ein eigenes Image bauen
+   ([Weitere Extensions](../../images/engine/README.md#weitere-extensions)) und unter `image` eintragen.
+2. **Prüfen:** `quackmux validate -config <datei>` lehnt unbekannte Felder ab, rendert jedes Profil als Pod und
+   warnt unter anderem, wenn das SQL Extensions braucht, die das Default-Image nicht hat, bei Iceberg-Katalogen ohne
+   `TABLE_RESOLUTION 'eager'` und bei `credential_chain` zusammen mit der Härtung. Das SQL selbst führt `validate`
+   nicht aus; das geschieht erst beim Start einer Engine.
+3. **Ausrollen** wie jede Konfigurationsänderung ([Konfiguration ändern](#konfiguration-ändern)). Ändert sich ein
+   bestehendes Profil, laufen dessen Engines aus; neue Sessions bekommen Engines mit dem neuen SQL.
+4. **Verbinden:**
+
+   ```sql
+   CREATE SECRET (TYPE quack, TOKEN '<token>?profile=<name>', SCOPE 'quack:<host>:<port>');
+   ATTACH 'quack:<host>:<port>' AS <name>;
+   SELECT * FROM <name>.<alias>.<schema>.<tabelle> LIMIT 10;
+   ```
+
+   Hat das Profil [`sizing`](#größe-frei-wählen-sizing), wählt der Client die Größe dazu, z. B.
+   `?profile=<name>&memory=24Gi`.
+5. **Wenn die Engine nicht startet,** meldet der Client
+   `could not provide an engine: engine failed: engine <pod>: … the init SQL failed …`. Die Meldung nennt den
+   gescheiterten Schritt, DuckDBs Fehler steht im Log des Pods (`kubectl -n quackmux logs <pod>`), der
+   `engine.failedRetention` lang (Standard 10 Minuten) stehen bleibt ([Fehlersuche](#fehlersuche)).
+
+Ein ausführliches Beispiel mit AWS Glue, IRSA und Iceberg steht unter
+[Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken), eines für einen anderen REST-Katalog mit
+Client-Secret unter [Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog).
+
 ## Admin-API
 
 Port 9495, Bearer-Token aus dem Secret `quackmux-admin-token`; `/healthz`, `/readyz` und `/metrics` brauchen
@@ -2054,6 +2126,7 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | `Binder Error: Failed to bind remote table … while attaching quack catalog "…": Catalog Error: Type with name UNKNOWN does not exist!` | Auf der Engine hängt ein Iceberg-Katalog, und DuckDB listet die genannte Tabelle mit einer Platzhalterspalte (`SQL: CREATE TABLE …(__ UNKNOWN)`). **Lazy angehängt** (von einer Session oder im `initSQL` ohne `TABLE_RESOLUTION 'eager'`; `quackmux validate` warnt beim `initSQL`): `DETACH` und erneutes `ATTACH` helfen nicht, solange die Engine ihn hat: Engine beenden (`DELETE /api/v1/engines/{id}`) oder `engine.idleTimeout` abwarten. Dauerhaft: [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle). **Eager im `initSQL`:** Die Tabelle lässt sich nicht laden (keine Iceberg-Tabelle, etwa CUR-Tabellen in Glue, oder kein Recht); die Identität des Profils einschränken: [Kataloge pro Profil einschränken](#kataloge-pro-profil-einschränken). |
 | Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |
 | Gehärtete Engine: `Permission Error: Cannot access "https://…/v1/namespaces" - file system operations are disabled by configuration` | Die URL des Iceberg-REST-Katalogs fehlt in `allowed_directories` ([Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog)). |
+| `quackmux: could not provide an engine: engine failed: engine quack-…: engine container terminated: Error (exit code 1): the init SQL failed (DuckDB exit status 1); DuckDB's error is in the engine log` | Der Start der Engine ist gescheitert, und die Meldung nennt den Schritt: `the init SQL` (`settings`, `initSQL`, `initSQLFile` des Profils), `the post-start SQL` (`postStartSQL`), `starting the Quack server` oder `opening the database or loading the quack extension` (`database`, Image). DuckDBs eigene Fehlermeldung steht nur im Log der Engine, weil sie das SQL zitieren kann: `kubectl -n quackmux logs <engine-pod>` (der Name steht in der Meldung und im Gateway-Log `engine failed`). Der Pod bleibt `engine.failedRetention` lang stehen (Standard 10 Minuten). Häufige Gründe: eine Extension, die das Image nicht enthält (`Extension "…" not found`, [Weitere Extensions](../../images/engine/README.md#weitere-extensions)), fehlende Rechte oder Credentials (Zeilen unten), ein Tippfehler im SQL. Das nächste `ATTACH` startet eine neue Engine und scheitert genauso, bis das Profil korrigiert ist. |
 | Engine startet nicht, Log: ``Invalid Configuration Error: Secret Validation Failure: during `generate` using the following: … Credential Chain: 'web_identity'`` oder `Chain value 'container' requires container credentials to be available …` | `CREATE SECRET … PROVIDER credential_chain` im `initSQL` bekommt keine Credentials. IRSA: Annotation `eks.amazonaws.com/role-arn` am ServiceAccount des Profils (`serviceAccountName`), Vertrauensrichtlinie der Rolle, `AWS_REGION` im Pod, Egress zu `sts.<region>.amazonaws.com:443`. Pod Identity: Zuordnung zum ServiceAccount, Agent unter `169.254.170.23:80` erreichbar. |
 | Engine gehärtet; Glue- oder S3-Zugriffe gehen anfangs und scheitern nach etwa einer Stunde mit 403 | Das `initSQL` nutzt `PROVIDER credential_chain`, und die Härtung (`enable_external_access = false`) verhindert, dass DuckDB die abgelaufenen Credentials erneuert (`quackmux validate` warnt). Profil nicht härten ([Stolpersteine](#stolpersteine)). |
 | `Permission Error: The credential_chain provider cannot be used when external access is disabled (enable_external_access)` | Ein `CREATE SECRET … PROVIDER credential_chain` lief nach `SET enable_external_access = false`, etwa im `postStartSQL` hinter der Härtung oder in einer Session einer gehärteten Engine. Das Secret gehört ins `initSQL`, und das Profil sollte nicht gehärtet sein, sonst scheitern Zugriffe, sobald die Credentials ablaufen ([Stolpersteine](#stolpersteine)). |

@@ -75,6 +75,10 @@ und CPU auch selbst, z. B. `TOKEN 'mein-token?memory=12Gi&cpu=3'`: Das Profil sk
 Verhältnissen (`memory_limit`, Auslagerung, `threads`), innerhalb der Grenzen, die der Betreiber setzt
 ([Größe frei wählen](deploy/kubernetes/README.md#größe-frei-wählen-sizing)).
 
+Eigene Profile bringen neben der Größe eigenes Setup-SQL mit: Secrets, angehängte Kataloge und Datenbanken,
+Einstellungen, die jede Engine des Profils vor der ersten Session ausführt; Clients wählen sie mit
+`profile=<name>`. Vorlage und Ablauf: [Eigene Profile mit Setup-SQL](deploy/kubernetes/README.md#eigene-profile-mit-setup-sql).
+
 ## Session-Management
 
 | Mechanismus | Default | Wirkung |

@@ -521,7 +521,8 @@ func (m *Manager) setFailedLocked(e *engine, now time.Time, msg string) {
 	if msg != "" {
 		e.Message = msg
 	}
-	m.log.Warn("engine failed", "engine", e.ID, "key", e.Key.String(), "message", e.Message)
+	m.log.Warn("engine failed", "engine", e.ID, "key", e.Key.String(), "message", e.Message,
+		"kept_for", m.cfg.Engine.FailedRetention.Duration)
 }
 
 func (m *Manager) removeLocked(e *engine) {
@@ -1013,7 +1014,9 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 	if msg == "" {
 		msg = string(e.State)
 	}
-	return nil, fmt.Errorf("%w: %s", ErrEngineFailed, msg)
+	// The engine's name leads operators to its log (kubectl logs), which a
+	// failed engine keeps for engine.failedRetention.
+	return nil, fmt.Errorf("%w: engine %s: %s", ErrEngineFailed, e.ID, msg)
 }
 
 func (m *Manager) release(id string) {

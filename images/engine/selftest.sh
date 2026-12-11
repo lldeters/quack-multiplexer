@@ -22,6 +22,9 @@
 # must keep serving while the file is missing, empty, garbage or renewed, stop
 # itself gracefully (status 0, not killed by a TERM that follows) once the
 # deadline has passed, and not start at all when it passed before the start.
+# Finally, engines whose start must fail (a database that cannot be opened,
+# an error in the init SQL and in the post-start SQL) must exit with a
+# non-zero status and name the failed stage without quoting the SQL.
 #
 # The image build runs it (build argument ENGINE_SELFTEST=true). It also works
 # in derived images:
@@ -370,4 +373,45 @@ if ((rc != 0)) || ! grep -q 'gateway deadline passed at' "$dir/$name-init.log" |
 	fail "scenario '$name': an engine whose deadline passed during the init SQL did not stop with status 0 (status $rc)"
 fi
 say "scenario '$name': a deadline that passes during the init SQL stops the engine with status 0"
+
+# expect_start_failure NAME STAGE [VAR=VALUE...] starts an engine that must
+# not get ready: it must exit with a non-zero status, name STAGE as the failed
+# stage of the start, and never report that it serves. The SQL marker
+# "selftest-sql-text" stands for SQL that must not show up in the entrypoint's
+# own message (DuckDB's error may quote it in the lines above).
+expect_start_failure() {
+	local name=$1 stage=$2 out rc=0
+	shift 2
+	out=$dir/$name.log
+	say "scenario '$name': starting an engine whose start fails"
+	env "$@" timeout "$timeout" "$entrypoint" >"$out" 2>&1 || rc=$?
+	show_log "$out"
+	if ((rc == 0 || rc == 124)); then
+		fail "scenario '$name': the engine did not fail its start (status $rc)"
+	fi
+	if grep -q 'serving on quack:' "$out"; then
+		fail "scenario '$name': the engine reported that it serves"
+	fi
+	if ! grep -q "before the engine was ready: $stage failed;" "$out"; then
+		fail "scenario '$name': the message does not name $stage as the failed stage"
+	fi
+	if grep 'before the engine was ready' "$out" | grep -q selftest-sql-text; then
+		fail "scenario '$name': the entrypoint's message quotes the SQL"
+	fi
+	if grep -qF -f "$dir/token" "$out"; then
+		fail "scenario '$name': the token appeared in the output"
+	fi
+	say "scenario '$name': failed with status $rc and named $stage"
+}
+
+expect_start_failure broken-database "opening the database or loading the quack extension" \
+	QUACKMUX_PORT=19499 \
+	QUACKMUX_DATABASE="$dir/no-such-directory/engine.duckdb"
+expect_start_failure broken-init "the init SQL" \
+	QUACKMUX_PORT=19499 \
+	QUACKMUX_INIT_SQL="CREATE TABLE selftest_ok AS SELECT 1 AS x;
+SELECT 'selftest-sql-text' FROM selftest_no_such_table;"
+expect_start_failure broken-post-start "the post-start SQL" \
+	QUACKMUX_PORT=19499 \
+	QUACKMUX_POST_START_SQL="SELECT 'selftest-sql-text' FROM selftest_no_such_table;"
 say "OK"

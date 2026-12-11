@@ -83,7 +83,14 @@ Basis ist `debian:bookworm-slim`; das offizielle `duckdb/duckdb`-Image ist distr
    Entrypoint loggt dann `quackmux-engine: serving on quack:0.0.0.0:9494 over plain HTTP (…)`, mit Post-Start-SQL
    davor `quackmux-engine: ran the post-start SQL`, und löscht das Verzeichnis. Die FIFO bleibt über fd 3 offen.
 6. Beendet sich DuckDB vorher, etwa wegen eines Fehlers im Init- oder Post-Start-SQL, meldet der Entrypoint das und
-   endet mit dem Exit-Code von DuckDB, mindestens aber mit 1.
+   endet mit dem Exit-Code von DuckDB, mindestens aber mit 1. Dabei nennt er den Schritt, der gescheitert ist, z. B.
+   `quackmux-engine: DuckDB exited with status 1 before the engine was ready: the init SQL failed; see the DuckDB
+   messages above`. Die Schritte sind „opening the database or loading the quack extension“, „the init SQL“,
+   „starting the Quack server“ und „the post-start SQL“. Dafür legt das Bootstrap-Skript vor jedem Schritt eine
+   Datei im privaten Verzeichnis an (`.output <Verzeichnis>/stage-…`, oben weggelassen). Dieselbe Meldung, kürzer,
+   schreibt der Entrypoint nach `/dev/termination-log`, wenn es die Datei gibt (unter Kubernetes); das Gateway zeigt
+   sie beim gescheiterten Engine-Pod an. Die Fehlermeldung von DuckDB steht nur im Log der Engine, denn sie kann das
+   SQL zitieren, und darin stehen womöglich Zugangsdaten.
 
 Warum eine FIFO: Die DuckDB-CLI beendet sich beim EOF auf stdin, und Kubernetes liefert ohne `stdin: true` sofort EOF.
 `duckdb -serve` ist kein Daemon-Modus und kann nicht an `0.0.0.0` binden. Über die FIFO landen keine Statements in den
@@ -197,7 +204,9 @@ Der Build-Kontext ist `images/engine`. Beim Bauen lädt Docker das Release von G
 Datenbankdatei, zwei gehärtete Engines mit den Fällen des Autorisierungs-Makros (`quackmux_authorize` und
 `quackmux_authorize_listing`) und eine Engine mit Gateway-Deadline: Sie läuft ohne, mit leerer und mit verlängerter
 Deadline weiter, stoppt sich sauber, sobald die Deadline vorbei ist, und startet gar nicht, wenn sie schon beim Start
-vorbei ist. Schlägt der Test fehl, bricht der Build mit dem Log der Engine ab.
+vorbei ist. Zuletzt starten Engines, die scheitern müssen (Datenbank nicht zu öffnen, Fehler im Init- und im
+Post-Start-SQL): Sie enden mit einem Exit-Code ungleich 0 und nennen den gescheiterten Schritt, ohne das SQL zu
+zitieren. Schlägt der Test fehl, bricht der Build mit dem Log der Engine ab.
 
 | Build-Argument | Default | Bedeutung |
 |---|---|---|
