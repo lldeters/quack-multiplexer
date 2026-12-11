@@ -38,6 +38,11 @@ server:
   (`kubectl -n quackmux rollout restart deployment/quackmux`), dann aber sofort für alle Clients.
 * Mit `overlays/ha` mounten alle Replikas dasselbe Secret. Nach einem Wechsel alle neu starten; bis dahin antwortet
   je nach Leader das alte oder das neue Zertifikat.
+* Mit HA leiten die Replikas Requests per HTTPS an die Pod-IP des Leaders weiter. Sie prüfen dabei weder CA noch
+  Hostnamen, sondern verlangen, dass die Gegenseite dasselbe Zertifikat ausliefert wie sie selbst: das beim Start
+  geladene oder das, das gerade in ihrer Zertifikatsdatei steht. Beim Neustart nach einem Wechsel übergibt der
+  alte Leader deshalb nur ohne Fehler, wenn das Kubelet das Secret in seinem Pod schon aktualisiert hat (etwa eine
+  Minute, mit `subPath` nie): den Neustart erst danach auslösen.
 * Kubernetes: Secret und Volume-Patch stehen in [deploy/kubernetes/README.md](../deploy/kubernetes/README.md#von-außen-l4-load-balancer).
   Terminiert stattdessen ein L4-Load-Balancer TLS, sehen die Clients sein Zertifikat; ein Pin gilt dann diesem.
 
@@ -144,7 +149,8 @@ Ein Pin schaltet HTTPS ein. Steht er im `ATTACH` oder in einem dort mit `SECRET`
   Client-Prozess httpfs geladen ist (etwa für S3, durch `LOAD httpfs` oder eine httpfs-Einstellung), sonst 300 s.
   Lange warten aber gerade die Quack-Requests: das `ATTACH`, während das Gateway eine Engine startet
   (`CONNECTION` ohne Warm-Pool, die erste Session eines Engine-Schlüssels; bis `engine.startupTimeout`), und eine
-  Query, bis die Engine die ersten oder nächsten Zeilen hat (eine Aggregation liefert erst am Ende). Dauert es
+  Query, bis die Engine die ersten oder nächsten Zeilen hat (eine Aggregation liefert erst am Ende). Mit HA kann
+  ein Leader-Wechsel bis zu `ha.handoverTimeout` (20 s) dazukommen, solange die Replika den Request hält. Dauert es
   länger, meldet der Client `Failed to read connection error for HTTP POST to 'https://…/quack'`. Ohne Pinning
   wartet er bis zu 24 h.
   * Bei einer Query scheitert nur sie; die Session bleibt nutzbar.

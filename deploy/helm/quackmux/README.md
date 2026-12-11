@@ -258,10 +258,15 @@ Replikas sind ready, Quack-Traffic bekommt nur der Leader. Verhalten bei Überga
 Node-Wartung: [Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha). Für die Produktion ist
 das der empfohlene Weg: Nur mit HA lässt sich das Gateway ohne Unterbrechung ersetzen.
 
-* **Drain:** Ein Leader, der herunterfährt, übergibt an einen Nachfolger und lässt seine laufenden Requests danach
-  bis zu `server.drainTimeout` auslaufen (mit HA Default 9 min). Die Grace-Period berechnet das Chart daraus
-  (`terminationGracePeriodSeconds`, siehe [Werte](#werte)); wer `config.server.drainTimeout`,
-  `config.ha.handoverTimeout` oder `config.ha.deregistrationDelay` ändert, braucht sonst nichts anzupassen.
+* **Übergabe und Drain:** Ein Leader, der herunterfährt, gibt die Lease frei, bleibt aber Endpunkt des Services
+  und hält neue Requests an, bis ein Nachfolger bedient (höchstens `ha.handoverTimeout`, Default 20 s); dann
+  leitet er sie an ihn weiter, entfernt sein Label, leitet noch `ha.deregistrationDelay` (3 s) lang weiter und
+  lässt seine laufenden Requests danach bis zu `server.drainTimeout` auslaufen (mit HA Default 9 min). Clients
+  merken nur eine kurze Verzögerung; das setzt kube-proxy ab Kubernetes 1.28 voraus (die verlangte 1.30 deckt das
+  ab). Die Grace-Period berechnet das Chart aus diesen drei Werten (`terminationGracePeriodSeconds`, siehe
+  [Werte](#werte)); wer `config.server.drainTimeout`, `config.ha.handoverTimeout` oder
+  `config.ha.deregistrationDelay` ändert, braucht sonst nichts anzupassen. Die Replikas leiten über die Pod-IP auf
+  dem Quack-Port weiter; eine eigene NetworkPolicy (`networkPolicy.enabled=false`) muss das zulassen.
 
 * **Umstieg eines laufenden Releases:** zuerst das einzelne Gateway stoppen und warten, bis sein Pod weg ist,
   damit nie ein Gateway ohne Leader-Election neben einem Leader läuft. `helm install` und `helm upgrade` prüfen
@@ -300,10 +305,16 @@ Default des (neuen) Charts; ganz ohne `-f` und `--set` übernimmt `helm upgrade`
 geänderte Defaults kommen so nie an, und ein Schlüssel, den das neue Chart nicht mehr kennt, scheitert am Schema.
 Wer auf den letzten Werten aufbauen will, nimmt `--reset-then-reuse-values` (Helm 3.14 und neuer, Helm 4).
 
-Charts bis 0.2.x hatten `terminationGracePeriodSeconds: 45` als Default und kannten nur `server.shutdownTimeout`.
+Charts bis 0.2.x hatten `terminationGracePeriodSeconds: 45` als Default und kannten statt `server.drainTimeout` nur
+`server.shutdownTimeout`, `ha.handoverTimeout` gar nicht.
 Einen selbst gesetzten Wert lieber entfernen: Das Chart berechnet ihn jetzt, und mit `ha.enabled` lehnt es einen
 Wert ab, der Übergabe und Drain (Default 9 min) nicht abdeckt. `config.server.shutdownTimeout` gilt weiter, wenn
 `config.server.drainTimeout` fehlt; `quackmux validate` empfiehlt den neuen Namen.
+
+Mit `ha.enabled` übergibt beim ersten Upgrade von 0.2.x noch das alte Gateway, nach seinem Ablauf: Es entfernt sein
+Label, bevor es die Lease freigibt, der Service hat einige Sekunden keinen Endpunkt, und neue Verbindungen
+scheitern in dieser Zeit. Alte Follower antworten `not the leader`, statt weiterzuleiten. Ab dem nächsten Upgrade
+übergibt das Gateway ohne Lücke ([Hochverfügbarkeit](../../kubernetes/README.md#hochverfügbarkeit-overlaysha)).
 
 Ein neues Chart bringt das Gateway-Image seines Releases und dessen Konfiguration mit. Laufende Engines behalten
 ihr Image, bis sie enden; ändert sich ihr Profil, ersetzt das Gateway sie (`engine.replaceOnSpecChange`). Werden

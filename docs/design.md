@@ -486,9 +486,18 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     wenn er bedient: Solange er die Lease verlängert, kann niemand sonst übernehmen; ein Leader, der nicht in den
     Dienst findet (etwa ohne Rechte auf die Engine-Pods), fällt so auf. Ein Pod, der das Label trägt, aber nicht
     bedient, ist nie ready, und der Service routet nur auf bereite Pods: Das Label lenkt, die Readiness sichert
-    ab. Die Readiness des Leaders hängt nie an Label-Patches.
-  * Requests, die trotzdem bei einem Follower ankommen, beantwortet er mit HTTP 200 und `ERROR_RESPONSE`
-    „quackmux: gateway is not ready: not the leader“, ohne den Body zu lesen oder etwas auszuführen.
+    ab. Die einzige Ausnahme ist ein Leader, der übergibt (siehe „Geordnete Übergabe“). Die Readiness des Leaders
+    hängt nie an Label-Patches.
+  * Requests, die trotzdem bei einer Replika ankommen, die nicht bedient (ein Follower, ein Leader, der startet,
+    zurücktritt oder übergibt), führt sie nicht aus. Sie hält sie an, bis eine Replika bedient, höchstens
+    `ha.handoverTimeout`, und leitet sie dann an diese weiter (siehe „Weiterleiten“) oder bedient sie selbst, wenn
+    sie es inzwischen ist. Ein Follower warnt dabei höchstens einmal pro Minute: Jeder Service mit Quack-Traffic
+    sollte das Label auswählen, sonst kostet jeder Request einen zusätzlichen Weg. Bedient binnen
+    `ha.handoverTimeout` keine Replika, bekommt der Request HTTP 200 und `ERROR_RESPONSE` „quackmux: gateway is
+    not ready: <Grund>; no gateway served within ha.handoverTimeout“ (`outcome="held_timeout"`); er lief nicht.
+    Nur ein Request, der schon weitergeleitet wurde, bekommt sofort „quackmux: gateway is not ready: <Grund>“
+    (`not_leader` auf einem Follower, sonst `not_ready`), ohne dass sein Body gelesen wird; die weiterleitende
+    Replika versucht es dann erneut.
   * Übernimmt ein Leader eine abgelaufene Lease, entfernt er das Label vom Pod des vorigen Halters
     (`Elector.Displaced`): Dessen Node kann weg sein, und der Pod gilt dann noch bis zu 50 s als ready
     (`node-monitor-grace-period` des Node-Controllers).
@@ -513,23 +522,101 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   hält: client-go (v0.37) entscheidet beim Freigeben nach dem zuletzt beobachteten Stand und hätte die Lease
   des neuen Leaders geleert. Der Lock-Wrapper schreibt eine Freigabe nur, wenn die gerade gelesene Lease uns
   gehört. Auf dem master von client-go ist das behoben, in den Release-Zweigen bis 1.37 nicht
-  ([Upstream-Bericht](upstream/client-go-leaderelection-release.md)). Dieselbe Frische gilt für den Proxy und das Label: Ohne frische Lease nimmt ein Leader keine Requests
-  an und setzt sein Label nicht (wieder); geprüft wird direkt vor jedem Patch. Ready meldet er sich erst wieder
+  ([Upstream-Bericht](upstream/client-go-leaderelection-release.md)). Dieselbe Frische gilt für den Proxy und das Label: Ohne frische Lease führt ein Leader keine Requests
+  aus (er hält sie an und leitet sie an den neuen Leader weiter) und setzt sein Label nicht (wieder); geprüft wird
+  direkt vor jedem Patch. Ready meldet er sich erst wieder
   nach dem Neustart als Follower (`Elector.SteppingDown`), damit ihn das PodDisruptionBudget nicht als Standby
-  zählt.
-* **Geordnete Übergabe:** Beim Herunterfahren meldet sich der Leader sofort nicht mehr ready, schließt ruhende
-  Keep-Alive-Verbindungen, entfernt sein Label (höchstens 2 s) und gibt die Lease frei. Er wartet auf die
-  Freigabe und lässt erst danach seine laufenden Requests auslaufen. Ein frisch gestarteter Prozess bewirbt sich
-  erst nach `3 × ha.retryPeriod` und ist erst dann ready. So übernimmt ein Follower, der schon wartet; ein
-  Rollout entfernt den alten Leader erst, wenn seine Ersatz-Pods bereit sind. Bis kube-proxy die Regeln erneuert
-  hat (`minSyncPeriod` 1 s), leitet er neue Verbindungen noch zum alten Pod. Der hält seinen Listener deshalb
-  noch `ha.deregistrationDelay` (Default 3 s, `0s` schaltet ab) nach dem Entfernen des Labels offen und
-  beantwortet sie mit einem Fehler; ein beendeter Pod ließe sie bis zum Timeout des Verbindungsaufbaus hängen (in
-  kind gemessen; ein hängender Heartbeat blockiert das `DETACH` des Clients). Die Verzögerung nimmt dem Drain
-  keine Zeit, er beginnt erst danach. `ha.handoverTimeout` (Default 20 s) begrenzt die Übergabe. Er muss unter
-  30 s bleiben: Nach so langer Zeit geben Clients mit `ssl_fingerprint` einen Request auf (`http_timeout`, siehe
-  [research-notes.md](research-notes.md)). `test/e2e/kind/ha.sh` prüft die Verzögerung am Log des alten Leaders
-  (h2, h4).
+  zählt. Ausnahme: Hatte er schon bedient, endet er über die Übergabe unten und ist dabei ready, bis er den neuen
+  Leader bedienen sieht; der bedient dann meist schon, und das dauert nur eine Abfrage der Lease und des Pods.
+* **Geordnete Übergabe (make-before-break):** Ein Leader, der bedient hat, nimmt sich beim Herunterfahren erst
+  aus dem Dienst, wenn ein Nachfolger bedient (`cmd/quackmux/handover.go`):
+  1. *Halten:* Sein Pod behält das Label und bleibt ready. Kubernetes führt den Pod, sobald er beendet wird, in
+     der EndpointSlice als `ready=false, serving=true`; kube-proxy ab Kubernetes 1.28 routet auf solche
+     Endpoints, solange kein Endpoint des Service ready ist (Fallback auf „terminating endpoints“). Clients
+     erreichen ihn also weiter, über den Service und über ihre Keep-Alive-Verbindungen. Er führt nichts Neues
+     aus, sondern hält ihre Requests an (siehe oben) und beantwortet nur `HEARTBEAT` und `DISCONNECT` seiner
+     eigenen Sessions selbst.
+  2. *Lease freigeben:* Sofort, er wartet höchstens `ha.renewDeadline + 1 s` auf die Freigabe. Ein Follower,
+     der schon wartet, bewirbt sich binnen `2,2 × ha.retryPeriod` (Jitter von client-go) und übernimmt. Ein
+     frisch gestarteter Prozess bewirbt sich erst nach `3 × ha.retryPeriod` und ist erst dann ready; ein Rollout
+     entfernt den alten Leader also erst, wenn seine Ersatz-Pods bereit sind.
+  3. *Auf den Nachfolger warten:* Nachfolger ist der Halter der Lease (nicht er selbst), dessen Pod das Label
+     trägt, ready ist, keinen `deletionTimestamp` hat und eine Pod-IP hat (`ha.PeerFinder`, fragt die Lease alle
+     250 ms). Sobald es ihn gibt, leitet der alte Leader die gehaltenen Requests an `<Pod-IP>:<Port von
+     server.listen>` weiter. Gibt es ihn nicht binnen `ha.handoverTimeout` (Default 20 s, gezählt ab dem Beginn
+     des Shutdowns), gibt der alte Leader auf: Er lehnt die gehaltenen Requests ab („…; no gateway served
+     within ha.handoverTimeout“) und loggt „no other gateway serves within ha.handoverTimeout“; bis ein Gateway
+     bedient, bekommen Clients Fehler.
+  4. *Abmelden:* Er schaltet Keep-Alive ab (ruhende Verbindungen schließen sofort, aktive nach ihrer Antwort;
+     ihre Clients verbinden sich über den Service neu, zum Nachfolger), beendet das Halten und entfernt sein
+     Label (höchstens 2 s; misslingt das, nimmt die Readiness-Probe den Pod aus dem Service).
+  5. *Nachlauf:* Bis kube-proxy die Regeln erneuert hat (`minSyncPeriod` 1 s), leitet er neue Verbindungen
+     noch zum alten Pod. Der hält seinen Listener deshalb noch `ha.deregistrationDelay` (Default 3 s, `0s`
+     schaltet ab) nach dem Entfernen des Labels offen und leitet ihre Requests weiter (ohne Nachfolger: lehnt
+     sie mit einem Fehler ab); ein beendeter Pod ließe sie bis zum Timeout des Verbindungsaufbaus hängen (in
+     kind gemessen; ein hängender Heartbeat blockiert das `DETACH` des Clients).
+
+  Erst danach schließt er den Listener, und der Drain beginnt (`server.drainTimeout` zählt ab dann). Ein
+  Follower hält beim Herunterfahren nichts: Er beendet seine Bewerbung und schließt den Listener sofort.
+  Ergebnis: Bei einem Rollout, einer Evakuierung oder einem Löschen des Leader-Pods gibt es keinen Moment, in
+  dem kein Endpoint des Service bedient oder weiterleitet; Clients merken nur eine Verzögerung bis zur Übernahme.
+  Voraussetzung ist der Fallback von kube-proxy (ab 1.28; das Overlay verlangt ohnehin 1.30). Ohne ihn, mit
+  einem Ersatz für kube-proxy, der ihn nicht umsetzt, oder mit einem externen Load Balancer, der den Pod nach
+  eigenen Health-Checks austrägt, fehlt zwischen Schritt 1 und der Übernahme ein bereiter Endpoint, und Clients
+  sehen dort wie bis 0.2.x eine kurze Lücke. `ha.handoverTimeout` muss unter 30 s bleiben: Nach so langer Zeit
+  geben Clients mit `ssl_fingerprint` einen Request auf (`http_timeout`, siehe
+  [research-notes.md](research-notes.md)). `test/e2e/kind/ha.sh` prüft bisher noch die Reihenfolge bis 0.2.x
+  (Label vor Lease) und die Verzögerung am Log des alten Leaders (h2, h4); Halten und Weiterleiten prüfen bisher
+  nur Unit-Tests.
+* **Weiterleiten (Relay):** Eine Replika, die nicht bedient, leitet einen gehaltenen Request an die bedienende
+  weiter (`internal/proxy/relay.go`). Er geht Byte für Byte als `POST /quack` über HTTP/1.1 an die Pod-IP, ohne
+  Proxy, über einen eigenen Transport (höchstens `server.upstream.maxIdleConnsPerEngine` ruhende Verbindungen,
+  Verbindungsaufbau `server.upstream.dialTimeout`). Die Antwort kommt unverändert zurück.
+  * *Kopf:* `X-Quackmux-Relay: v1;ts=<Unix-Sekunden>;addr=<Client-Adresse, query-escaped>;mac=<base64url>`. Der
+    MAC ist HMAC-SHA256 über Version, `ts`, Methode, Pfad und `addr`, jedes Feld mit seiner Länge (uvarint)
+    davor. Der Schlüssel ist HKDF-SHA256 aus dem Session-Key (ohne Salt, Info `quackmux/relay-hmac/v1`,
+    32 Byte); die prüfende Replika versucht den aktuellen Key und dann die aus
+    `server.previousSessionKeyFiles`. Gilt der MAC und liegt `ts` höchstens 60 s neben der eigenen Uhr,
+    übernimmt sie `addr` als Client-Adresse. Das wirkt nur auf die Zuordnung (Logs, Audit, Session-Record), nie
+    auf Berechtigungen: Jeder Request authentifiziert sich wie direkt, über den Handshake oder die versiegelte
+    Session-ID. Ein ungültiger Kopf wird ignoriert (Warnung höchstens einmal pro Minute, „ignoring an invalid
+    X-Quackmux-Relay header“).
+  * *Hop-Limit 1:* Ein Request mit dem Kopf, gültig oder nicht, wird nie noch einmal weitergeleitet. Erreicht er
+    eine Replika, die nicht (mehr) bedient, antwortet sie sofort „gateway is not ready“ (siehe oben), und die
+    weiterleitende Replika fragt erneut, wer bedient. Den Kopf eines Clients reicht sie nicht durch; außer
+    `X-Quackmux-*` gehen nur `Origin` und `Content-Type` mit, `User-Agent` ist `quackmux`.
+  * *Body:* Bis `server.upstream.maxBufferedRequestBytes` und solange `server.upstream.bufferBudgetBytes` (je
+    Benutzer `maxBufferedBytesPerUser`) reicht, puffert die Replika den Body und kann ihn erneut senden; andere
+    gehen gestreamt und höchstens einmal hinaus. Gestreamte Bodies und gepufferte über 1 MiB gehen mit `Expect:
+    100-continue`: Eine Replika, die nicht bedient, antwortet „not ready“, ohne den Body zu lesen, und ein
+    gestreamter Body bleibt so für den nächsten Versuch ungelesen (antwortet die Gegenseite nicht binnen 1 s, geht
+    er trotzdem hinaus).
+  * *Wiederholen:* Antwortet die Gegenseite „quackmux: gateway is not ready“ (die ganze `ERROR_RESPONSE`), lief
+    der Request dort nicht, und die Replika sendet ihn erneut; einen gestreamten Body aber nur, wenn noch nichts
+    davon hinausging, sonst bekommt der Client diese Antwort (`outcome="relay_failed"`). Ebenso nach einem Fehler,
+    bevor ein Byte des Bodys hinausging (etwa beim Verbindungsaufbau). Sie versucht es bis zur Frist des Haltens
+    (Beginn + `ha.handoverTimeout`), mit Backoff von 100 ms, verdoppelt bis 500 ms, und fragt jedes Mal neu, wer
+    bedient. Bricht dagegen die Verbindung oder die Antwort ab, nachdem der Body hinausging, oder antwortet die
+    Gegenseite mit einem anderen HTTP-Status als 200, sendet sie nichts erneut: Der Client bekommt einen Fehler,
+    der sagt, ob der Request gelaufen sein kann („…; it may have run“, `relay_failed`). Ein `PREPARE`, das beim
+    Abbruch der Queries im Drain noch weitergeleitet wartet, bekommt „the request was relayed to the serving
+    gateway, cancelled, and may have run“. Ging nichts hinaus (kein Nachfolger, kein Verbindungsaufbau, falsches
+    Zertifikat, nur „not ready“-Antworten bis zur Frist, Shutdown), lief der Request nicht, und der Client bekommt
+    die Absage des Haltens.
+  * *TLS:* Mit `server.tls` spricht die Replika HTTPS zur Gegenseite und akzeptiert nur deren Blatt-Zertifikat,
+    wenn es ihrem eigenen gleicht: dem beim Start geladenen oder dem aktuellen in ihrer Zertifikatsdatei (bei
+    Abweichung höchstens alle 10 s neu gelesen). Hostname und CA prüft sie nicht, eine Pod-IP steht in keinem
+    Zertifikat. Es gibt keinen Rückfall auf Klartext; bei Abweichung loggt sie „relaying to another gateway
+    replica failed: it presents another TLS certificate than this replica“, und der Request gilt als nicht
+    gesendet. Alle Replikas brauchen also dasselbe Zertifikat (dasselbe Secret).
+  * *Sicherheit:* Der MAC hat keine Nonce und deckt den Body nicht: Wer einen weitergeleiteten Request im
+    Pod-Netz mitschneidet, kann den Kopf binnen 60 s wiederverwenden und damit nur die geloggte Client-Adresse
+    eines eigenen Requests fälschen. Ohne `server.tls` läuft die Weiterleitung, wie der Client-Traffic hinter
+    einem TLS-terminierenden Load Balancer, im Klartext durch das Pod-Netz. Die Weiterleitung nutzt den
+    Quack-Port, den die NetworkPolicy der Basis ohnehin für alle öffnet; einen eigenen Port gibt es nicht. Ein
+    Request ohne gültige Session bindet eine Replika nur begrenzt: Ein Handshake wird erst ganz gelesen
+    (höchstens `server.maxHandshakeBytes`, binnen `server.readHeaderTimeout`) und dann höchstens
+    `ha.handoverTimeout` gehalten, eine ID, die kein Key öffnet, bekommt sofort „Invalid connection id“.
 * **Laufende Requests beim Shutdown (Drain):** Das Gateway meldet sich ab, nimmt nichts Neues mehr an und wickelt
   zuerst alles Laufende ab; erst danach endet es. Nach dem Schließen des Listeners wartet es bis zu
   `server.drainTimeout` auf laufende Requests (Default 30 s, mit `ha.enabled` 9 min; der frühere Name
@@ -565,8 +652,10 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
   die Session nur lokal, ohne `DISCONNECT`. Die Deadlines der Engines (`engine.gatewayTimeout`) erneuert ein
   Gateway ohne HA weiter: Das schiebt sie nur hinaus. Jeder Engine-Start prüft den Fence direkt vor dem Anlegen,
   nicht nur der persistenter Profile. Ein `ATTACH`, das beim Ende der Leader-Rolle noch auf den Start seiner
-  Engine wartet, bekommt sofort „could not provide an engine: this gateway is handing over to another gateway or
-  shutting down; … try again shortly“; die Engine startet weiter, und der nächste Leader übernimmt sie.
+  Engine wartet, gibt das Warten auf (`engine.ErrNotLeader`); die Engine startet weiter, und der nächste Leader
+  übernimmt sie. Mit HA leitet das Gateway den Handshake, den es noch im Speicher hat, an den Nachfolger weiter
+  (Frist `ha.handoverTimeout`). Nur wenn das nicht geht, bekommt der Client „could not provide an engine: this
+  gateway is handing over to another gateway or shutting down; … try again shortly“.
 * Das Gateway beendet beim eigenen Shutdown **keine** Engines.
 
 ## 7. Engines in Kubernetes
@@ -738,8 +827,14 @@ Weitere Provider:
   * `quackmux_requests_total{type,outcome}`, `quackmux_request_seconds{type}`, `quackmux_bytes_total{direction}`
   * `quackmux_auth_failures_total{reason}`
   * `quackmux_query_timeouts_total{profile,result}`: Queries, die das Zeitlimit abgebrochen hat (Abschnitt 5.3)
-  * mit HA: `quackmux_is_leader`, `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}`;
-    Requests, die bei einem Follower ankommen, zählen mit `outcome="not_leader"`
+  * mit HA: `quackmux_is_leader`, `quackmux_leader_label`, `quackmux_leader_label_updates_total{action,result}`.
+    Gehaltene Requests zählt die haltende Replika in `quackmux_requests_total` mit `outcome="relayed"` (an die
+    bedienende weitergeleitet; die zählt ihn ein zweites Mal mit ihrem eigenen Ergebnis), `relay_failed`
+    (weitergeleitet, aber ohne vollständige Antwort; kann gelaufen sein) oder `held_timeout` (abgelehnt, lief
+    nicht). `not_leader` zählt ein Follower nur noch, wenn er nicht weiterleiten darf, in der Praxis bei einem
+    schon weitergeleiteten Request. Dazu `quackmux_hold_seconds{result}` (Dauer des Haltens: `relayed`, `local`,
+    `timeout`, `client_gone`) und `quackmux_relay_seconds{result}` (Dauer der Weiterleitung: `relayed`,
+    `relay_failed`, `not_sent`, `client_gone`, `client_error`)
 * **Audit-Log** (optional): jede Query (`PREPARE_REQUEST`) mit User, Session, Engine, `client_query_id` und
   gekürztem SQL als strukturierte Logzeile. Statements, die Zugangsdaten enthalten können (`CREATE SECRET`,
   `secret`, `passw`, `pwd`, `token`, `AccountKey`, `sig=` irgendwo im Text, URLs mit Benutzer und Passwort), loggt
@@ -756,6 +851,22 @@ Weitere Provider:
   ihre Engine wartet, bekommt einen Fehler und wird auf der Engine abgebrochen (siehe 6); bei einem Absturz oder
   Failover bekommt der Client einen Fehler. Die Session bleibt erhalten. Ohne HA ist jeder Rollout eine
   kurze Unterbrechung (`Recreate`); ohne Unterbrechung ersetzen lässt sich das Gateway nur mit HA.
+* Mit HA ist ein geordneter Wechsel des Leaders nur ohne Lücke, wenn kube-proxy (ab Kubernetes 1.28) oder sein
+  Ersatz auf beendete, noch bedienende Endpoints zurückfällt (Abschnitt 6). Sonst sehen Clients zwischen dem
+  Beginn des Shutdowns und der Übernahme eine kurze Lücke wie bis 0.2.x. Der Absturz oder das Einfrieren des
+  Leaders bleibt in jedem Fall sichtbar: Bis der Follower nach `ha.leaseDuration` übernimmt, bedient niemand.
+* Weiterleiten kostet einen zusätzlichen Weg durchs Pod-Netz und Speicher für gepufferte Bodies (aus
+  `server.upstream.bufferBudgetBytes`, je Benutzer `maxBufferedBytesPerUser`). Bricht eine Weiterleitung ab,
+  nachdem der Body hinausging, wiederholt das Gateway sie nicht; der Client bekommt einen Fehler und weiß nicht,
+  ob die Anweisung lief.
+* Der erste Rollout von einem Gateway bis 0.2.x hat noch die alte Reihenfolge (Label weg, dann Lease frei): Der
+  alte Leader hält und leitet nicht weiter, seine Follower antworten „not the leader“. Erst ab dem zweiten
+  Rollout greift die Übergabe ohne Lücke.
+* Der Kopf `X-Quackmux-Relay` ist gegen Fälschung ohne Session-Key geschützt, nicht gegen Wiederholung: Binnen
+  60 s lässt sich ein mitgeschnittener Kopf für eine falsche Client-Adresse im Log nutzen (nur Zuordnung, keine
+  Rechte). Ohne `server.tls` läuft die Weiterleitung im Klartext. Ein Client, der den Kopf selbst sendet,
+  schaltet für seinen Request das Weiterleiten ab: Er wird auf einer Replika, die nicht bedient, sofort
+  abgelehnt statt gehalten.
 * Optionen per Header funktionieren nicht mit `ssl_fingerprint`-Pinning. Dieser Client-Pfad sendet keine
   Extra-Header. Dort Token-Optionen nutzen.
 * Das Gateway prüft kein SQL. Autorisierung innerhalb geteilter Engines bleibt Sache der Engine (Init-SQL,

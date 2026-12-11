@@ -1,8 +1,9 @@
 # Keeps one ready gateway through voluntary evictions such as "kubectl
 # drain". Followers are ready too, so the leader may be evicted while a
-# follower is ready: it removes its label, releases the lease, and the
-# follower takes over within seconds. The last ready replica is never
-# evicted; an unready one always may be.
+# follower is ready: it releases the lease, the follower takes over within
+# seconds, and the old leader relays the requests that reach it until then
+# and removes its label once the follower serves. The last ready replica is
+# never evicted; an unready one always may be.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
