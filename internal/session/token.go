@@ -48,7 +48,7 @@ const (
 )
 
 // ErrInvalidID reports a connection id that was not minted by a gateway with
-// the current key (forged, corrupted, or minted under another key).
+// one of the configured keys (forged, corrupted, or minted under another key).
 var ErrInvalidID = errors.New("invalid or foreign quackmux connection id")
 
 // Route is the routing information sealed into a gateway connection id.
@@ -70,12 +70,35 @@ type Route struct {
 
 // Sealer seals and opens gateway connection ids.
 type Sealer struct {
-	aead cipher.AEAD
+	// aead seals and opens; previous only open (ids minted under the keys
+	// of a rotation, see NewSealer).
+	aead     cipher.AEAD
+	previous []cipher.AEAD
 }
 
 // NewSealer derives an AES-256-GCM key from secret. The secret should hold at
 // least 32 bytes of entropy and must be identical on all gateway replicas.
-func NewSealer(secret []byte) (*Sealer, error) {
+// Ids minted under one of the previous secrets still open, so that the key
+// can be rotated without ending sessions: first add the new secret as a
+// previous one everywhere, then make it the current one with the old one as
+// previous, and drop the old one once its sessions have ended.
+func NewSealer(secret []byte, previous ...[]byte) (*Sealer, error) {
+	aead, err := newAEAD(secret)
+	if err != nil {
+		return nil, err
+	}
+	s := &Sealer{aead: aead}
+	for i, p := range previous {
+		a, err := newAEAD(p)
+		if err != nil {
+			return nil, fmt.Errorf("previous session key %d: %w", i+1, err)
+		}
+		s.previous = append(s.previous, a)
+	}
+	return s, nil
+}
+
+func newAEAD(secret []byte) (cipher.AEAD, error) {
 	if len(secret) < 16 {
 		return nil, fmt.Errorf("session key must be at least 16 bytes, got %d", len(secret))
 	}
@@ -84,11 +107,7 @@ func NewSealer(secret []byte) (*Sealer, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return &Sealer{aead: aead}, nil
+	return cipher.NewGCM(block)
 }
 
 // Backend connection id encodings.
@@ -170,6 +189,9 @@ func (s *Sealer) Open(id string) (Route, error) {
 		return r, ErrInvalidID
 	}
 	p, err := s.aead.Open(nil, raw[:ns], raw[ns:], []byte(idPrefix))
+	for i := 0; err != nil && i < len(s.previous); i++ {
+		p, err = s.previous[i].Open(nil, raw[:ns], raw[ns:], []byte(idPrefix))
+	}
 	if err != nil {
 		return r, ErrInvalidID
 	}

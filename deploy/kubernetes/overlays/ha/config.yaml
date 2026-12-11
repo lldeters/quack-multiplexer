@@ -1,7 +1,8 @@
 # quackmux gateway configuration for the HA overlay (two replicas, leader
 # election). It replaces ../../base/config.yaml completely; keep both files
-# in sync - apart from the "ha" section they are identical. The Helm chart
-# ships a copy (deploy/helm/quackmux/files/config-ha.yaml, see base).
+# in sync - apart from server.drainTimeout and the "ha" section they are
+# identical. The Helm chart ships a copy
+# (deploy/helm/quackmux/files/config-ha.yaml, see base).
 # Every option with its default: examples/config.kubernetes.yaml
 
 server:
@@ -9,6 +10,13 @@ server:
   # Required with ha.enabled: all replicas must seal and open connection ids
   # with the same key (Secret "quackmux-session-key").
   sessionKeyFile: /etc/quackmux/session/key
+  # At shutdown the leader hands over first (ha below); then it closes its
+  # Quack listener and lets the requests in flight run this long, while its
+  # successor serves. 9m: with ha.handoverTimeout, the 2s of the label
+  # removal, ha.deregistrationDelay and 10s of margin within the 600s to
+  # which the cluster autoscaler caps the grace period of an eviction (600s
+  # in deployment-patch.yaml; the Helm chart computes it).
+  drainTimeout: 9m
   # tls:
   #   certFile: /etc/quackmux/tls/tls.crt
   #   keyFile: /etc/quackmux/tls/tls.key
@@ -97,6 +105,15 @@ profiles:
     resources:
       requests: {cpu: "1", memory: 4Gi, ephemeral-storage: 1Gi}
       limits: {memory: 4Gi, ephemeral-storage: 10Gi}
+    # Clients may choose their own size with the token options memory and
+    # cpu (TOKEN '<token>?memory=12Gi&cpu=3'): the values above then scale
+    # in the same proportions. Off without sizing. Every size is an engine
+    # of its own; the limits of the profile count all its sizes together
+    # (README.md, "Größe frei wählen").
+    # sizing:
+    #   shareLevels: [CONNECTION, USER]
+    #   memory: {min: 1Gi, max: 32Gi, step: 1Gi}
+    #   cpu: {min: 500m, max: "8", step: 500m}
 
   m:
     description: "M: 2 CPUs, 8 GiB memory"
@@ -169,16 +186,26 @@ ha:
   # The leader renews the lease every retryPeriod and steps down (the
   # process exits and restarts as a follower) when it could not renew it
   # for renewDeadline. A follower takes over at the latest leaseDuration
-  # after the last renewal - at once when the leader shuts down orderly.
+  # after the last renewal - at its next attempt (within 2.2 x retryPeriod)
+  # when the leader shuts down orderly.
   # Both replicas are ready; the leader labels its pod quackmux.io/leader,
   # and the Service routes to that label (service-patch.yaml).
   leaseDuration: 15s
   renewDeadline: 10s
   retryPeriod: 2s
-  # A leader that shuts down answers new connections this long after it
-  # removed its label, until kube-proxy has caught up (part of
-  # server.shutdownTimeout).
+  # A leader that shuts down keeps its Quack listener open this long after
+  # it removed its label, until kube-proxy has caught up, and relays the
+  # requests that still reach it to its successor; the drain
+  # (server.drainTimeout) follows.
   deregistrationDelay: 3s
+  # Bound of the handover of a leader that shuts down: it keeps its label,
+  # holds the requests that reach it and relays them once a successor
+  # serves, at most this long (from the start of the shutdown, the release
+  # of the lease included); then it refuses them. Requests that reach a
+  # follower are held as long. Below 30s, the http_timeout of clients that
+  # pin ssl_fingerprint; at least 2.2 x retryPeriod + 3s, or handovers often
+  # give up (validate warns).
+  handoverTimeout: 20s
 
 log:
   level: info

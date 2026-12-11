@@ -191,8 +191,8 @@ func (m *Manager) maybeResetLocked(e *engine, now time.Time) {
 	go m.reset(e, e.Endpoint, e.Token, e.baseline, done)
 }
 
-// leaseFresh reports whether this gateway may still change engines (always
-// without HA).
+// leaseFresh reports whether this gateway may still change engines: the
+// fence (SetFence) reports true, or there is none.
 func (m *Manager) leaseFresh() bool { return m.fence == nil || m.fence() }
 
 // reset detaches the databases of an idle engine that are not in its

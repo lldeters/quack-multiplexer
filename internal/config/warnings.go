@@ -70,6 +70,8 @@ func (c *Config) Warnings() []string {
 		}
 		if c.Provider.Type == "kubernetes" {
 			warnings = append(warnings, sizeWarnings(name, c.Profiles[name])...)
+			warnings = append(warnings, sizingWarnings(name, c.Profiles[name])...)
+			warnings = append(warnings, extensionWarnings(name, c.Profiles[name])...)
 		}
 	}
 	for _, name := range names {
@@ -99,7 +101,123 @@ func (c *Config) Warnings() []string {
 	if c.Provider.Type == "kubernetes" {
 		warnings = append(warnings, c.gatewayTimeoutWarnings(names)...)
 	}
+	warnings = append(warnings, c.sizeDefaultWarnings()...)
+	warnings = append(warnings, c.handoverWarnings()...)
+	warnings = append(warnings, c.shutdownWarnings()...)
 	return append(warnings, c.queryTimeoutWarnings()...)
+}
+
+// AutoscalerGraceCap is the longest grace period that the cluster autoscaler
+// gives a pod it evicts to remove a node (--max-graceful-termination-sec,
+// default 600s); the kubelet kills the gateway then.
+const AutoscalerGraceCap = 600 * time.Second
+
+// shutdownMargin is added to the shutdown budget for the comparison with
+// AutoscalerGraceCap: the end of the process after the drain.
+const shutdownMargin = 10 * time.Second
+
+// LabelRemovalTimeout bounds the removal of the leader label at the end of
+// the handover of a leader that shuts down (ha.Labeler.Close); it normally
+// takes milliseconds. The shutdown budget counts it.
+const LabelRemovalTimeout = 2 * time.Second
+
+// longDrainWithoutHA is the longest server.drainTimeout without leader
+// election that gets no warning.
+const longDrainWithoutHA = time.Minute
+
+// ShutdownBudget is how long the gateway may take from SIGTERM until it
+// ends, as its configuration bounds it: server.drainTimeout, with ha.enabled
+// plus what comes before it: ha.handoverTimeout (the release of the lease and
+// the wait for the successor), the removal of the leader label
+// (LabelRemovalTimeout) and ha.deregistrationDelay. The grace period of the
+// pod must be longer (the Helm chart adds 15s).
+func (c *Config) ShutdownBudget() time.Duration {
+	d := c.Server.DrainTimeout.Duration
+	if c.HA.Enabled {
+		d += c.HA.HandoverTimeout.Duration + LabelRemovalTimeout + c.HA.DeregistrationDelay.Duration
+	}
+	return d
+}
+
+// ShutdownBudgetSum names the sum of ShutdownBudget for messages.
+func (c *Config) ShutdownBudgetSum() string {
+	if c.HA.Enabled {
+		return fmt.Sprintf("ha.handoverTimeout + %s + ha.deregistrationDelay + server.drainTimeout", LabelRemovalTimeout)
+	}
+	return "server.drainTimeout"
+}
+
+// acquireJitter is how many times ha.retryPeriod may pass at most between
+// two attempts of a follower to take the lease over: client-go waits
+// retryPeriod times up to 1 + leaderelection.JitterFactor (1.2).
+const acquireJitter = 2.2
+
+// handoverStartup is a margin for what a follower needs after it took the
+// lease over until the leader that hands over sees it serve: the sync of
+// its engine registry, its label, its readiness and the peer poll.
+const handoverStartup = 3 * time.Second
+
+// handoverWarnings warns, with leader election, about an ha.handoverTimeout
+// too short for the leader election to hand over within it. A leader that
+// shuts down releases the lease; a follower takes it over only at its next
+// attempt, up to acquireJitter x ha.retryPeriod later, and then starts up.
+// The leader waits for it at most ha.handoverTimeout and then refuses the
+// requests it holds.
+func (c *Config) handoverWarnings() []string {
+	h := c.HA
+	if !h.Enabled {
+		return nil
+	}
+	jitter := float64(acquireJitter)
+	need := time.Duration(jitter*float64(h.RetryPeriod.Duration)) + handoverStartup
+	if h.HandoverTimeout.Duration >= need {
+		return nil
+	}
+	need = need.Round(100 * time.Millisecond)
+	maxRetry := time.Duration(float64(MaxHandoverTimeout-handoverStartup) / jitter).Truncate(100 * time.Millisecond)
+	fix := fmt.Sprintf("raise ha.handoverTimeout to at least %s or shorten ha.retryPeriod", need)
+	if need >= MaxHandoverTimeout {
+		fix = "shorten ha.retryPeriod (with ha.renewDeadline and ha.leaseDuration)"
+	}
+	return []string{fmt.Sprintf("ha.handoverTimeout (%s) is shorter than 2.2 x ha.retryPeriod (%s) + 3s = %s: after a "+
+		"leader that shuts down released the lease, a follower takes it over only at its next attempt, up to 2.2 x "+
+		"ha.retryPeriod later, and then needs a few seconds until it serves; the leader waits for it at most "+
+		"ha.handoverTimeout, so handovers often give up, and the requests held meanwhile are refused (outcome "+
+		"held_timeout); %s. ha.handoverTimeout must stay below %s, so an ha.retryPeriod above about %s never fits",
+		h.HandoverTimeout.Duration, h.RetryPeriod.Duration, need, fix, MaxHandoverTimeout, maxRetry)}
+}
+
+// shutdownWarnings warns about the deprecated server.shutdownTimeout, about
+// a shutdown longer than the cluster autoscaler waits, and about a long
+// drain without leader election, which a rollout turns into an outage.
+func (c *Config) shutdownWarnings() []string {
+	var out []string
+	s := c.Server
+	if s.drainTimeoutFromAlias {
+		out = append(out, fmt.Sprintf("server.shutdownTimeout (%s) is deprecated, rename it to server.drainTimeout: "+
+			"it bounds the drain of the requests in flight, which starts when the Quack listener closes (with "+
+			"ha.enabled after the handover)", s.ShutdownTimeout.Duration))
+	} else if s.ShutdownTimeout.IsSet() {
+		out = append(out, fmt.Sprintf("server.shutdownTimeout (%s) is ignored, server.drainTimeout (%s) applies: "+
+			"remove server.shutdownTimeout, the deprecated name of server.drainTimeout", s.ShutdownTimeout.Duration,
+			s.DrainTimeout.Duration))
+	}
+	if c.Provider.Type != "kubernetes" {
+		return out
+	}
+	if total := c.ShutdownBudget() + shutdownMargin; total > AutoscalerGraceCap {
+		sum := c.ShutdownBudgetSum() + " + 10s"
+		out = append(out, fmt.Sprintf("the gateway may take %s to shut down (%s), more than the %s to which the "+
+			"cluster autoscaler caps the grace period when it removes a node (--max-graceful-termination-sec): "+
+			"requests that still run then are cut off; shorten server.drainTimeout", total, sum, AutoscalerGraceCap))
+	}
+	if d := s.DrainTimeout.Duration; !c.HA.Enabled && d > longDrainWithoutHA {
+		out = append(out, fmt.Sprintf("server.drainTimeout (%s) is long for a gateway without leader election: a "+
+			"rollout (strategy Recreate) starts the new gateway only once the old one has ended, so every second of "+
+			"the drain is an outage for all clients; use ha.enabled for long drains, a successor then serves while "+
+			"the old gateway drains", d))
+	}
+	return out
 }
 
 // catalogWarnings warns about engine SQL that attaches an Iceberg catalog

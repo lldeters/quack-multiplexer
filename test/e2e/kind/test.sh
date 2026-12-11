@@ -765,6 +765,42 @@ SELECT 'k9_c-done' AS result;" || return 1
 	terminate_engine "$e" || return 1
 }
 
+# k13: a size chosen by the client (token options memory and cpu, within
+# profiles.sized.sizing of the dev overlay): the engine gets the scaled
+# resources and settings, its key carries the size, and sizes beyond the
+# bounds are refused.
+scenario_chosen_size() {
+	local user=e2e-kim-$RUN_ID e
+	open_client k13_a "$user" user "profile=sized&memory=1536Mi&cpu=250m" || return 1
+	e=$(engine_of "$user")
+	[ -n "$e" ] || {
+		bad "no engine for $user"
+		return 1
+	}
+	session_send k13_a "SELECT 'k13-threads=' || x AS result FROM remote.query('SELECT current_setting(''threads'')::VARCHAR AS x');
+SELECT 'k13-memory=' || x AS result FROM remote.query('SELECT current_setting(''memory_limit'') AS x');" || return 1
+	session_wait k13_a 'k13-memory=' 60 || return 1
+	# threads 2 at 100m scale to 5 at 250m; memory_limit 600MB at 1Gi to
+	# 859MiB at 1536Mi.
+	expect_output "$E2E_WORK/k13_a.log" 'k13-threads=5' "the engine of the chosen size runs with threads = 5" || return 1
+	expect_output "$E2E_WORK/k13_a.log" 'k13-memory=859' "the engine of the chosen size runs with memory_limit 859MiB" || return 1
+	expect_eq "$(kctl -n "$NS" get pod "$e" -o jsonpath='{.metadata.annotations.quackmux\.io/key}')" \
+		"USER/$user/default/sized;cpu=250m,memory=1536Mi#0" "engine $e carries the size in its key" || return 1
+	expect_eq "$(kctl -n "$NS" get pod "$e" -o jsonpath='{.spec.containers[0].resources.limits.memory}/{.spec.containers[0].resources.requests.memory}/{.spec.containers[0].resources.requests.cpu}')" \
+		1536Mi/384Mi/250m "engine $e has the scaled resources" || return 1
+	session_start k13_b "${CLIENT_CMD[@]}" || return 1
+	session_send k13_b "$(client_preamble)
+$(secret_sql "$user-b" user "profile=sized&memory=4Gi")
+$(attach_sql)
+SELECT 'k13_b-done' AS result;" || return 1
+	session_wait k13_b 'k13_b-done' 60 '' || return 1
+	expect_output "$E2E_WORK/k13_b.log" 'memory 4Gi is above the maximum 2Gi of profile' \
+		"a size beyond profiles.sized.sizing.memory.max is refused" || return 1
+	session_end k13_b || true
+	close_client k13_a || return 1
+	terminate_engine "$e" || return 1
+}
+
 # databases_sql ID prints a query that lists the databases of the engine,
 # sorted, as ID-databases=a,b,c.
 databases_sql() {
@@ -1089,5 +1125,6 @@ run_scenario k9 "engine sizes: settings, inherited resources and profile limits"
 run_scenario k10 "resetOnIdle: an idle engine detaches what sessions attached, also after a gateway restart" scenario_reset
 run_scenario k11 "gateway deadline: renewed while the gateway runs, the engine stops itself without one" scenario_gateway_deadline
 run_scenario k12 "loop protection: an engine that attaches the gateway is refused" scenario_loop
+run_scenario k13 "engine size chosen by the client: scaled resources and settings, bounds" scenario_chosen_size
 
 summary "kind e2e" || exit 1

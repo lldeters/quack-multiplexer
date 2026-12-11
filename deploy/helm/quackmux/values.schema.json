@@ -50,7 +50,7 @@
     "livenessProbe": {"type": "object"},
     "podSecurityContext": {"type": "object"},
     "securityContext": {"type": "object"},
-    "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
+    "terminationGracePeriodSeconds": {"type": ["integer", "null"], "minimum": 0},
     "podAnnotations": {"$ref": "#/definitions/stringMap"},
     "podLabels": {"$ref": "#/definitions/stringMap"},
     "extraEnv": {"type": "array", "items": {"type": "object"}},

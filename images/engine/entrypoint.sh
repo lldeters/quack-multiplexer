@@ -362,6 +362,42 @@ read_sql_from_file() {
 	fi
 }
 
+# stage_marker NAME appends commands to $bootstrap that create the file
+# stage-NAME in the private directory once DuckDB gets there (.output opens
+# the file at once). After a failed start, the last marker tells which stage
+# failed (failed_stage) without repeating DuckDB's error, which can quote the
+# SQL.
+stage_marker() {
+	bootstrap+=".output $workdir/stage-$1"$'\n'".output stdout"$'\n'
+}
+
+# failed_stage prints the stage of the start that DuckDB did not complete.
+failed_stage() {
+	if [[ -e $workdir/stage-post-start ]]; then
+		echo "the post-start SQL"
+	elif [[ -e $workdir/stage-server ]]; then
+		echo "starting the Quack server"
+	elif [[ -e $workdir/stage-init ]]; then
+		echo "the init SQL"
+	else
+		echo "opening the database or loading the quack extension"
+	fi
+}
+
+# start_failure_message STATUS logs why the start failed and leaves a short
+# message for Kubernetes (terminationMessagePath), which the gateway shows
+# with the failed engine. It names the stage only: DuckDB's own error stays in
+# the container log.
+start_failure_message() {
+	local stage message
+	stage=$(failed_stage)
+	message="$stage failed (DuckDB exit status $1); DuckDB's error is in the engine log"
+	log "DuckDB exited with status $1 before the engine was ready: $stage failed; see the DuckDB messages above"
+	if [[ -w /dev/termination-log ]]; then
+		printf '%s\n' "$message" >/dev/termination-log 2>/dev/null || true
+	fi
+}
+
 # build_bootstrap sets $bootstrap: the commands that prepare DuckDB, run the
 # init SQL (from the environment, then from the file), start the server and
 # run the post-start SQL (likewise). After the post-start SQL, DuckDB creates
@@ -382,8 +418,10 @@ build_bootstrap() {
 	if [[ -n $keep_alive_timeout ]]; then
 		bootstrap+="SET GLOBAL quack_server_keep_alive_timeout = $keep_alive_timeout;$nl"
 	fi
+	stage_marker init
 	read_sql_from_env init-env "${QUACKMUX_INIT_SQL:-}"
 	read_sql_from_file init-file "$init_sql_file" QUACKMUX_INIT_SQL_FILE
+	stage_marker server
 	# quack_serve returns a row that includes the token. Selecting only the
 	# address keeps the token out of the output and out of FROM _.
 	bootstrap+=".output /dev/null$nl"
@@ -391,6 +429,7 @@ build_bootstrap() {
 	bootstrap+=".output stdout$nl"
 	# The server accepts connections from here on. The post-start SQL runs
 	# right away, but clients may already send queries while it runs.
+	stage_marker post-start
 	local before=${#bootstrap}
 	read_sql_from_env post-start-env "${QUACKMUX_POST_START_SQL:-}"
 	read_sql_from_file post-start-file "$post_start_sql_file" QUACKMUX_POST_START_SQL_FILE
@@ -574,7 +613,7 @@ main() {
 		if ((serving)); then
 			log "DuckDB exited unexpectedly with status $duckdb_status"
 		else
-			log "DuckDB exited with status $duckdb_status before the engine was ready; see the DuckDB messages above (database, extensions, init SQL, Quack server, post-start SQL)"
+			start_failure_message "$duckdb_status"
 		fi
 		exit "$(failure_status "$duckdb_status")"
 	fi

@@ -50,7 +50,13 @@ func helmBinary(t *testing.T) string {
 // with further arguments (--set, --set-file, -f).
 func helmTemplate(t *testing.T, ns string, args ...string) ([]byte, error) {
 	t.Helper()
-	all := append([]string{"template", releaseName, chartDir, "--namespace", ns, "--kube-version", kubeVersion}, args...)
+	return helmTemplateChart(t, chartDir, ns, args...)
+}
+
+// helmTemplateChart is helmTemplate for the chart in dir.
+func helmTemplateChart(t *testing.T, dir, ns string, args ...string) ([]byte, error) {
+	t.Helper()
+	all := append([]string{"template", releaseName, dir, "--namespace", ns, "--kube-version", kubeVersion}, args...)
 	cmd := exec.Command(helmBinary(t), all...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -173,6 +179,10 @@ func mustFind(t *testing.T, objs []object, kind, name string) object {
 //     and builds the users file from its values.
 //  4. Kustomize creates the Namespace (with the Pod Security labels); a Helm
 //     release goes into an existing one.
+//  5. terminationGracePeriodSeconds: the chart computes it from the
+//     configuration (its shutdown budget plus 15s: 45, with ha.enabled 580),
+//     overlays/ha sets 600, the cap of the cluster autoscaler
+//     (checkGracePeriods checks both against their rule).
 
 // helmLabels and helmAnnotations are the metadata of difference 1.
 var (

@@ -80,8 +80,10 @@ func TestChartMatchesKustomize(t *testing.T) {
 		{"ha", filepath.Join("deploy", "kubernetes", "overlays", "ha"), []string{"--set", "ha.enabled=true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeHelm(render(t, "quackmux", tc.args...))
-			want := normalizeKustomize(kustomize(t, tc.dir))
+			chart, kustomized := render(t, "quackmux", tc.args...), kustomize(t, tc.dir)
+			checkGracePeriods(t, chart, kustomized)
+			got := normalizeHelm(chart)
+			want := normalizeKustomize(kustomized)
 			for _, d := range diffObjects(t, "kubectl kustomize "+filepath.ToSlash(tc.dir), want, "helm template", got) {
 				t.Error(d)
 			}

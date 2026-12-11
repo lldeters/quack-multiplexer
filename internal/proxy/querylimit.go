@@ -45,7 +45,9 @@ import (
 // statement yet, and they may be about the statement before. The gateway
 // waits for the answer to a PREPARE also when its client goes away: the
 // engine runs the query anyway. (Without a fresh lease it lets go of such a
-// PREPARE at the limit, and cancels the query once the lease is fresh.)
+// PREPARE at the limit, and cancels the query once the lease is fresh. A
+// gateway that drains after its handover cancels by the query's own uuid
+// all the same, see Options.DrainFence.)
 //
 // The engine gets a request only once all of it arrived, and then serves
 // the statement the connection has. A FETCH or an upload that no query of
@@ -289,6 +291,20 @@ func (l *queryLimits) fresh() bool {
 	return l.g.fence == nil || l.g.fence()
 }
 
+// mayCancelLocked reports whether the limit may cancel q on its engine now:
+// with a fresh lease (fresh), or, while this process drains after its
+// handover (Options.DrainFence), by the query's own non-zero uuid on the
+// connection this process still forwards. Such a CANCEL cannot meet a
+// statement of the gateway that serves now: the engine cancels only the
+// statement with that uuid. A CANCEL with the zero uuid ends whatever runs,
+// and a query of unknown uuid is never cancelled on the engine.
+func (l *queryLimits) mayCancelLocked(q *trackedQuery) bool {
+	if l.fresh() {
+		return true
+	}
+	return q.uuidKnown && !q.uuid.IsZero() && l.g.drainFence != nil && l.g.drainFence()
+}
+
 // sessionLocked returns the state of s; with create it makes one for an open
 // session. A session that closed has none: its close hook dropped it.
 func (l *queryLimits) sessionLocked(s *session.Session, create bool) *sessionQueries {
@@ -444,6 +460,16 @@ func (sq *sessionQueries) holdsLocked() bool {
 		}
 	}
 	return false
+}
+
+// holds reports whether the limit may still have to cancel a query of s on
+// its engine (holdsLocked): a DISCONNECT of s would then wait for it (see
+// sessionClosed).
+func (l *queryLimits) holds(s *session.Session) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sq := l.sessions[s.ID]
+	return sq != nil && sq.sess == s && sq.holdsLocked()
 }
 
 // roomLocked makes room for one more query of sq and reports whether there
@@ -1027,7 +1053,7 @@ func (l *queryLimits) expire(q *trackedQuery) {
 		l.mu.Unlock()
 		return
 	}
-	if !l.fresh() {
+	if !l.mayCancelLocked(q) {
 		// Another replica may serve the session by now: leave its engine
 		// alone, and look again later. But do not hold a PREPARE of the
 		// query for the engine's answer once its client went away: the
@@ -1171,6 +1197,7 @@ func (l *queryLimits) cancelOnEngine(q *trackedQuery) (string, error) {
 	for attempt := 1; ; attempt++ {
 		l.mu.Lock()
 		dropped, ended, preparing, reported := q.dropped, q.ended, q.preparing, q.reported
+		may := l.mayCancelLocked(q)
 		l.mu.Unlock()
 		switch {
 		case dropped:
@@ -1179,7 +1206,7 @@ func (l *queryLimits) cancelOnEngine(q *trackedQuery) (string, error) {
 			return "", nil // it ended on its own as its limit passed, and no client saw the timeout
 		case ended:
 			return "cancelled", nil // the engine has ended it
-		case !l.fresh():
+		case !may:
 			return "failed", errNotFresh
 		}
 		err := l.sendCancel(q)

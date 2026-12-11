@@ -210,6 +210,11 @@ copies of deploy/kubernetes/base/config.yaml and overlays/ha/config.yaml),
 with the values "config" merged in. Unchanged it is the text as it is,
 comments included; otherwise the merged configuration rendered anew.
 
+The shipped configurations set server.drainTimeout. Values that set its
+deprecated name config.server.shutdownTimeout but not config.server.drainTimeout
+(as charts up to 0.2.x documented) remove it, so that the gateway applies
+server.shutdownTimeout as its documentation says (when drainTimeout is unset).
+
 It fails for a configuration that the chart cannot run: one whose ha.enabled
 differs from the chart's, one that launches engines outside the release
 namespace (the chart's Role, NetworkPolicies and the engines' data volumes
@@ -234,6 +239,12 @@ large extends l (the gateway would refuse it at start-up).
 {{- if eq (toString (get $k8s "namespace")) "quackmux" -}}
 {{- $_ := set $k8s "namespace" .Release.Namespace -}}
 {{- $changed = true -}}
+{{- end -}}
+{{- end -}}
+{{- $userServer := dig "server" nil (default dict .Values.config) -}}
+{{- if and $shipped (kindIs "map" $userServer) (kindIs "map" (get $cfg "server")) -}}
+{{- if and (hasKey $userServer "shutdownTimeout") (not (kindIs "invalid" (get $userServer "shutdownTimeout"))) (not (hasKey $userServer "drainTimeout")) -}}
+{{- $_ := unset (get $cfg "server") "drainTimeout" -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.config -}}
@@ -293,38 +304,100 @@ spread over nodes.
 {{- end -}}
 
 {{/*
-quackmux.seconds prints a duration of the gateway configuration in whole
-seconds, rounded down, as config.Duration reads it: a Go duration such as
-"30s" or "1m30s", a number of seconds (also as a string), "" or "0" for
-none. Argument: the value; null prints nothing.
+quackmux.nanoseconds prints a duration of the gateway configuration in
+nanoseconds, as config.Duration reads it: a Go duration such as "30s" or
+"1m30s", a number of seconds (also as a string), "" or "0" for none.
+Argument: the value; null prints nothing.
 */}}
-{{- define "quackmux.seconds" -}}
+{{- define "quackmux.nanoseconds" -}}
 {{- if kindIs "string" . -}}
 {{- if or (eq . "") (eq . "0") -}}
 0
 {{- else if regexMatch "^[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?$" . -}}
-{{- int64 (floor (float64 .)) -}}
+{{- int64 (mulf (float64 .) 1e9) -}}
 {{- else -}}
 {{- $t0 := toDate "2006-01-02" "2000-01-01" -}}
-{{- sub (int64 (unixEpoch (mustDateModify . $t0))) (int64 (unixEpoch $t0)) -}}
+{{- sub (mustDateModify . $t0).UnixNano $t0.UnixNano -}}
 {{- end -}}
 {{- else if not (kindIs "invalid" .) -}}
-{{- int64 (floor (float64 .)) -}}
+{{- int64 (mulf (float64 .) 1e9) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+quackmux.shutdownNanoseconds prints how long the gateway may take from
+SIGTERM until it ends, as the configuration bounds it (config.ShutdownBudget),
+in nanoseconds: server.drainTimeout (when unset its deprecated name
+server.shutdownTimeout, else 30s, with ha.enabled 9m), with ha.enabled plus
+ha.handoverTimeout (default 20s, the release of the lease included), 2s for
+the removal of the leader label (config.LabelRemovalTimeout) and
+ha.deregistrationDelay (default 3s). Argument: the root context.
+*/}}
+{{- define "quackmux.shutdownNanoseconds" -}}
+{{- $cfg := fromYaml (include "quackmux.config" .) -}}
+{{- $ha := eq (toString (dig "ha" "enabled" false $cfg)) "true" -}}
+{{- $drain := include "quackmux.nanoseconds" (dig "server" "drainTimeout" nil $cfg) -}}
+{{- if not $drain -}}
+{{- $drain = include "quackmux.nanoseconds" (dig "server" "shutdownTimeout" nil $cfg) -}}
+{{- end -}}
+{{- $sum := int64 (default (ternary "540000000000" "30000000000" $ha) $drain) -}}
+{{- if $ha -}}
+{{- $handover := include "quackmux.nanoseconds" (dig "ha" "handoverTimeout" nil $cfg) | default "20000000000" -}}
+{{- $delay := include "quackmux.nanoseconds" (dig "ha" "deregistrationDelay" nil $cfg) | default "3000000000" -}}
+{{- $sum = add $sum (int64 $handover) 2000000000 (int64 $delay) -}}
+{{- end -}}
+{{- $sum -}}
+{{- end -}}
+
+{{/*
+quackmux.shutdownSeconds: quackmux.shutdownNanoseconds in whole seconds,
+rounded down (the sum is exact, the rounding comes last). Argument: the root
+context.
+*/}}
+{{- define "quackmux.shutdownSeconds" -}}
+{{- div (include "quackmux.shutdownNanoseconds" . | int64) 1000000000 -}}
+{{- end -}}
+
+{{/*
+quackmux.gracePeriodSum names the sum of quackmux.shutdownSeconds for
+messages. Argument: the root context.
+*/}}
+{{- define "quackmux.gracePeriodSum" -}}
+{{- if .Values.ha.enabled -}}
+ha.handoverTimeout + 2s + ha.deregistrationDelay + server.drainTimeout
+{{- else -}}
+server.drainTimeout
+{{- end -}}
+{{- end -}}
+
+{{/*
+quackmux.terminationGracePeriodSeconds: the value terminationGracePeriodSeconds,
+by default (null) computed from the configuration: quackmux.shutdownSeconds
+plus 15s (45 for base, 580 with ha.enabled).
+*/}}
+{{- define "quackmux.terminationGracePeriodSeconds" -}}
+{{- if kindIs "invalid" .Values.terminationGracePeriodSeconds -}}
+{{- add (include "quackmux.shutdownSeconds" . | int64) 15 -}}
+{{- else -}}
+{{- int64 .Values.terminationGracePeriodSeconds -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
 quackmux.checkGracePeriod: the kubelet kills the gateway
-terminationGracePeriodSeconds after SIGTERM. Shortly before
-server.shutdownTimeout the gateway answers the queries that still wait for
-their engine; killed earlier, a request it has read ends without an answer,
-and the client may send the query again. Prints nothing.
+terminationGracePeriodSeconds after SIGTERM. The gateway hands over (with
+ha.enabled), then closes its Quack listener and drains; shortly before the
+end of server.drainTimeout it answers the queries that still wait for their
+engine. Killed earlier, a request it has read ends without an answer, and
+the client may send the query again. An explicit value must therefore be
+greater than quackmux.shutdownSeconds. Prints nothing.
 */}}
 {{- define "quackmux.checkGracePeriod" -}}
-{{- $cfg := fromYaml (include "quackmux.config" .) -}}
-{{- $shutdown := include "quackmux.seconds" (dig "server" "shutdownTimeout" nil $cfg) | default "30" | int64 -}}
+{{- if not (kindIs "invalid" .Values.terminationGracePeriodSeconds) -}}
+{{- $shutdown := include "quackmux.shutdownSeconds" . | int64 -}}
 {{- if le (int64 .Values.terminationGracePeriodSeconds) $shutdown -}}
-{{- fail (printf "terminationGracePeriodSeconds %v must be greater than server.shutdownTimeout of the configuration (%ds), with a margin (45 for the default 30s): the kubelet would kill the gateway before it has answered every request it read" .Values.terminationGracePeriodSeconds $shutdown) -}}
+{{- fail (printf "terminationGracePeriodSeconds %v must be greater than %s of the configuration (%ds), with a margin (leave it null to get %d): the kubelet would kill the gateway before it has answered every request it read" .Values.terminationGracePeriodSeconds (include "quackmux.gracePeriodSum" .) $shutdown (add $shutdown 15)) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

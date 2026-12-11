@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -213,5 +214,38 @@ func TestHeldSessionStaysClosed(t *testing.T) {
 	m.Reap()
 	if _, c, err := m.Resolve(id); err != nil || c == nil || c.Reason == "client disconnect" {
 		t.Fatalf("after the DISCONNECT: %+v, %v; want the tombstone expired", c, err)
+	}
+}
+
+// Peek opens an id without adopting its session: it names the user and
+// whether this process knows the session (open or closed).
+func TestPeek(t *testing.T) {
+	m, open := newTestManager(t, liveEngines{}, &recordingBackend{})
+	s := open()
+	id, err := m.sealer.Seal(Route{SessionID: s.ID, EngineUID: engine.UIDOf("e1"), BackendConnID: strings.Repeat("A", 32),
+		User: "alice", HeartbeatTimeout: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user, got, closed, err := m.Peek(id); err != nil || got != s || closed != nil || user != "alice" {
+		t.Fatalf("open session: user %q, session %v, closed %v, err %v", user, got, closed, err)
+	}
+	m.Close(s.ID, "admin", CloseMode{Force: true})
+	if _, got, closed, err := m.Peek(id); err != nil || got != nil || closed == nil || closed.Reason != "admin" {
+		t.Fatalf("closed session: session %v, closed %+v, err %v", got, closed, err)
+	}
+	other, err := m.sealer.Seal(Route{SessionID: NewSessionID(), EngineUID: engine.UIDOf("e1"), BackendConnID: strings.Repeat("B", 32),
+		User: "bob", HeartbeatTimeout: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user, got, closed, err := m.Peek(other); err != nil || got != nil || closed != nil || user != "bob" {
+		t.Fatalf("session of another process: user %q, session %v, closed %v, err %v", user, got, closed, err)
+	}
+	if n := len(m.List("", "")); n != 0 {
+		t.Fatalf("Peek adopted a session: %d open", n)
+	}
+	if _, _, _, err := m.Peek("qmnotanid"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("invalid id: %v", err)
 	}
 }

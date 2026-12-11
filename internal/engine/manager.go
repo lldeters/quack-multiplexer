@@ -37,6 +37,13 @@ var (
 	ErrEngineFailed = errors.New("engine failed")
 	ErrCannotLaunch = errors.New("no engine is available for this key and the provider cannot launch one")
 	ErrNotSynced    = errors.New("engine registry is not initialized yet")
+	// ErrNotLeader: this gateway may not create or claim engines (any
+	// more), and a session that waits for an engine to start gives up: the
+	// fence (SetFence) reports false - with leader election the lease is not
+	// fresh, without it the gateway is shutting down - or the context of
+	// Start ended (the leadership ended). Another gateway serves the key, or
+	// will. Nothing was attached; the client may connect again.
+	ErrNotLeader = errors.New("this gateway does not hold a fresh leader lease or is shutting down")
 )
 
 // SessionCloser is implemented by the session manager. The engine manager
@@ -101,6 +108,10 @@ type engine struct {
 	// launched is closed when the provider's Launch call returned; nil for
 	// engines this process did not launch (see terminateLocked).
 	launched chan struct{}
+	// launchFenced is set when the provider refused the launch because the
+	// fence reported false by then (ErrNotLeader): its waiters get
+	// ErrNotLeader, not ErrEngineFailed.
+	launchFenced bool
 }
 
 func (e *engine) touch(now time.Time) { e.lastUsed.Store(now.UnixNano()) }
@@ -123,12 +134,15 @@ func (e *engine) target() Target {
 
 // View is a snapshot of an engine.
 type View struct {
-	ID          string    `json:"id"`
-	Key         string    `json:"key"`
-	ShareLevel  string    `json:"shareLevel"`
-	Owner       string    `json:"owner"`
-	Subdomain   string    `json:"subdomain"`
-	Profile     string    `json:"profile"`
+	ID         string `json:"id"`
+	Key        string `json:"key"`
+	ShareLevel string `json:"shareLevel"`
+	Owner      string `json:"owner"`
+	Subdomain  string `json:"subdomain"`
+	Profile    string `json:"profile"`
+	// Size is the size the session chose within the profile's sizing
+	// (empty: the profile as configured).
+	Size        string    `json:"size,omitempty"`
 	PoolIndex   int       `json:"poolIndex"`
 	Warm        bool      `json:"warm"`
 	User        string    `json:"user,omitempty"`
@@ -200,14 +214,18 @@ type Manager struct {
 	log  *slog.Logger
 	met  *metrics.Metrics
 	now  func() time.Time
-	// fence, if set, must report true for Reconcile to act (see SetFence).
+	// fence, if set, must report true for Reconcile to act and for engines
+	// to be launched or claimed (see SetFence).
 	fence func() bool
+	// stopped is closed once the context of Start ended (see Start).
+	stopped  chan struct{}
+	stopOnce sync.Once
 
 	mu            sync.RWMutex
 	engines       map[string]*engine
 	byUID         map[UID]string
 	polling       map[Key]uint64
-	specHashes    map[string]string
+	specHashes    map[string]specHash
 	recoveryUntil time.Time
 	closer        SessionCloser
 	// warmFailures counts warm engines of a profile that failed in a row;
@@ -235,11 +253,12 @@ func NewManager(cfg *config.Config, prov Provider, log *slog.Logger, met *metric
 		engines:      map[string]*engine{},
 		byUID:        map[UID]string{},
 		polling:      map[Key]uint64{},
-		specHashes:   map[string]string{},
+		specHashes:   map[string]specHash{},
 		warmFailures: map[string]int{},
 		warmRetryAt:  map[string]time.Time{},
 		volumeOps:    map[Key]int{},
 		synced:       make(chan struct{}),
+		stopped:      make(chan struct{}),
 	}
 }
 
@@ -249,19 +268,49 @@ func (m *Manager) SetClock(now func() time.Time) { m.now = now }
 // SetSessionCloser wires the session manager.
 func (m *Manager) SetSessionCloser(c SessionCloser) { m.closer = c }
 
-// SetFence makes Reconcile do nothing while fence reports false. With leader
-// election it reports whether this process still holds a fresh lease
+// SetFence makes Reconcile do nothing while fence reports false, and Acquire
+// neither launch nor claim an engine then (ErrNotLeader); it still hands out
+// engines that serve the key. The provider checks the fence once more right
+// before it creates an instance (LaunchRequest.Fence). With leader election
+// fence reports whether this process still holds a fresh lease
 // (ha.Elector.Fresh): a leader that resumes after a freeze must not stop or
-// launch engines on its outdated view. Call it before Start.
+// launch engines on its outdated view. Without it, fence reports false once
+// the gateway shuts down: a replacement may run already (an evicted pod),
+// and the engines it launched or serves are not this process's to stop.
+// Call it before Start.
 func (m *Manager) SetFence(fence func() bool) { m.fence = fence }
+
+// stoppedNow reports whether the context of Start ended. The provider's
+// events and the reconcile loop have stopped then, and the registry is no
+// longer kept up to date.
+func (m *Manager) stoppedNow() bool {
+	select {
+	case <-m.stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// mayLaunch reports whether this manager may create or claim engines: the
+// context of Start has not ended, and the fence (SetFence) reports true. It
+// is the fence of every launch (LaunchRequest.Fence).
+func (m *Manager) mayLaunch() bool { return !m.stoppedNow() && m.leaseFresh() }
 
 // Provider returns the underlying provider.
 func (m *Manager) Provider() Provider { return m.prov }
 
 // Start runs the provider, recovers existing engines and starts the
 // reconcile loop. It returns once the registry is initialized; background
-// work stops when ctx is cancelled.
+// work stops when ctx is cancelled. With leader election ctx is the context
+// of the leadership: once it ended, sessions that wait for an engine to
+// start give up with ErrNotLeader (the provider's events no longer reach
+// the registry), and no engine is launched or claimed any more.
 func (m *Manager) Start(ctx context.Context) error {
+	go func() {
+		<-ctx.Done()
+		m.stopOnce.Do(func() { close(m.stopped) })
+	}()
 	go func() {
 		if err := m.prov.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			m.log.Error("engine provider stopped", "err", err)
@@ -518,7 +567,8 @@ func (m *Manager) setFailedLocked(e *engine, now time.Time, msg string) {
 	if msg != "" {
 		e.Message = msg
 	}
-	m.log.Warn("engine failed", "engine", e.ID, "key", e.Key.String(), "message", e.Message)
+	m.log.Warn("engine failed", "engine", e.ID, "key", e.Key.String(), "message", e.Message,
+		"kept_for", m.cfg.Engine.FailedRetention.Duration)
 }
 
 func (m *Manager) removeLocked(e *engine) {
@@ -535,9 +585,9 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 	if !m.Synced() {
 		return nil, ErrNotSynced
 	}
-	prof, ok := m.cfg.Profiles[key.Profile]
-	if !ok {
-		return nil, fmt.Errorf("unknown profile %q", key.Profile)
+	prof, err := m.profileFor(key)
+	if err != nil {
+		return nil, err
 	}
 	key.PoolIndex = 0
 	if key.ShareLevel != ShareConnection && prof.Pool.Size > 1 {
@@ -552,11 +602,11 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		e, err := m.reserve(ctx, key, user, prof, deadline)
+		e, owned, err := m.reserve(ctx, key, user, prof, deadline)
 		if err != nil {
 			return nil, err
 		}
-		lease, err := m.wait(ctx, e, deadline)
+		lease, err := m.wait(ctx, e, deadline, owned)
 		if err == nil {
 			return lease, nil
 		}
@@ -571,14 +621,16 @@ func (m *Manager) Acquire(ctx context.Context, key Key, user string) (*Lease, er
 var errRetry = errors.New("engine left service while waiting")
 
 // reserve finds, claims or launches the engine for key and reserves it.
-func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config.Profile, deadline time.Time) (*engine, error) {
+// owned reports whether this call claimed or launched it (rather than found
+// it serving the key).
+func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config.Profile, deadline time.Time) (*engine, bool, error) {
 	claimFailed, waitLogged := false, false
 	for {
 		m.mu.Lock()
 		if e := m.findLocked(key); e != nil {
 			e.Reserved++
 			m.mu.Unlock()
-			return e, nil
+			return e, false, nil
 		}
 		if prof.Persistence != nil {
 			// Only one engine may use the data volume of the key (see
@@ -586,18 +638,25 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 			// the key may get a new engine now.
 			waited, err := m.awaitPredecessorLocked(ctx, key, deadline, &waitLogged)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if waited {
 				continue
 			}
+		}
+		if !m.mayLaunch() {
+			// A deposed leader, or a gateway that shuts down, must neither
+			// create an engine nor take a warm one: the gateway that serves
+			// next manages the engines (see SetFence).
+			m.mu.Unlock()
+			return nil, false, ErrNotLeader
 		}
 		if key.ShareLevel == ShareConnection && !claimFailed {
 			// A claimed warm engine becomes the user's: the user limits
 			// apply, the profile's and the global engine count stay.
 			if err := m.checkUserLimitLocked(key.Profile, user); err != nil {
 				m.mu.Unlock()
-				return nil, err
+				return nil, false, err
 			}
 			if w := m.claimWarmLocked(key, user); w != nil {
 				w.Reserved++
@@ -617,27 +676,27 @@ func (m *Manager) reserve(ctx context.Context, key Key, user string, prof config
 					m.terminateLocked(w, "warm claim failed")
 					m.mu.Unlock()
 					if ctx.Err() != nil {
-						return nil, ctx.Err()
+						return nil, false, ctx.Err()
 					}
 					claimFailed = true
 					continue
 				}
-				return w, nil
+				return w, true, nil
 			}
 		}
 		if !m.prov.CanLaunch() {
 			m.mu.Unlock()
-			return nil, ErrCannotLaunch
+			return nil, false, ErrCannotLaunch
 		}
 		if err := m.checkLimitsLocked(key, user); err != nil {
 			m.mu.Unlock()
-			return nil, err
+			return nil, false, err
 		}
 		e := m.newEngineLocked(key, user, false)
 		e.Reserved = 1
 		m.mu.Unlock()
 		m.launch(e, prof)
-		return e, nil
+		return e, true, nil
 	}
 }
 
@@ -689,7 +748,9 @@ func (m *Manager) claimWarmLocked(key Key, user string) *engine {
 	inRecovery := m.now().Before(m.recoveryUntil)
 	now := m.now()
 	for _, e := range m.engines {
-		if !e.Warm || e.ProfileName != key.Profile || e.State != StateReady {
+		// Warm engines have the profile's own size; a session that chose
+		// another one starts its engine.
+		if !e.Warm || e.ProfileName != key.Profile || key.Size != "" || e.State != StateReady {
 			continue
 		}
 		if max := m.cfg.EngineMaxLifetime(e.ProfileName); max > 0 && now.Sub(e.CreatedAt) > max {
@@ -733,23 +794,62 @@ func (m *Manager) replaceOnSpecChange() bool {
 	return m.cfg.Engine.ReplaceOnSpecChange == nil || *m.cfg.Engine.ReplaceOnSpecChange
 }
 
-// currentSpecHashLocked caches the provider's spec hash per profile (the
-// configuration does not change at runtime).
-func (m *Manager) currentSpecHashLocked(profile string) (string, bool) {
-	if h, ok := m.specHashes[profile]; ok {
-		return h, true
+// profileFor returns the profile an engine of key runs: the configured
+// profile, scaled to the key's size (config.Config.SizedProfile).
+func (m *Manager) profileFor(key Key) (config.Profile, error) {
+	return m.sizedProfile(key.Profile, key.Size)
+}
+
+func (m *Manager) sizedProfile(profile, size string) (config.Profile, error) {
+	if size == "" {
+		prof, ok := m.cfg.Profiles[profile]
+		if !ok {
+			return config.Profile{}, fmt.Errorf("unknown profile %q", profile)
+		}
+		return prof, nil
 	}
-	prof, ok := m.cfg.Profiles[profile]
-	if !ok {
+	sz, err := config.ParseSize(size)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	return m.cfg.SizedProfile(profile, sz)
+}
+
+// currentSpecHashLocked caches the provider's spec hash per profile and size
+// (the configuration does not change at runtime). A size the profile no
+// longer allows has no current spec: its engines count as outdated. The
+// cache holds one entry per size in use; the sizes are bounded by the
+// profiles' sizing steps.
+func (m *Manager) currentSpecHashLocked(profile, size string) (string, bool) {
+	cacheKey := profile
+	if size != "" {
+		cacheKey += "\x00" + size // profile names may contain any character
+	}
+	if c, ok := m.specHashes[cacheKey]; ok {
+		return c.hash, c.ok
+	}
+	prof, err := m.sizedProfile(profile, size)
+	if err != nil {
+		if size == "" {
+			return "", false // unknown profile: nothing to cache
+		}
+		m.specHashes[cacheKey] = specHash{}
 		return "", false
 	}
 	h := m.prov.SpecHash(profile, prof)
-	m.specHashes[profile] = h
+	m.specHashes[cacheKey] = specHash{hash: h, ok: true}
 	return h, true
 }
 
+// specHash is a cached spec hash; ok is false for a size its profile does
+// not allow (any more). Providers without specs (static) hash to "".
+type specHash struct {
+	hash string
+	ok   bool
+}
+
 func (m *Manager) specCurrentLocked(e *engine) bool {
-	h, ok := m.currentSpecHashLocked(e.ProfileName)
+	h, ok := m.currentSpecHashLocked(e.ProfileName, e.Key.Size)
 	if !ok {
 		return false
 	}
@@ -834,7 +934,7 @@ func (m *Manager) checkUserLimitLocked(profile, user string) error {
 		return fmt.Errorf("%w: user %q already has %d engines (limits.maxEnginesPerUser)", ErrLimit, user, all)
 	}
 	if maxProfile > 0 && inScope >= maxProfile {
-		return fmt.Errorf("%w for profile %s: user %q already has %d engines of this size (profiles.%s.maxEnginesPerUser)",
+		return fmt.Errorf("%w for profile %s: user %q already has %d engines of this profile (profiles.%s.maxEnginesPerUser)",
 			ErrLimit, profile, user, inScope, scope)
 	}
 	return nil
@@ -850,7 +950,7 @@ func newToken() string {
 
 func (m *Manager) newEngineLocked(key Key, user string, warm bool) *engine {
 	now := m.now()
-	hash, _ := m.currentSpecHashLocked(key.Profile)
+	hash, _ := m.currentSpecHashLocked(key.Profile, key.Size)
 	e := &engine{
 		ID:          m.prov.NewID(key, warm),
 		Key:         key,
@@ -884,11 +984,11 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 		Profile:     prof,
 		Token:       e.Token,
 		SpecHash:    e.SpecHash,
-	}
-	if prof.Persistence != nil {
-		// Checked once more right before the instance is created: the lease
-		// may have gone stale since reserve checked it (persistence.go).
-		req.Fence = m.fence
+		// Checked once more right before the instance is created, for every
+		// profile: the lease may have gone stale, or the shutdown begun,
+		// since reserve or Reconcile checked it. For a persistent key a
+		// second engine would also open the data volume (persistence.go).
+		Fence: m.mayLaunch,
 	}
 	m.log.Info("launching engine", "engine", e.ID, "key", e.Key.String(), "warm", e.Warm, "user", e.User)
 	go func() {
@@ -900,6 +1000,7 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 			m.mu.Lock()
 			if m.engines[e.ID] == e && e.State == StateStarting {
 				msg := "launch failed: " + err.Error()
+				e.launchFenced = errors.Is(err, ErrNotLeader)
 				m.setFailedLocked(e, m.now(), msg)
 				// Remove whatever may have been half created.
 				m.terminateLocked(e, msg)
@@ -913,46 +1014,87 @@ func (m *Manager) launch(e *engine, prof config.Profile) {
 
 // wait blocks until a reserved engine is ready, at most until deadline if
 // that is set. On failure the reservation is dropped. errRetry asks Acquire
-// to pick another engine.
-func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lease, error) {
-	timeout := m.cfg.EngineStartupTimeout(e.ProfileName)
-	remaining := timeout - m.now().Sub(e.startedAt())
-	if !deadline.IsZero() {
-		remaining = min(remaining, time.Until(deadline))
-	}
-	if remaining < time.Second {
-		remaining = time.Second
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
+// to pick another engine. Once the context of Start ends (the leadership
+// ended), it gives up at once with ErrNotLeader: the provider's events no
+// longer reach the registry, so it would never see the engine become ready.
+// An engine that is ready by then is used all the same.
+//
+// The engine itself keeps starting; the gateway that serves next finds it by
+// its key. Not so the CONNECTION engine that this call launched or claimed
+// (owned): its key names a session id that only this process knows (the
+// handshake goes to the next gateway, which opens a session of its own), so
+// nobody would ever use it, and it would count against the user's engine
+// limits there. It is terminated instead (giveUpLocked).
+func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time, owned bool) (*Lease, error) {
+	// An engine that is ready already is used: select would pick at random
+	// between e.ready and m.stopped (a warm engine claimed while the
+	// leadership ended).
+	ready := false
 	select {
 	case <-e.ready:
-	case <-ctx.Done():
-		m.release(e.ID)
-		return nil, ctx.Err()
-	case <-timer.C:
-		m.release(e.ID)
-		// Why it is not ready, if the engine says (a pending pod, a
-		// listing that failed so far, see takeBaseline).
-		m.mu.RLock()
-		why := e.Message
-		m.mu.RUnlock()
-		if why != "" {
-			return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+		ready = true
+	default:
+	}
+	if !ready {
+		timeout := m.cfg.EngineStartupTimeout(e.ProfileName)
+		remaining := timeout - m.now().Sub(e.startedAt())
+		if !deadline.IsZero() {
+			remaining = min(remaining, time.Until(deadline))
 		}
-		return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
+		if remaining < time.Second {
+			remaining = time.Second
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-e.ready:
+		case <-ctx.Done():
+			m.release(e.ID)
+			return nil, ctx.Err()
+		case <-m.stopped:
+			m.mu.Lock()
+			m.giveUpLocked(e, owned)
+			m.mu.Unlock()
+			return nil, ErrNotLeader
+		case <-timer.C:
+			m.release(e.ID)
+			// Why it is not ready, if the engine says (a pending pod, a
+			// listing that failed so far, see takeBaseline).
+			m.mu.RLock()
+			why := e.Message
+			m.mu.RUnlock()
+			if why != "" {
+				return nil, fmt.Errorf("%w (%s): %s", ErrStartTimeout, timeout, why)
+			}
+			return nil, fmt.Errorf("%w (%s)", ErrStartTimeout, timeout)
+		}
 	}
 	m.mu.Lock()
 	// A reset of the engine (reset.go) ends within resetTimeout.
 	for e.resetDone != nil && m.engines[e.ID] == e {
 		done := e.resetDone
 		m.mu.Unlock()
+		over := false
 		select {
 		case <-done:
+			over = true
 		case <-e.gone:
-		case <-ctx.Done():
-			m.release(e.ID)
-			return nil, ctx.Err()
+			over = true
+		default:
+		}
+		if !over {
+			select {
+			case <-done:
+			case <-e.gone:
+			case <-ctx.Done():
+				m.release(e.ID)
+				return nil, ctx.Err()
+			case <-m.stopped:
+				m.mu.Lock()
+				m.giveUpLocked(e, owned)
+				m.mu.Unlock()
+				return nil, ErrNotLeader
+			}
 		}
 		m.mu.Lock()
 	}
@@ -965,20 +1107,53 @@ func (m *Manager) wait(ctx context.Context, e *engine, deadline time.Time) (*Lea
 	if e.State == StateDraining || e.resetFailed {
 		return nil, errRetry
 	}
+	if e.launchFenced {
+		// The fence turned false while the launch was under way: nothing
+		// was created (launch removed the record), and the engine did not
+		// fail.
+		return nil, ErrNotLeader
+	}
 	msg := e.Message
 	if msg == "" {
 		msg = string(e.State)
 	}
-	return nil, fmt.Errorf("%w: %s", ErrEngineFailed, msg)
+	// The engine's name leads operators to its log (kubectl logs), which a
+	// failed engine keeps for engine.failedRetention.
+	return nil, fmt.Errorf("%w: engine %s: %s", ErrEngineFailed, e.ID, msg)
 }
 
 func (m *Manager) release(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.releaseLocked(id)
+}
+
+func (m *Manager) releaseLocked(id string) {
 	if e := m.engines[id]; e != nil {
 		e.Reserved--
 		e.touch(m.now())
 	}
+}
+
+// reasonHandover is why a session's own CONNECTION engine is terminated when
+// the leadership ends while the session waits for it (see wait).
+const reasonHandover = "handover: the leadership ended while a session waited for its CONNECTION engine; " +
+	"its handshake goes to the gateway that serves next"
+
+// giveUpLocked drops the reservation of a session that stops waiting for e
+// because the leadership ended (wait). If e is the CONNECTION engine that
+// this session launched or claimed (owned), it is terminated: it belongs to
+// a session id that only this process knows. Terminating it touches nothing
+// of the gateway that serves next (Provider.Terminate is not fenced, and no
+// other session can use the engine). Engines of other share levels keep
+// starting: the gateway that serves next finds them by their key.
+func (m *Manager) giveUpLocked(e *engine, owned bool) {
+	m.releaseLocked(e.ID)
+	if !owned || e.Key.ShareLevel != ShareConnection || m.engines[e.ID] != e ||
+		e.Warm || e.Sessions > 0 || e.Reserved > 0 || e.State == StateTerminating {
+		return
+	}
+	m.terminateLocked(e, reasonHandover)
 }
 
 // Lookup returns the routing target of an engine. Sessions may keep using
@@ -1185,7 +1360,7 @@ func terminationLabel(reason string) string {
 	if strings.Contains(reason, GatewayDeadlinePassed) {
 		return "expired"
 	}
-	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset"} {
+	for _, p := range []string{"idle", "drained", "failed", "launch failed", "warm", "admin", "startup timeout", "replaced", "reset", "handover"} {
 		if len(reason) >= len(p) && reason[:len(p)] == p {
 			return p
 		}
@@ -1219,7 +1394,7 @@ func (m *Manager) Get(id string) (View, bool) {
 func (m *Manager) viewLocked(e *engine) View {
 	return View{
 		ID: e.ID, Key: e.Key.String(), ShareLevel: string(e.Key.ShareLevel), Owner: e.Key.Owner,
-		Subdomain: e.Key.Subdomain, Profile: e.ProfileName, PoolIndex: e.Key.PoolIndex, Warm: e.Warm,
+		Subdomain: e.Key.Subdomain, Profile: e.ProfileName, Size: e.Key.Size, PoolIndex: e.Key.PoolIndex, Warm: e.Warm,
 		User: e.User, State: e.State, Endpoint: e.Endpoint, CreatedAt: e.CreatedAt, ReadyAt: e.ReadyAt,
 		StateSince: e.StateSince, LastUsed: e.idleSince(), Message: e.Message, Recovered: e.Recovered,
 		Sessions: e.Sessions, Reserved: e.Reserved, InFlight: e.inFlight.Load(), SpecHash: e.SpecHash,
@@ -1249,7 +1424,7 @@ func (m *Manager) reconcileLoop(ctx context.Context) {
 // periodically and may be called directly (tests).
 func (m *Manager) Reconcile() {
 	if m.fence != nil && !m.fence() {
-		m.log.Debug("not reconciling engines: the leader lease is not fresh")
+		m.log.Debug("not reconciling engines: the leader lease is not fresh, or the gateway is shutting down")
 		return
 	}
 	now := m.now()

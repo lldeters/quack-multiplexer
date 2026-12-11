@@ -35,6 +35,10 @@ server:
   # and sessions do not survive a gateway restart. Required for ha.enabled.
   sessionKeyFile: ""
   # sessionKeyFile: /etc/quackmux/session/key
+  # Earlier session keys: ids sealed with them still open, new ids are
+  # sealed with the current key. Rotating the key without ending sessions:
+  # deploy/kubernetes/README.md, "Session-Key wechseln".
+  # previousSessionKeyFiles: [/etc/quackmux/session/previous]
   # Text returned on GET / (without authentication).
   banner: "This is a quackmux gateway for DuckDB Quack. Use ATTACH 'quack:...' to connect here.\n"
   # CORS origins for DuckDB-Wasm clients, like the stock Quack server.
@@ -48,8 +52,21 @@ server:
   # Keep-alive timeout of idle client connections (the stock
   # quack_server_keep_alive_timeout).
   idleTimeout: 300s
-  # Graceful shutdown: time in-flight requests get to finish.
-  shutdownTimeout: 30s
+  # Drain at shutdown: how long the requests in flight may still run after
+  # the Quack listener closed (default 30s; with ha.enabled 9m, where a
+  # successor serves meanwhile). The gateway deregisters, accepts nothing
+  # new, finishes what runs and only then ends. Shortly before the end
+  # (a quarter of it, at most 5s), queries that still wait for their engine
+  # get an error and are cancelled on the engine; what still runs at the end
+  # is cut off. Without ha.enabled a rollout (strategy Recreate) starts the
+  # new gateway only once the old one has ended: every second of the drain
+  # is an outage. terminationGracePeriodSeconds of the pod must exceed it
+  # (with ha.enabled: ha.handoverTimeout + 2s for the label removal +
+  # ha.deregistrationDelay + drainTimeout) by a margin. With ha.enabled,
+  # raise it or leave it out.
+  # The former name shutdownTimeout still works when drainTimeout is not
+  # set; validate warns.
+  drainTimeout: 30s
 
   # HTTP client of the gateway towards the engines.
   upstream:
@@ -178,6 +195,11 @@ defaults:
   subdomain: default
   # Must be defined under profiles.
   profile: default
+  # Engine size (profiles.<name>.sizing) unless the client or an override
+  # asks for one; applies only where the profile lets the share level choose
+  # it and the value fits its bounds.
+  # memory: 8Gi
+  # cpu: "2"
 
 # Defaults and restrictions per user or group. The first entry that matches
 # (user name, "*" for everybody, or one of the user's groups) wins.
@@ -189,6 +211,11 @@ overrides: []
 #       shareLevel: GROUP
 #       subdomain: default
 #       profile: default
+#       # Engine size (profiles.<name>.sizing); applies only where the
+#       # profile lets the share level choose it and the value fits, else
+#       # the global default applies.
+#       memory: 16Gi
+#       cpu: "4"
 #   - users: [etl-bot]
 #     groups: []
 #     defaults:
@@ -555,6 +582,25 @@ profiles:
     maxEnginesPerUser: 0
     # maxEngines: 4
     # maxEnginesPerUser: 1
+    # Lets clients choose the size of their engine with the token options
+    # memory and cpu (headers X-Quackmux-Memory, X-Quackmux-Cpu), e.g.
+    # TOKEN '<token>?memory=12Gi&cpu=3'. The profile is the template: memory
+    # replaces the memory limit of the engine container (its request without
+    # a limit) and scales the request, memory_limit, max_temp_directory_size
+    # and the ephemeral-storage limit by the same factor; cpu replaces the CPU
+    # request (its limit without a request) and scales a CPU limit and
+    # threads. Requests are rounded up to a multiple of step and must lie
+    # between min (default: step) and max (required). Every size is an engine
+    # of its own (never from the warm pool); maxEngines and maxEnginesPerUser
+    # count all sizes of the profile together. Not with persistence or the
+    # static provider. null = clients cannot choose a size.
+    sizing: null
+    # sizing:
+    #   # Share levels whose sessions may choose a size (default CONNECTION
+    #   # and USER; GROUP and SERVER engines keep the profile's size).
+    #   shareLevels: [CONNECTION, USER]
+    #   memory: {min: 1Gi, max: 32Gi, step: 1Gi}     # step default 256Mi
+    #   cpu: {min: 500m, max: "8", step: 500m}       # step default 250m
     # Lifecycle overrides (null = the engine.* value).
     startupTimeout: null
     # startupTimeout: 10m
@@ -745,7 +791,9 @@ audit:
 # provider.type kubernetes, a shared session key, the gateway running as a
 # pod (POD_NAME and POD_NAMESPACE from the downward API), "patch" on pods in
 # its namespace, get, create and update on the lease, and list and watch on
-# the engine pods; without them the gateway does not start.
+# the engine pods; without them the gateway does not start. To relay
+# requests to the leader it also gets the leader's pod (its readiness and
+# IP) and reaches it on the Quack port.
 ha:
   enabled: false
   # Name of the Lease ("" = quackmux-<provider.kubernetes.instance>). Do not
@@ -766,12 +814,26 @@ ha:
   # so that the replicas that run already take over first
   # (deploy/kubernetes/README.md, "Rollout").
   retryPeriod: 2s
-  # A leader that shuts down keeps answering new connections this long after
-  # it removed its label: until kube-proxy has caught up, it still sends them
-  # to the old pod, where they would hang in connect once the pod is gone.
-  # Counts towards server.shutdownTimeout and must be shorter (default 3s,
-  # at most half of server.shutdownTimeout; 0s = off).
+  # A leader that shuts down keeps its Quack listener open this long after
+  # it removed its label and relays the requests that reach it to its
+  # successor (without one: refuses them): until kube-proxy has caught up,
+  # it still sends new connections to the old pod, where they would hang in
+  # connect once the pod is gone (default 3s; 0s = off). The drain
+  # (server.drainTimeout) starts after it.
   deregistrationDelay: 3s
+  # Bounds the handover of a leader that shuts down (make-before-break): it
+  # releases the lease at once but keeps its label and readiness, holds the
+  # requests that reach it and relays them once a successor serves, at most
+  # this long from the start of the shutdown (the release of the lease
+  # included); then it refuses them ("no gateway served within
+  # ha.handoverTimeout"). A follower holds the requests that reach it as
+  # long. Must be above 0 and below 30s, the http_timeout after which
+  # clients that pin ssl_fingerprint give up on a request. A follower takes
+  # a released lease over at its next attempt, up to 2.2 x retryPeriod
+  # later, and then needs a few seconds until it serves: below 2.2 x
+  # retryPeriod + 3s handovers often give up (validate warns), so a
+  # retryPeriod above about 12s does not fit.
+  handoverTimeout: 20s
 
 # -----------------------------------------------------------------------------
 # Logging (to stderr).

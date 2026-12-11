@@ -229,11 +229,15 @@ func (m *Manager) revoked(s *Session, now time.Time) string {
 	return m.revoker.Revoked(s.User, s.credential, group, now)
 }
 
-// SetFence makes Reap do nothing while fence reports false. With leader
-// election it reports whether this process still holds a fresh lease
-// (ha.Elector.Fresh): a leader that resumes after a freeze sees the
-// heartbeats of its sessions missing, because the new leader received them,
-// and must not close those sessions on the engines. Call it before Run.
+// SetFence makes Reap close no session while fence reports false: it only
+// keeps the engine leases of the sessions with requests in flight alive
+// (see Reap). With leader election fence reports whether this process still
+// holds a fresh lease (ha.Elector.Fresh): a leader that resumes after a
+// freeze sees the heartbeats of its sessions missing, because the new
+// leader received them, and must not close those sessions on the engines.
+// Without it, fence reports false once the gateway shuts down: a
+// replacement may serve the sessions already (an evicted pod). Call it
+// before Run.
 func (m *Manager) SetFence(fence func() bool) { m.fence = fence }
 
 // SetCloseHook makes f run after a session was closed, for whatever reason,
@@ -388,6 +392,28 @@ func (m *Manager) Resolve(connID string) (*Session, *Closed, error) {
 		return nil, &c, nil
 	}
 	return m.adopt(route)
+}
+
+// Peek opens a connection id without adopting its session: it returns the
+// user sealed into the id and, if this process knows the session, the open
+// session or how it closed (both nil otherwise). A gateway that hands over
+// answers the heartbeats of the sessions it knows, and relays the rest to
+// its successor with the user for the buffer budget. err is ErrInvalidID
+// for an id that no configured key sealed.
+func (m *Manager) Peek(connID string) (user string, s *Session, closed *Closed, err error) {
+	route, err := m.sealer.Open(connID)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	m.mu.RLock()
+	s = m.sessions[route.SessionID]
+	t, dead := m.tombstones[route.SessionID]
+	m.mu.RUnlock()
+	if s == nil && dead {
+		c := t.Closed
+		closed = &c
+	}
+	return route.User, s, closed, nil
 }
 
 func (m *Manager) adopt(route Route) (*Session, *Closed, error) {
@@ -823,9 +849,16 @@ func (m *Manager) ClosedByClient(s *Session) {
 
 // ClosedByBackend records that the engine no longer knows the connection.
 // The DISCONNECT is best effort: should the engine still have the
-// connection after all, it is not left behind.
+// connection after all, it is not left behind. While the fence reports
+// false (SetFence) it is not sent: the session ends here, as it has on the
+// engine, but this process acts on no engine connection any more; one the
+// engine kept after all belongs to the gateway that serves now.
 func (m *Manager) ClosedByBackend(s *Session, msg string) {
-	m.close(s, "backend closed the connection: "+msg, CloseMode{Force: true, Disconnect: true, gone: true}, nil)
+	mode := CloseMode{Force: true, Disconnect: true, gone: true}
+	if !m.fresh() {
+		mode.Disconnect = false
+	}
+	m.close(s, "backend closed the connection: "+msg, mode, nil)
 }
 
 // EngineGone implements engine.SessionCloser.
@@ -856,13 +889,25 @@ func (m *Manager) byEngine(engineID string) []*Session {
 
 // Reap applies session timeouts. It runs periodically (Run) and may be
 // called directly (tests).
+//
+// While the fence reports false (SetFence) it closes nothing, also no
+// tombstone expires: the sessions may be served by another gateway by now.
+// It only keeps the engine leases of the sessions with requests in flight
+// alive. Those requests still run through this process (a drain), and a
+// long PREPARE or FETCH carries no message the engine renews the lease by:
+// without the keep-alives, a drain longer than
+// session.backendHeartbeatTimeout would lose the connection under them.
+// The keep-alives only renew the lease; a connection the engine reports
+// gone ends the session here, without a DISCONNECT (ClosedByBackend).
 func (m *Manager) Reap() {
-	if m.fence != nil && !m.fence() {
-		m.log.Debug("not applying session timeouts: the leader lease is not fresh")
-		return
-	}
 	now := m.now()
 	sc := m.cfg.Session
+	if !m.fresh() {
+		m.log.Debug("not applying session timeouts: the leader lease is not fresh, or the gateway is shutting down; " +
+			"only keeping the engine connections of sessions with requests in flight alive")
+		m.keepAliveInFlight(now)
+		return
+	}
 	m.mu.RLock()
 	all := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -901,10 +946,7 @@ func (m *Manager) Reap() {
 		// PREPARE or FETCH carries none while it runs: keep-alives go out
 		// with requests in flight as well, like the stock client's
 		// heartbeats.
-		if every := sc.BackendHeartbeatTimeout.Duration / 3; every > 0 &&
-			now.Sub(time.Unix(0, s.lastBackend.Load())) > every {
-			m.keepAlive(s, now)
-		}
+		m.keepAliveDue(s, now)
 	}
 
 	ttl := sc.TombstoneTTL.Duration
@@ -915,6 +957,31 @@ func (m *Manager) Reap() {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// keepAliveInFlight sends the keep-alives that are due for the sessions
+// with requests in flight, and does nothing else (Reap while fenced).
+func (m *Manager) keepAliveInFlight(now time.Time) {
+	m.mu.RLock()
+	all := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		all = append(all, s)
+	}
+	m.mu.RUnlock()
+	for _, s := range all {
+		if s.InFlight() > 0 {
+			m.keepAliveDue(s, now)
+		}
+	}
+}
+
+// keepAliveDue sends a keep-alive for s if its engine lease was last renewed
+// more than a third of session.backendHeartbeatTimeout ago.
+func (m *Manager) keepAliveDue(s *Session, now time.Time) {
+	if every := m.cfg.Session.BackendHeartbeatTimeout.Duration / 3; every > 0 &&
+		now.Sub(time.Unix(0, s.lastBackend.Load())) > every {
+		m.keepAlive(s, now)
+	}
 }
 
 // InFlight returns the number of requests in flight.

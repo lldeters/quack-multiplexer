@@ -139,6 +139,29 @@ func TestFailedStartupIsReported(t *testing.T) {
 	waitFor(t, "removal", func() bool { return len(m.List()) == 0 })
 }
 
+// A start that fails names the engine, whose log tells why.
+func TestFailedStartNamesTheEngine(t *testing.T) {
+	prov := fake.New()
+	prov.NeverReady = true
+	m, _ := newManager(t, "engine: {startupTimeout: 1m}\n", prov)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := m.Acquire(context.Background(), userKey, "alice")
+		errc <- err
+	}()
+	waitFor(t, "launch", func() bool { return len(prov.IDs()) == 1 })
+	id := prov.IDs()[0]
+	const why = "engine container terminated: Error (exit code 1): the init SQL failed (DuckDB exit status 1)"
+	prov.Emit(id, engine.PhaseFailed, why)
+	err := <-errc
+	if !errors.Is(err, engine.ErrEngineFailed) {
+		t.Fatalf("got %v, want ErrEngineFailed", err)
+	}
+	if want := "engine failed: engine " + id + ": " + why; err.Error() != want {
+		t.Fatalf("error %q, want %q", err, want)
+	}
+}
+
 func TestEngineGoneNotifiesSessions(t *testing.T) {
 	prov := fake.New()
 	m, rec := newManager(t, "", prov)

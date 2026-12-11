@@ -52,6 +52,10 @@ type ServerConfig struct {
 	// the file. Without either, a random key is generated and sessions do not
 	// survive a gateway restart.
 	SessionKeyFile string `json:"sessionKeyFile,omitempty"`
+	// PreviousSessionKeyFiles hold earlier session keys: connection ids
+	// sealed with them still open, new ones are sealed with the current key.
+	// For rotating the key without ending sessions.
+	PreviousSessionKeyFiles []string `json:"previousSessionKeyFiles,omitempty"`
 	// Banner is returned on GET /.
 	Banner string `json:"banner,omitempty"`
 	// AllowedOrigins for CORS (DuckDB-Wasm clients). Default ["*"] like the
@@ -68,10 +72,24 @@ type ServerConfig struct {
 	// IdleTimeout for keep-alive client connections (default 300s, the stock
 	// quack_server_keep_alive_timeout).
 	IdleTimeout Duration `json:"idleTimeout,omitempty"`
-	// ShutdownTimeout bounds the graceful drain of in-flight requests.
+	// DrainTimeout is how long the requests in flight may still run after
+	// the Quack listener closed at shutdown (default 30s; with ha.enabled
+	// 9m, within the 10 min to which the cluster autoscaler caps the grace
+	// period of an eviction). Shortly before it ends, the gateway answers
+	// the queries that still wait for their engine with an error, so that
+	// no client sends one again; what still runs at the end is cut off. 0s:
+	// no drain. Without leader election every second of it is an outage of
+	// a rollout (strategy Recreate).
+	DrainTimeout Duration `json:"drainTimeout,omitempty"`
+	// ShutdownTimeout is the deprecated name of DrainTimeout, used when
+	// DrainTimeout is not set.
 	ShutdownTimeout Duration `json:"shutdownTimeout,omitempty"`
 	// Upstream configures the gateway's HTTP client towards engines.
 	Upstream UpstreamConfig `json:"upstream"`
+
+	// drainTimeoutFromAlias records that DrainTimeout was taken from
+	// ShutdownTimeout (for the warning).
+	drainTimeoutFromAlias bool
 }
 
 // TLSConfig enables HTTPS on a listener.
@@ -186,6 +204,10 @@ type SessionOptions struct {
 	ShareLevel string `json:"shareLevel,omitempty"`
 	Subdomain  string `json:"subdomain,omitempty"`
 	Profile    string `json:"profile,omitempty"`
+	// Memory and CPU choose the engine size like the token options memory
+	// and cpu, within the profile's sizing (profiles.<name>.sizing).
+	Memory string `json:"memory,omitempty"`
+	CPU    string `json:"cpu,omitempty"`
 }
 
 // Override adjusts defaults and permissions for some users or groups.
@@ -392,6 +414,9 @@ type Profile struct {
 	PostStartSQL string `json:"postStartSQL,omitempty"`
 	// Settings are applied with SET before the server starts.
 	Settings map[string]string `json:"settings,omitempty"`
+	// Sizing lets clients choose memory and CPU of their engine per session
+	// (token options memory and cpu) within bounds; nil: they cannot.
+	Sizing *SizingConfig `json:"sizing,omitempty"`
 	// Pool spreads sessions of one key over several engines.
 	Pool PoolConfig `json:"pool,omitempty"`
 	// WarmPool keeps idle engines ready for CONNECTION share level.
@@ -527,12 +552,36 @@ type HAConfig struct {
 	// DeregistrationDelay is how long a leader that shuts down keeps its
 	// Quack listener open after it removed its leader label: until
 	// kube-proxy has caught up, it still sends new connections to the pod,
-	// which then get an answer at once instead of hanging in connect once
-	// the pod is gone. It counts towards server.shutdownTimeout and must be
-	// shorter (default 3s, at most half of server.shutdownTimeout; 0s turns
-	// it off).
+	// whose requests are then relayed to the successor (without one,
+	// answered with an error) instead of hanging in connect once the pod is
+	// gone (default 3s; 0s turns it off). The drain (server.drainTimeout)
+	// starts after it.
 	DeregistrationDelay Duration `json:"deregistrationDelay,omitempty"`
+	// HandoverTimeout bounds the handover of a leader that shuts down: the
+	// release of the lease and the wait for a successor that serves take at
+	// most this long together (default 20s). It must stay below 30s, the
+	// http_timeout after which clients that pin ssl_fingerprint give up on a
+	// request, and should be at least 2.2 x retryPeriod + 3s, the time a
+	// follower may need to take a released lease over and serve (Warnings).
+	// The grace period of the pod covers it: ha.handoverTimeout + 2s (the
+	// removal of the leader label) + ha.deregistrationDelay +
+	// server.drainTimeout plus a margin (ShutdownBudget).
+	HandoverTimeout Duration `json:"handoverTimeout,omitempty"`
 }
+
+// Defaults of server.drainTimeout without and with leader election, and of
+// ha.handoverTimeout and ha.deregistrationDelay.
+const (
+	DefaultDrainTimeout        = 30 * time.Second
+	DefaultHADrainTimeout      = 9 * time.Minute
+	DefaultHandoverTimeout     = 20 * time.Second
+	DefaultDeregistrationDelay = 3 * time.Second
+)
+
+// MaxHandoverTimeout is the bound of ha.handoverTimeout (exclusive): the
+// default http_timeout of DuckDB clients that pin ssl_fingerprint
+// (docs/research-notes.md), after which they give up on a request.
+const MaxHandoverTimeout = 30 * time.Second
 
 // LogConfig controls logging.
 type LogConfig struct {
@@ -622,7 +671,20 @@ func (c *Config) ApplyDefaults() {
 	setInt(&s.MaxHandshakeBytes, 64<<10)
 	setDur(&s.ReadHeaderTimeout, 30*time.Second)
 	setDur(&s.IdleTimeout, 300*time.Second)
-	setDur(&s.ShutdownTimeout, 30*time.Second)
+	if !s.DrainTimeout.IsSet() && s.ShutdownTimeout.IsSet() {
+		// The deprecated name.
+		s.DrainTimeout, s.drainTimeoutFromAlias = s.ShutdownTimeout, true
+	}
+	if c.HA.Enabled {
+		// A successor serves meanwhile, so the drain delays nobody; with the
+		// handover it stays within the cap of the cluster autoscaler
+		// (shutdownWarnings).
+		setDur(&s.DrainTimeout, DefaultHADrainTimeout)
+	} else {
+		// Without leader election every second of the drain is an outage of
+		// a rollout (Recreate).
+		setDur(&s.DrainTimeout, DefaultDrainTimeout)
+	}
 	setStr(&s.Banner, "This is a quackmux gateway for DuckDB Quack. Use ATTACH 'quack:...' to connect here.\n")
 	if s.AllowedOrigins == nil {
 		if c.Auth.Mode == "none" {
@@ -768,10 +830,10 @@ func (c *Config) ApplyDefaults() {
 	setDur(&h.LeaseDuration, 15*time.Second)
 	setDur(&h.RenewDeadline, 10*time.Second)
 	setDur(&h.RetryPeriod, 2*time.Second)
-	// The delay counts towards server.shutdownTimeout: by default 3s, but
-	// at most half of it, so that a short shutdown timeout stays valid
-	// without the setting and leaves time to drain.
-	setDur(&h.DeregistrationDelay, min(3*time.Second, max(s.ShutdownTimeout.Duration, 0)/2))
+	// The drain (server.drainTimeout) starts only after the handover and
+	// the delay, so neither takes time from it.
+	setDur(&h.DeregistrationDelay, DefaultDeregistrationDelay)
+	setDur(&h.HandoverTimeout, DefaultHandoverTimeout)
 
 	setStr(&c.Log.Level, "info")
 	setStr(&c.Log.Format, "json")
@@ -808,6 +870,19 @@ func (c *Config) Validate() error {
 	if _, ok := c.Profiles[c.Defaults.Profile]; !ok {
 		add("defaults.profile %q is not defined in profiles", c.Defaults.Profile)
 	}
+	checkSizeDefaults := func(field string, d SessionOptions) {
+		if d.Memory != "" {
+			if _, err := ParseMemoryOption(d.Memory); err != nil {
+				add("%s.memory: %v", field, err)
+			}
+		}
+		if d.CPU != "" {
+			if _, err := ParseCPUOption(d.CPU); err != nil {
+				add("%s.cpu: %v", field, err)
+			}
+		}
+	}
+	checkSizeDefaults("defaults", c.Defaults)
 	for i, o := range c.Overrides {
 		if len(o.Users) == 0 && len(o.Groups) == 0 {
 			add("overrides[%d] matches nobody (set users or groups)", i)
@@ -820,6 +895,7 @@ func (c *Config) Validate() error {
 				add("overrides[%d].defaults.profile %q is not defined", i, o.Defaults.Profile)
 			}
 		}
+		checkSizeDefaults(fmt.Sprintf("overrides[%d].defaults", i), o.Defaults)
 		for _, l := range o.AllowedShareLevels {
 			checkLevel(fmt.Sprintf("overrides[%d].allowedShareLevels", i), l)
 		}
@@ -933,6 +1009,9 @@ func (c *Config) Validate() error {
 		if p.Persistence != nil {
 			errs = append(errs, validatePersistence(name, p, c.Provider.Type)...)
 		}
+		if p.Sizing != nil {
+			errs = append(errs, validateSizing(name, p, c.Provider.Type)...)
+		}
 		if p.ResetOnIdle && c.Provider.Type == "static" {
 			add("profiles.%s.resetOnIdle needs a provider that launches engines (kubernetes or process): the gateway "+
 				"stops an engine whose reset fails", name)
@@ -949,15 +1028,32 @@ func (c *Config) Validate() error {
 	if c.HA.Enabled && c.Provider.Type != "kubernetes" {
 		add("ha.enabled requires provider.type=kubernetes")
 	}
+	if len(c.Server.PreviousSessionKeyFiles) > 0 && c.Server.SessionKeyFile == "" && os.Getenv("QUACKMUX_SESSION_KEY") == "" {
+		add("server.previousSessionKeyFiles needs a current session key (server.sessionKeyFile or QUACKMUX_SESSION_KEY)")
+	}
+	for i, f := range c.Server.PreviousSessionKeyFiles {
+		if strings.TrimSpace(f) == "" {
+			add("server.previousSessionKeyFiles[%d] is empty", i)
+		}
+	}
 	if c.HA.Enabled && c.Server.SessionKeyFile == "" && os.Getenv("QUACKMUX_SESSION_KEY") == "" {
 		add("ha.enabled requires a shared session key (server.sessionKeyFile or QUACKMUX_SESSION_KEY)")
 	}
-	if d := c.HA.DeregistrationDelay.Duration; d < 0 {
+	if d := c.Server.DrainTimeout.Duration; d < 0 {
+		field := "server.drainTimeout"
+		if c.Server.drainTimeoutFromAlias {
+			field = "server.shutdownTimeout"
+		}
+		add("%s must not be negative", field)
+	}
+	if c.HA.DeregistrationDelay.Duration < 0 {
 		add("ha.deregistrationDelay must not be negative")
-	} else if c.HA.Enabled && d > 0 && d >= c.Server.ShutdownTimeout.Duration {
-		// The delay counts towards the shutdown deadline; the drain of the
-		// in-flight requests follows it.
-		add("ha.deregistrationDelay (%s) must be shorter than server.shutdownTimeout (%s)", d, c.Server.ShutdownTimeout.Duration)
+	}
+	if d := c.HA.HandoverTimeout.Duration; d <= 0 || d >= MaxHandoverTimeout {
+		// Clients that pin ssl_fingerprint give up on a request after
+		// http_timeout, 30s by default.
+		add("ha.handoverTimeout (%s) must be positive and below %s, the http_timeout of clients that pin ssl_fingerprint",
+			d, MaxHandoverTimeout)
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":
