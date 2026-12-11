@@ -790,7 +790,9 @@ audit:
 # provider.type kubernetes, a shared session key, the gateway running as a
 # pod (POD_NAME and POD_NAMESPACE from the downward API), "patch" on pods in
 # its namespace, get, create and update on the lease, and list and watch on
-# the engine pods; without them the gateway does not start.
+# the engine pods; without them the gateway does not start. To relay
+# requests to the leader it also gets the leader's pod (its readiness and
+# IP) and reaches it on the Quack port.
 ha:
   enabled: false
   # Name of the Lease ("" = quackmux-<provider.kubernetes.instance>). Do not
@@ -811,14 +813,21 @@ ha:
   # so that the replicas that run already take over first
   # (deploy/kubernetes/README.md, "Rollout").
   retryPeriod: 2s
-  # A leader that shuts down keeps answering new connections this long after
-  # it removed its label: until kube-proxy has caught up, it still sends them
-  # to the old pod, where they would hang in connect once the pod is gone
-  # (default 3s; 0s = off). The drain (server.drainTimeout) starts after it.
+  # A leader that shuts down keeps its Quack listener open this long after
+  # it removed its label and relays the requests that reach it to its
+  # successor (without one: refuses them): until kube-proxy has caught up,
+  # it still sends new connections to the old pod, where they would hang in
+  # connect once the pod is gone (default 3s; 0s = off). The drain
+  # (server.drainTimeout) starts after it.
   deregistrationDelay: 3s
-  # Bounds the handover of a leader that shuts down: it waits at most this
-  # long for a successor that serves. Must stay below 30s, the http_timeout
-  # after which clients that pin ssl_fingerprint give up on a request.
+  # Bounds the handover of a leader that shuts down (make-before-break): it
+  # releases the lease at once but keeps its label and readiness, holds the
+  # requests that reach it and relays them once a successor serves, at most
+  # this long from the start of the shutdown; then it refuses them ("no
+  # gateway served within ha.handoverTimeout"). A follower holds the
+  # requests that reach it as long. Must be above 0 and below 30s, the
+  # http_timeout after which clients that pin ssl_fingerprint give up on a
+  # request.
   handoverTimeout: 20s
 
 # -----------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-# Übergabe: quackmux weiterbauen (Stand 2026-12-08, Release 0.2.0)
+# Übergabe: quackmux weiterbauen (Stand 2026-12-11, Release 0.2.0)
 
 Diese Datei ist der Übergabeprompt für eine neue Claude-Code-Session in der Cloud. Sie ist vollständig und
 braucht keinen weiteren Kontext.
@@ -90,6 +90,10 @@ Diese Regeln nicht brechen:
    per Keepalive, auch während langer Requests.
 7. **Fremde oder unbekannte Connection-IDs nie weiterleiten.** Nur versiegelte IDs (AES-GCM) werden geroutet.
 8. Doku für Nutzer und Betreiber auf Deutsch, Code-Kommentare auf Englisch.
+9. **Weiterleiten zwischen Replikas (HA): höchstens ein Weg, ein Body höchstens einmal.** Ein Request mit
+   `X-Quackmux-Relay` wird nie erneut weitergeleitet. Ein Body, der beim Weiterleiten hinausging, wird nie erneut
+   gesendet, außer die Gegenseite hat ihn mit „gateway is not ready“ abgelehnt (dann lief er nicht); nach einem
+   Abbruch bekommt der Client einen Fehler, der sagt, dass der Request gelaufen sein kann (Regel 2).
 
 ## Was das Review geändert hat
 
@@ -149,7 +153,62 @@ Regressionstests:
   einen Pod mit altem Template. Der gewann die Lease mitunter gegen den neuen Follower, und der Rollout stand
   wieder. Ein frisch gestarteter Prozess bewirbt sich jetzt erst nach `3 × ha.retryPeriod`.
 
-Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht mehr ready.
+Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht mehr ready (ein HA-Leader seit
+der make-before-break-Übergabe erst, wenn sein Nachfolger bedient).
+
+## Make-before-break-Übergabe (F2, nach 0.2.0)
+
+Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders (Rollout, `kubectl delete pod`,
+`kubectl drain`) ist für Clients nur eine Verzögerung, kein Fehler. Code in `cmd/quackmux/handover.go`,
+`internal/proxy/hold.go`, `internal/proxy/relay.go`, `internal/ha/peer.go`; Beschreibung in
+[docs/design.md](design.md), Abschnitt 6 („Geordnete Übergabe“, „Weiterleiten“), Betrieb in
+`deploy/kubernetes/README.md`, „Hochverfügbarkeit“.
+
+* **Reihenfolge:** Der Leader gibt beim SIGTERM sofort die Lease frei, behält aber Label und Readiness (kube-proxy
+  ≥ 1.28 routet weiter auf den beendeten, noch bedienenden Pod), hält neue Requests an und leitet sie an den
+  Nachfolger weiter, sobald der bedient (höchstens `ha.handoverTimeout`, Default 20 s). Erst dann entfernt er sein
+  Label, leitet noch `ha.deregistrationDelay` (3 s) weiter, schließt den Listener und lässt laufende Requests bis
+  `server.drainTimeout` (neu, mit HA Default 9 min; `server.shutdownTimeout` bleibt als alter Name) auslaufen.
+  Bis 0.2.0 war es umgekehrt: Label weg, Lease frei, kurze Lücke.
+* **Halten und Weiterleiten:** Jede Replika, die nicht bedient, auch ein Follower, hält Quack-Requests an und
+  leitet sie an die bedienende weiter (`ha.PeerFinder`: Halter der Lease mit Label, ready, Pod-IP). Kopf
+  `X-Quackmux-Relay` mit HMAC aus dem Session-Key (HKDF, Info `quackmux/relay-hmac/v1`), Hop-Limit 1, mit
+  `server.tls` auf das eigene Zertifikat gepinnt. Neue Ausgänge `relayed`, `relay_failed`, `held_timeout`,
+  Histogramme `quackmux_hold_seconds` und `quackmux_relay_seconds`.
+* **Zaun ohne HA (NHA-4):** Ab dem SIGTERM schließt auch ein Gateway ohne HA keine Sessions mehr, beendet keine
+  Engines und startet keine; nur Keep-Alives für Sessions mit laufenden Requests gehen weiter. Sonst konnte ein
+  auslaufender alter Prozess Sessions schließen oder Engines beenden, die der neue schon bediente.
+* **Geprüft:** nur mit Unit-Tests (`go test ./...`). In kind ist nichts davon gemessen.
+
+Offen:
+
+1. **kind-Szenarien h7–h12** werden gerade in `test/e2e/kind/ha.sh` ergänzt: h7 Rollout unter Last ohne einen
+   Fehler und ohne Lücke, h8 eine Query über etwa 3 min über den Ersatz des Leaders hinweg, h9 `ATTACH` während
+   eines Engine-Starts (geht über die Weiterleitung durch, keine zweite `USER`-Engine), h10 Weiterleiten eines
+   Followers (Port-Forward auf ihn, `outcome="relayed"`), h11 `kubectl drain` des Leader-Nodes unter Last, h12
+   Überlappung ohne HA (Regression für NHA-4, Overlay `dev`).
+2. **ha.sh an die neue Reihenfolge anpassen:** h1 erwartet noch `not the leader` vom Follower (jetzt leitet er
+   weiter), h2/h4 prüfen noch „Label vor Lease“ und messen die Lücke als „kein bereiter Endpunkt“. Ein beendeter
+   Pod ist in der EndpointSlice nie ready, auch wenn er bedient; die Messung muss `serving` oder Fehler der
+   Clients zählen, sonst meldet sie weiter eine Lücke. h6 erwartet noch, dass das `ATTACH` über den aufgeweckten
+   Leader scheitert und keine Engine für `late` entsteht; jetzt leitet er es an den neuen Leader weiter, der sie
+   startet. `HA_GAP_SECONDS` und die Doku in
+   [test/e2e/README.md](../test/e2e/README.md) danach mit Messwerten nachziehen.
+3. **Auf dem Ziel-CNI prüfen:** Ob der Rückfall auf beendete Endpoints auch mit Cilium oder Calico eBPF statt
+   kube-proxy greift, ist ungeprüft. Ebenso ein externer Load Balancer mit `externalTrafficPolicy: Local` (seine
+   Health-Checks entscheiden; eventuell braucht er ein längeres `ha.deregistrationDelay`, etwa 30 s).
+4. **Gemischte Versionen:** Der erste Rollout von 0.2.x führt noch der alte Leader aus (alte Reihenfolge, alte
+   Follower antworten `not the leader`). Release-Notes müssen das sagen.
+5. **Kleinigkeiten im Code**, beim nächsten Anfassen: Ein weitergeleiteter Request, der einen Follower trifft
+   (veraltetes Ziel während eines Wechsels), loggt die Warnung „every Service … must select the label“, obwohl
+   kein Service falsch ist; `held_timeout` steht auch für sofortige Abbrüche (falsches TLS-Zertifikat,
+   Shutdown), den Grund nennt nur das Info-Log; ein gehaltener Handshake, der aufgibt, zählt nicht in
+   `quackmux_connect_failures_total`; `PeerFinder.Invalidate` wird nirgends aufgerufen; der Kommentar zu
+   `DeregistrationDelay` in `internal/config/config.go` beschreibt noch das Ablehnen statt Weiterleiten. Ein
+   Leader, der die Lease verloren hat und sich beendet, geht ebenfalls durch die Übergabe und ist dabei kurz
+   ready.
+6. **Aus dem Entwurf nicht umgesetzt:** ein Service über alle Replikas (auch ein Absturz wäre dann nur eine
+   Verzögerung), ein eigener Port für die Weiterleitung, die Übergabe der Session-Tabelle an den Nachfolger.
 
 ## Bekannte Grenzen
 
@@ -165,11 +224,16 @@ Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht 
    `ReadWriteOncePod` und die Dateisperre von DuckDB. `kubectl delete -k` löscht mit dem Namespace alle Claims.
    Alles in `deploy/kubernetes/README.md`, „Persistente Daten“.
 3. **HA:** Alle gesunden Replikas sind ready, nur der Leader bekommt Quack-Traffic (Label `quackmux.io/leader=true`,
-   der Service von `overlays/ha` wählt es aus). Bei einer geordneten Übergabe hat der Service 0,4–3,6 s keinen
-   Endpunkt, nach einem eingefrorenen Leader übernimmt der Follower nach 15–20 s (in kind gemessen); Requests in
-   der Lücke scheitern mit „Could not connect to server“ und laufen nicht. Eigene Services, die Quack-Traffic
-   routen, brauchen denselben Selector. Ein Upgrade von einer Version ohne Label lässt den Service während des
-   Rollouts ohne Endpunkt. Alles in `deploy/kubernetes/README.md`, „Hochverfügbarkeit“.
+   der Service von `overlays/ha` wählt es aus). Eine geordnete Übergabe (Rollout, Löschen, Evakuierung) soll seit
+   der make-before-break-Übergabe ohne Lücke ablaufen; das setzt den Rückfall von kube-proxy ≥ 1.28 auf
+   beendete, noch bedienende Endpoints voraus und ist in kind noch nicht gemessen (siehe
+   „Make-before-break-Übergabe“ oben). Ohne den Rückfall bleibt die Lücke von bis 0.2.x (gemessen 0,4–3,6 s ohne Endpunkt; Requests
+   darin scheitern mit „Could not connect to server“ und laufen nicht). Nach einem eingefrorenen oder
+   abgestürzten Leader übernimmt der Follower nach 15–20 s (in kind gemessen); Requests, die in dieser Zeit
+   einen Follower erreichen, hält er bis `ha.handoverTimeout` (20 s) an, alle anderen scheitern. Eigene Services,
+   die Quack-Traffic routen, sollten denselben Selector haben (sonst leiten Follower weiter, ein Weg mehr). Der
+   erste Rollout von 0.2.x läuft noch nach dem alten Ablauf. Alles in `deploy/kubernetes/README.md`,
+   „Hochverfügbarkeit“.
 4. **Härtung geteilter Engines** (`postStartSQL` mit `enable_external_access = false` und
    `lock_configuration = true`, dazu das Makro `images/engine/authorize.sql`): Das Makro ist eine Textprüfung
    (Deny-Liste) und trennt keine Daten. Sessions einer Engine teilen Datenbanken und Spill-Dateien, Zugangsdaten

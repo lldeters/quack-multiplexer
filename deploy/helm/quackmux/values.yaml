@@ -119,7 +119,8 @@ resources:
 
 # Ready once the engine registry is synced; with ha.enabled every healthy
 # replica is ready (the leader once it serves, a follower once it could take
-# over).
+# over). A leader that shuts down stays ready until its successor serves: it
+# holds the requests that reach it and relays them there.
 readinessProbe:
   httpGet:
     path: /readyz

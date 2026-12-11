@@ -192,13 +192,16 @@ ha:
   leaseDuration: 15s
   renewDeadline: 10s
   retryPeriod: 2s
-  # A leader that shuts down answers new connections this long after it
-  # removed its label, until kube-proxy has caught up; the drain
+  # A leader that shuts down keeps its Quack listener open this long after
+  # it removed its label, until kube-proxy has caught up, and relays the
+  # requests that still reach it to its successor; the drain
   # (server.drainTimeout) follows.
   deregistrationDelay: 3s
-  # Bound of the handover of a leader that shuts down: it waits at most
-  # this long for a successor that serves. Below 30s, the http_timeout of
-  # clients that pin ssl_fingerprint.
+  # Bound of the handover of a leader that shuts down: it keeps its label,
+  # holds the requests that reach it and relays them once a successor
+  # serves, at most this long (from the start of the shutdown); then it
+  # refuses them. Requests that reach a follower are held as long. Below
+  # 30s, the http_timeout of clients that pin ssl_fingerprint.
   handoverTimeout: 20s
 
 log:
