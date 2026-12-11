@@ -928,8 +928,8 @@ Weitere Provider:
   nachdem der Body hinausging, wiederholt das Gateway sie nicht; der Client bekommt einen Fehler und weiß nicht,
   ob die Anweisung lief.
 * Der erste Rollout von einem Gateway bis 0.2.x hat noch die alte Reihenfolge (Label weg, dann Lease frei): Der
-  alte Leader hält und leitet nicht weiter, seine Follower antworten „not the leader“. Erst ab dem zweiten
-  Rollout greift die Übergabe ohne Lücke.
+  alte Leader hält und leitet nicht weiter und antwortet „shutting down“ (seine Follower entfernt der Rollout
+  vorher). Erst ab dem zweiten Rollout greift die Übergabe ohne Lücke.
 * Der Kopf `X-Quackmux-Relay` ist gegen Fälschung ohne Session-Key geschützt, nicht gegen Wiederholung: Binnen
   60 s lässt sich ein mitgeschnittener Kopf für eine falsche Client-Adresse im Log nutzen (nur Zuordnung, keine
   Rechte). Ohne `server.tls` läuft die Weiterleitung im Klartext. Ein Client, der den Kopf selbst sendet,

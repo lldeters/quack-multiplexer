@@ -1011,8 +1011,9 @@ until kubectl -n quackmux get endpointslices -l kubernetes.io/service-name=quack
 **Erster Rollout von einem Gateway bis 0.2.x:** Die Übergabe dieses Rollouts führt noch der alte Leader aus, also
 nach dem alten Ablauf: Er entfernt sein Label, bevor er die Lease freigibt, und bis der neue Pod übernommen hat,
 hat der Service keinen Endpunkt (wenige Sekunden; neue Verbindungen scheitern mit „Could not connect to server“).
-Ein alter Follower beantwortet Requests, die ihn erreichen, mit `not the leader`, statt sie weiterzuleiten. Ab dem
-nächsten Rollout übergibt das Gateway wie oben beschrieben.
+Alte Follower gibt es dann nicht mehr (der Rollout entfernt sie vor dem Leader), und Requests, die den alten Leader
+noch erreichen, bekommen `quackmux: gateway is not ready: shutting down`. Ab dem nächsten Rollout übergibt das
+Gateway wie oben beschrieben.
 
 **Lease nicht per Rollout ändern:** Die Lease ergibt sich aus `ha.namespace` (sonst dem Engine-Namespace, also
 `provider.kubernetes.namespace` oder dem Namespace des Gateways) und `ha.leaseName` (sonst `quackmux-` und

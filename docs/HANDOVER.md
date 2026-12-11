@@ -1,4 +1,4 @@
-# Übergabe: quackmux weiterbauen (Stand 2026-12-11, Release 0.2.0)
+# Übergabe: quackmux weiterbauen (Stand 2026-12-11, Release 0.3.0)
 
 Diese Datei ist der Übergabeprompt für eine neue Claude-Code-Session in der Cloud. Sie ist vollständig und
 braucht keinen weiteren Kontext.
@@ -33,12 +33,15 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
     Query-Zeitlimit, gehärtete Engine, verwaiste Verbindungen, TLS mit gepinnten und CA-prüfenden Clients und der
     Schleifenschutz).
   * `test/e2e/kind/setup.sh` und `test.sh` (Kubernetes v1.37, Overlay `dev`): alle Szenarien grün (seit
-    2026-11-22 k1–k8, seit 2026-12-08 k1–k12), auch der Gateway-Neustart mit Session-Adoption, die persistenten
-    Profile, eine Engine-Größe mit ihren Grenzen, das Zurücksetzen im Leerlauf (`resetOnIdle`), die
-    Selbstabschaltung einer Engine ohne Gateway (`gatewayTimeout`) und der Schleifenschutz.
+    2026-11-22 k1–k8, seit 2026-12-08 k1–k12, seit 2026-12-11 k1–k13), auch der Gateway-Neustart mit
+    Session-Adoption, die persistenten Profile, eine Engine-Größe mit ihren Grenzen, das Zurücksetzen im Leerlauf
+    (`resetOnIdle`), die Selbstabschaltung einer Engine ohne Gateway (`gatewayTimeout`), der Schleifenschutz und
+    eine Größe, die der Client wählt (k13).
   * `test/e2e/kind/ha.sh` (Overlay `ha`, zwei Replikas, echte Secrets): alle Szenarien grün (seit 2026-11-22 h1–h6
-    und h4b). Geprüft werden Leader-Wahl, geordnete Übergabe, ein eingefrorener und wieder aufgeweckter Leader,
-    Rollout, ein hängender Rollout, PodDisruptionBudget und ein persistenter Schlüssel beim Failover, jeweils mit
+    und h4b, seit 2026-12-11 h1–h8 und h4b). Geprüft werden Leader-Wahl, das Weiterleiten durch einen Follower,
+    die Übergabe ohne Lücke beim Löschen, Rollout und Eviction des Leaders mit einem Client, der ohne Pause fragt,
+    ein eingefrorener und wieder aufgeweckter Leader, ein hängender Rollout, ein persistenter Schlüssel beim
+    Failover, eine lange Query und ein `ATTACH` während des Engine-Starts über die Übergabe hinweg, jeweils mit
     zwei angehängten Clients.
   * Helm-Chart: `go test ./test/helm/` vergleicht es Objekt für Objekt mit `kubectl kustomize` von `base` und
     `overlays/ha` (mit Helm 3.22 und 4.3); `test/e2e/kind/helm.sh` prüft es in kind (i, o, u, g, h, c, r, d:
@@ -66,7 +69,7 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 | Engine-Image (tini, FIFO-Entrypoint, quack/httpfs vorinstalliert), Gateway-Image | `images/engine`, `Dockerfile` | gebaut und mit DuckDB v2.0.0 geprüft |
 | Kustomize (base, overlays `dev` und `ha`), Beispielkonfigurationen | `deploy/kubernetes`, `examples` | `dev` und `ha` in kind deployt und getestet; `base` per `kubectl apply --dry-run=server` geprüft |
 | Helm-Chart (gleichwertig zu `base` und `overlays/ha`) | `deploy/helm/quackmux`, `test/helm` | in kind installiert, aktualisiert, auf HA umgestellt und deinstalliert; CI prüft Lint, Schemas und den Abgleich mit Kustomize |
-| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0, 0.1.1 und 0.2.0 |
+| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0, 0.1.1, 0.2.0 und 0.3.0 |
 | E2E-Tests (Docker Compose, kind, kind-HA) | `test/e2e` | ausgeführt und grün (siehe oben) |
 
 ## Harte Randbedingungen
@@ -156,10 +159,10 @@ Regressionstests:
 Nebenbei: Ein Gateway im Shutdown meldet sich jetzt mit dem Signal sofort nicht mehr ready (ein HA-Leader seit
 der make-before-break-Übergabe erst, wenn sein Nachfolger bedient).
 
-## Make-before-break-Übergabe (F2, nach 0.2.0)
+## Make-before-break-Übergabe (F2, in 0.3.0)
 
-Auf dem Branch, noch in keinem Release. Ziel: Ein geordneter Wechsel des Leaders (Rollout, `kubectl delete pod`,
-`kubectl drain`) ist für Clients nur eine Verzögerung, kein Fehler. Code in `cmd/quackmux/handover.go`,
+Ausgeliefert mit 0.3.0 ([Release-Notes](releases/0.3.0.md)). Ziel: Ein geordneter Wechsel des Leaders (Rollout,
+`kubectl delete pod`, `kubectl drain`) ist für Clients nur eine Verzögerung, kein Fehler. Code in `cmd/quackmux/handover.go`,
 `internal/proxy/hold.go`, `internal/proxy/relay.go`, `internal/ha/peer.go`; Beschreibung in
 [docs/design.md](design.md), Abschnitt 6 („Geordnete Übergabe“, „Weiterleiten“), Betrieb in
 `deploy/kubernetes/README.md`, „Hochverfügbarkeit“.
@@ -217,7 +220,8 @@ Offen:
    kube-proxy greift, ist ungeprüft. Ebenso ein externer Load Balancer mit `externalTrafficPolicy: Local` (seine
    Health-Checks entscheiden; eventuell braucht er ein längeres `ha.deregistrationDelay`, etwa 30 s).
 4. **Gemischte Versionen:** Der erste Rollout von 0.2.x führt noch der alte Leader aus (alte Reihenfolge, alte
-   Follower antworten `not the leader`). Release-Notes müssen das sagen.
+   Follower entfernt der Rollout vorher; Requests, die den alten Leader noch erreichen, bekommen `shutting down`).
+   Die Release-Notes von 0.3.0 sagen das („Update von 0.2.0“).
 5. **Kleinigkeiten im Code**, beim nächsten Anfassen: `PeerFinder.Invalidate` wird nirgends aufgerufen
    (ein Nachfolger, an den die Weiterleitung scheitert, bleibt bis zu 1 s im Cache).
 6. **Aus dem Entwurf nicht umgesetzt:** ein Service über alle Replikas (auch ein Absturz wäre dann nur eine
@@ -373,6 +377,20 @@ refused: …`, Metrik `quackmux_connect_failures_total{reason="loop"}`, Compose-
 Sicherheitsmechanismus: `CLIENT_ID '…'` im `ATTACH` oder `SET quack_default_client_id` umgeht ihn; statische
 Engines brauchen die Variable selbst. Doku in `deploy/kubernetes/README.md`, „Engines, die ein Gateway anhängen“,
 verworfene Alternativen in [docs/design.md](design.md), Abschnitt 4.1.
+
+In 0.3.0 ([Release-Notes](releases/0.3.0.md)): die make-before-break-Übergabe mit Halten und Weiterleiten zwischen den
+Replikas (oben; `ha.handoverTimeout`, Kopf `X-Quackmux-Relay`, Ausgänge `relayed`, `relay_failed`, `held_timeout`,
+kind-Szenarien h1–h8) und der Drain ab dem Schließen des Listeners (`server.drainTimeout`, mit HA Default 9 min,
+`server.shutdownTimeout` als veralteter Name; Grace-Period in `overlays/ha` 600 s, im Chart berechnet, mit HA 580 s;
+Warnungen über den 600 s des Cluster-Autoscalers und für lange Drains ohne HA), dazu der Zaun ohne HA (NHA-4) und eine
+Startsperre vor jedem Engine-Start. Clients wählen Speicher und CPU ihrer Engine pro Verbindung, wo ein Profil es
+erlaubt (`profiles.<name>.sizing`, Token-Optionen `memory` und `cpu`, die Größe als Teil des Engine-Schlüssels,
+kind-Szenario k13). Für eigene Profile mit Setup-SQL gibt es eine Anleitung (`deploy/kubernetes/README.md`, „Eigene
+Profile mit Setup-SQL“), eine Warnung von `validate` vor Extensions, die das Standard-Image nicht hat, und das
+Engine-Image `2.0.0-0.3.0`, das den gescheiterten Schritt eines Starts nennt. Der Session-Key lässt sich ohne
+Unterbrechung wechseln (`server.previousSessionKeyFiles`; Golden-Tests halten die IDs von 0.2.0 fest). Gebaut mit Go
+1.26.12 und `golang.org/x/net` v0.64.0 (GO-2026-7049, -7051, -7052); `golang-jwt/jwt` 5.4.0 lehnt JWTs mit
+Zeilenumbruch ab.
 
 1. **Engine-Größen nachziehen:** Den Übergang von `default` und `large` erklären die Release-Notes von 0.2.0
    und `deploy/kubernetes/README.md`, „Übergang von `default` und `large`“. Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
