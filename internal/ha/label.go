@@ -61,6 +61,11 @@ const (
 	// labelPresentPoll is how often RemoveStale checks whether the label on
 	// the own pod is confirmed present.
 	labelPresentPoll = 100 * time.Millisecond
+	// labelReadyPoll is how often RemoveStale then reads the own pod until it
+	// is Ready. Each check is a request to the API server, on the client that
+	// also renews the lease; the kubelet probes readiness every few seconds
+	// anyway.
+	labelReadyPoll = 500 * time.Millisecond
 )
 
 // OwnPod returns the namespace and the name of the pod the gateway runs in,
@@ -156,7 +161,7 @@ type Labeler struct {
 
 	poll, resync, requestTimeout time.Duration
 	minBackoff, maxBackoff       time.Duration
-	presentPoll                  time.Duration
+	presentPoll, readyPoll       time.Duration
 
 	kick chan struct{}
 
@@ -193,7 +198,8 @@ func NewLabeler(o LabelerOptions) (*Labeler, error) {
 		client: o.Client, ns: ns, pod: pod, want: o.Want, hold: o.Hold, met: o.Metrics,
 		log:  log.With("component", "ha", "pod", ns+"/"+pod, "label", LeaderLabel),
 		poll: labelPoll, resync: labelResync, requestTimeout: labelRequestTimeout,
-		minBackoff: labelMinBackoff, maxBackoff: labelMaxBackoff, presentPoll: labelPresentPoll,
+		minBackoff: labelMinBackoff, maxBackoff: labelMaxBackoff,
+		presentPoll: labelPresentPoll, readyPoll: labelReadyPoll,
 		kick: make(chan struct{}, 1), op: make(chan struct{}, 1),
 	}
 	if l.met != nil {
@@ -379,8 +385,12 @@ func (l *Labeler) Close(ctx context.Context) error {
 // may be a leader that shuts down and holds its label until a successor
 // serves (LabelerOptions.Hold), whose lease release did not land.
 //
-// It first waits until this replica serves: until the label on the own pod
-// is confirmed present (Present). Until then the pod of the previous leader
+// It first waits until this replica serves and the Service can route to it:
+// until the label on the own pod is confirmed present (Present) and the
+// Ready condition of the own pod is true, the same that a leader that hands
+// over requires of its successor (PeerFinder). A new leader reports not
+// ready while its engine registry syncs, and the kubelet notices that it
+// serves only at its next probe. Until then the pod of the previous leader
 // keeps its label, so that the Service still has the endpoint it falls back
 // to (a terminating pod that still reports ready) instead of none. Then it
 // retries until the label is gone (or the pod is). It gives up when ctx
@@ -400,15 +410,32 @@ func (l *Labeler) RemoveStale(ctx context.Context, pod string, fresh func() bool
 		}
 		return nil
 	}
-	for !l.Present() {
+	var lastErr string // the last error reading the own pod, logged once
+	for {
 		if err := stop(); err != nil {
 			return err
 		}
-		t := time.NewTimer(l.presentPoll)
+		why, poll := "this pod was not labelled", l.presentPoll
+		if l.Present() {
+			ready, err := l.ownPodReady(ctx)
+			if ready {
+				break
+			}
+			why, poll = "this pod is not ready", l.readyPoll
+			if err != nil {
+				why = "reading this pod failed: " + err.Error()
+				if err.Error() != lastErr {
+					l.log.Warn("reading this pod failed; the leader label of the previous leader stays until it is ready",
+						"previousLeader", pod, "err", err)
+				}
+				lastErr = err.Error()
+			}
+		}
+		t := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return fmt.Errorf("ha: not removing the leader label of %s: this pod was not labelled: %w", pod, context.Cause(ctx))
+			return fmt.Errorf("ha: not removing the leader label of %s: %s: %w", pod, why, context.Cause(ctx))
 		case <-t.C:
 		}
 	}
@@ -436,6 +463,18 @@ func (l *Labeler) RemoveStale(ctx context.Context, pod string, fresh func() bool
 		}
 		backoff = min(2*backoff, l.maxBackoff)
 	}
+}
+
+// ownPodReady reads the own pod and reports whether its Ready condition is
+// true.
+func (l *Labeler) ownPodReady(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, l.requestTimeout)
+	defer cancel()
+	p, err := l.client.CoreV1().Pods(l.ns).Get(ctx, l.pod, metav1.GetOptions{})
+	if err != nil {
+		return false, err
+	}
+	return podReady(p), nil
 }
 
 // holding reports whether the label is held as it is (LabelerOptions.Hold);

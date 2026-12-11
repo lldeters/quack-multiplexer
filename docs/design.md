@@ -500,11 +500,14 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     Replika versucht es dann erneut.
   * Übernimmt ein Leader eine abgelaufene Lease, entfernt er das Label vom Pod des vorigen Halters
     (`Elector.Displaced`): Dessen Node kann weg sein, und der Pod gilt dann noch bis zu 50 s als ready
-    (`node-monitor-grace-period` des Node-Controllers). Er tut das erst, wenn er selbst bedient und sein eigenes
-    Label bestätigt ist (`Labeler.RemoveStale` wartet auf `Labeler.Present`). Der vorige Halter kann nämlich
+    (`node-monitor-grace-period` des Node-Controllers). Er tut das erst, wenn er selbst bedient, sein eigenes
+    Label bestätigt ist und sein Pod laut API Ready ist (`Labeler.RemoveStale` wartet auf `Labeler.Present`
+    und liest dann den eigenen Pod alle 500 ms) – dasselbe, was der übergebende Leader von seinem Nachfolger
+    verlangt (`PeerFinder`). Ein neuer Leader meldet sich nämlich nicht ready, solange seine Engine-Registry
+    synchronisiert, und das Kubelet merkt erst bei der nächsten Probe, dass er bedient. Der vorige Halter kann
     auch ein Leader sein, der übergibt und dessen Freigabe der Lease nicht ankam (API-Server langsam): Sein
     terminierender Pod ist bis dahin der Endpoint, auf den der Service zurückfällt (siehe „Geordnete
-    Übergabe“), und ohne sein Label hätte der Service bis zum Label des neuen Leaders gar keinen.
+    Übergabe“), und ohne sein Label hätte der Service, bis der neue Leader gelabelt und ready ist, gar keinen.
   * Das Gateway muss dafür als Pod laufen und dessen Namen und Namespace kennen (`POD_NAME`, `POD_NAMESPACE` aus
     der Downward-API); sonst, oder wenn es seinen Pod nicht patchen darf, startet es mit `ha.enabled` nicht.
     Ebenso wenig, wenn die API (per SelfSubjectAccessReview) verneint, dass es die Lease lesen und ändern, sie

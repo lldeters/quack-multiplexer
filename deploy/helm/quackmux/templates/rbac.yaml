@@ -14,8 +14,9 @@ rules:
   # Engine pods: launch, watch (informer), re-label warm-pool engines when a
   # session claims them, delete. With ha.enabled also the gateway's own pods:
   # the leader labels its pod quackmux.io/leader and removes the label from
-  # the pod of a previous leader (patch), and a replica that does not serve
-  # looks up the pod of the leader to relay requests to it (get).
+  # the pod of a previous leader once its own pod is ready (patch, get), and
+  # a replica that does not serve looks up the pod of the leader to relay
+  # requests to it (get).
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, create, delete, patch]

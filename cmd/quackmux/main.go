@@ -546,10 +546,11 @@ func cmdServe(args []string) error {
 						// The previous leader did not release the lease: its pod
 						// may still carry the label, and on a lost node it stays
 						// ready for a while. RemoveStale waits until this
-						// replica serves (its own label is present): a previous
-						// leader that hands over holds its label, and its
-						// terminating pod stays the endpoint that the Service
-						// falls back to until then.
+						// replica serves and the Service can route to it (its
+						// own label is present and its pod is Ready): a
+						// previous leader that hands over holds its label, and
+						// its terminating pod stays the endpoint that the
+						// Service falls back to until then.
 						go func() { _ = labeler.RemoveStale(lctx, prev, elector.Fresh) }()
 					}
 					if err := run(lctx); err != nil {
