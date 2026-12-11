@@ -83,7 +83,7 @@ func TestAbandonedPreparesDoNotStopTheClock(t *testing.T) {
 	mustType(t, h.prepare(c, "STREAM 1 8000", uuidA), wire.TypePrepareResponse)
 	fetched := make(chan []byte, 1)
 	go func() { fetched <- h.fetch(c, uuidA, 1) }()
-	eventually(t, "the FETCH in flight", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the FETCH at the engine", func() bool { return srv.Handling(wire.TypeFetchRequest) == 1 })
 	base := requestsOfType(t, h.met, wire.TypePrepareRequest)
 	sql := "SELECT 1 -- " + strings.Repeat("x", 10000)
 	for i := 0; i < 2*proxy.MaxSessionQueries; i++ {
@@ -111,7 +111,7 @@ func TestHeldPreparesDoNotStopTheClock(t *testing.T) {
 	mustType(t, h.prepare(c, "STREAM 1 8000", uuidA), wire.TypePrepareResponse)
 	fetched := make(chan []byte, 1)
 	go func() { fetched <- h.fetch(c, uuidA, 1) }()
-	eventually(t, "the FETCH in flight", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the FETCH at the engine", func() bool { return srv.Handling(wire.TypeFetchRequest) == 1 })
 	srv.PrepareDelay = 4 * time.Second
 	for i := 1; i < proxy.MaxSessionQueries; i++ {
 		h.postAndLeave(wire.PrepareRequest{SQL: "SELECT 1", QueryUUID: wire.Hugeint{Upper: 50, Lower: uint64(i)}}.Encode(wire.Header{ConnectionID: c}))
@@ -251,7 +251,9 @@ func TestCancelForAConnectionTheEngineDropped(t *testing.T) {
 	srv := h.prov.Server(h.sessionEngine(c))
 	answer := make(chan []byte, 1)
 	go func() { answer <- h.prepare(c, "SLEEP 1000", uuidA) }()
-	eventually(t, "the PREPARE at the engine", func() bool { return h.gw.InFlight() == 1 })
+	// The engine took the PREPARE for the connection before its lease runs
+	// out: only the gateway's CANCEL finds it expired.
+	eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	srv.ExpireAll()
 	wait(t, "the PREPARE", answer)
 	// The engine refuses the CANCEL before it reads the uuid.

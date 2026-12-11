@@ -219,7 +219,8 @@ func TestInFlightRequestBlocksIdleClose(t *testing.T) {
 	c := h.connect("tok?user=alice", nil)
 	done := make(chan []byte)
 	go func() { done <- h.query(c, "SLEEP 300") }()
-	eventually(t, "query in flight", func() bool { return h.gw.InFlight() == 1 })
+	id := sessionIDOf(t, h, c)
+	eventually(t, "the query admitted by its session", func() bool { v, ok := h.sessions.Get(id); return ok && v.InFlight == 1 })
 	h.clock.Advance(2 * time.Hour)
 	h.sessions.Reap()
 	mustType(t, <-done, wire.TypePrepareResponse)
@@ -713,7 +714,7 @@ func TestDisconnectIsAcknowledgedImmediately(t *testing.T) {
 	backend := h.backendConn(c)
 	// A long query keeps the engine connection busy; DISCONNECT must not wait for it.
 	go h.query(c, "SLEEP 500")
-	eventually(t, "query in flight", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the query at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	start := time.Now()
 	mustType(t, h.disconnect(c), wire.TypeSuccessResponse)
 	if time.Since(start) > 300*time.Millisecond {

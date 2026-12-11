@@ -670,7 +670,13 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
     Session“): Der Nachfolger kennt die Query nicht und schickte der Engine sein `DISCONNECT` sofort, danach
     liefe sie über ihr Limit hinaus. So wartet das `DISCONNECT` an die Engine, bis das Limit die Query anhand
     ihrer uuid abgebrochen hat, was die Replika auch im Drain noch tut. Eine Kopie der Session, die der
-    Nachfolger schon übernommen hatte, endet in diesem Fall erst mit ihrer Heartbeat-Lease.
+    Nachfolger schon übernommen hatte, endet in diesem Fall erst mit ihrer Heartbeat-Lease. Leitet sie ein
+    `DISCONNECT` mit Query-Zeitlimit weiter, gibt sie, bis es durch ist, keinen Request der Session mehr an die
+    Engine, den sie noch vor der Übergabe angenommen hat (etwa einen, dessen Body noch ankam): Er wartet und
+    bekommt danach „quackmux: session closed: client disconnect. DETACH and ATTACH again to reconnect.“
+    (`outcome="session_closed"`); sonst hätte er die Engine vor dem `DISCONNECT` des Nachfolgers erreichen und
+    dort an seinem Limit vorbei weiterlaufen können. Bleibt die Session offen (der Client ging, bevor das
+    `DISCONNECT` hinausging), geht der Request danach normal hinaus.
   * *TLS:* Mit `server.tls` spricht die Replika HTTPS zur Gegenseite und akzeptiert nur deren Blatt-Zertifikat,
     wenn es ihrem eigenen gleicht: dem beim Start geladenen oder dem aktuellen in ihrer Zertifikatsdatei (bei
     Abweichung höchstens alle 10 s neu gelesen). Hostname und CA prüft sie nicht, eine Pod-IP steht in keinem

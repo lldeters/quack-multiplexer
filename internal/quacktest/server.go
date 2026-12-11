@@ -100,6 +100,11 @@ type Server struct {
 	conns    map[string]*conn
 	received []Received
 	closed   bool
+	// handling counts the requests the engine works on, by type (see
+	// Handling); arriving counts those whose body is still on its way (see
+	// Arriving).
+	handling map[wire.MessageType]int
+	arriving int
 
 	http *httptest.Server
 
@@ -114,7 +119,8 @@ type Server struct {
 
 // NewServer starts a fake engine that accepts the given token.
 func NewServer(token string) *Server {
-	s := &Server{Token: token, Now: time.Now, conns: map[string]*conn{}, dbs: slices.Clone(DefaultDatabases)}
+	s := &Server{Token: token, Now: time.Now, conns: map[string]*conn{}, dbs: slices.Clone(DefaultDatabases),
+		handling: map[wire.MessageType]int{}}
 	s.http = httptest.NewServer(s)
 	return s
 }
@@ -149,7 +155,9 @@ func (s *Server) Received() []Received {
 	return append([]Received(nil), s.received...)
 }
 
-// CountType counts handled requests of a message type.
+// CountType counts handled requests of a message type. The engine records a
+// request only once it has answered it; Handling shows the requests it is
+// still working on.
 func (s *Server) CountType(t wire.MessageType) int {
 	n := 0
 	for _, r := range s.Received() {
@@ -160,13 +168,43 @@ func (s *Server) CountType(t wire.MessageType) int {
 	return n
 }
 
+// Handling returns how many requests of type t the engine is working on: it
+// took them for a live connection (whose lease they renewed) and has not
+// answered them yet. A PREPARE counts from then on, also while it waits out
+// PrepareDelay before it becomes the connection's statement (HasStatement
+// reports that). The gateway's listings of the connections and the
+// databases, and its DETACHes, do not count.
+func (s *Server) Handling(t wire.MessageType) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handling[t]
+}
+
+// Arriving returns how many requests the engine has begun to receive and
+// not yet whole: their HTTP header is in, their body is still on its way.
+// A request whose body the gateway forwards while it streams in from a
+// slow client counts until the last byte of it arrived (the engine does not
+// know its type until then); any other request counts only while the
+// engine reads it.
+func (s *Server) Arriving() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.arriving
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/":
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, Banner)
 	case r.Method == http.MethodPost && r.URL.Path == "/quack":
+		s.mu.Lock()
+		s.arriving++
+		s.mu.Unlock()
 		body, err := io.ReadAll(r.Body)
+		s.mu.Lock()
+		s.arriving--
+		s.mu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -266,6 +304,14 @@ func (s *Server) handle(body []byte, headers http.Header) (resp []byte, trailer 
 	if resp, ok := s.databases(h, body[n:], &rec); ok {
 		return resp, 0
 	}
+	s.mu.Lock()
+	s.handling[h.Type]++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.handling[h.Type]--
+		s.mu.Unlock()
+	}()
 
 	switch h.Type {
 	case wire.TypeDisconnect:

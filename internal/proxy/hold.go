@@ -38,7 +38,11 @@ import (
 // this process forwards: the replica that serves does not know the query and
 // would send the engine its DISCONNECT at once, after which the engine lets
 // the query finish and no CANCEL reaches it; here the DISCONNECT waits for
-// the limit (queryLimits.sessionClosed). A request with an id that no key
+// the limit (queryLimits.sessionClosed). For the same reason, while a
+// DISCONNECT goes to the replica that serves, requests of the session that
+// this process admitted before it stopped serving do not begin to be
+// forwarded: they wait, and are refused if the session closed
+// (queryLimits.relayDisconnect). A request with an id that no key
 // opens is answered "Invalid connection id" here: every replica holds the
 // same keys.
 //
@@ -119,8 +123,15 @@ func (g *Gateway) holdQuack(w http.ResponseWriter, r *http.Request, why string, 
 				return h.Type, "session_closed"
 			}
 			if sess != nil {
-				if h.Type == wire.TypeDisconnect && g.limits != nil && g.limits.holds(sess) {
-					return h.Type, g.answerLocally(w, sess, h.Type)
+				if h.Type == wire.TypeDisconnect && g.limits != nil {
+					local, done := g.limits.relayDisconnect(sess)
+					if local {
+						return h.Type, g.answerLocally(w, sess, h.Type)
+					}
+					// Requests of the session wait until this DISCONNECT is
+					// over here, and the copy of the session closed if it went
+					// through.
+					defer done()
 				}
 				by := start.Add(min(g.holdTimeout, localAnswerAfter))
 				if _, serving := g.peerBy(r, by); !serving {

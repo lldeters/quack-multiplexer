@@ -22,8 +22,8 @@ func TestLongRequestKeepsEngineLease(t *testing.T) {
 
 	done := make(chan []byte, 1)
 	go func() { done <- h.query(c, "SLEEP 3000") }()
-	eventually(t, "query in flight", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(200 * time.Millisecond) // the engine has received the query
+	// The engine renewed the lease when it took the query.
+	eventually(t, "the query at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 
 	// 61 minutes pass while the query runs; the client heartbeats every
 	// minute (a DuckDB client does every 20s).
@@ -50,8 +50,7 @@ func TestKeepaliveCountsFromRequestStart(t *testing.T) {
 
 	done := make(chan []byte, 1)
 	go func() { done <- h.query(c, "SLEEP 3000") }()
-	eventually(t, "query in flight", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(200 * time.Millisecond)
+	eventually(t, "the query at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 	for i := 0; i < 45; i++ {
 		h.clock.Advance(time.Minute)
 		mustType(t, h.heartbeat(c), wire.TypeSuccessResponse)

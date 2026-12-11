@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -675,10 +676,15 @@ func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
 			succSessions := session.NewManager(h.cfg, h.engines, upstream.New(h.cfg.Server.Upstream), h.sealer,
 				slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 			succ := newHoldGW(t, h, holdOpts{sessions: succSessions, ready: func() (bool, string) { return true, "" }})
-			var serving atomic.Bool
-			serving.Store(true)
+			// The handover is one step: the old leader stops serving, no longer
+			// holds a fresh lease, and drains. The fences are set before any
+			// request, not while the clock of a query runs.
+			var leading atomic.Bool
+			leading.Store(true)
 			old := newHoldGW(t, h, holdOpts{sessions: h.sessions, peer: proxy.StaticPeer(succ.addr()),
-				ready: func() (bool, string) { return serving.Load(), "handing over to another gateway" }})
+				ready: func() (bool, string) { return leading.Load(), "handing over to another gateway" }})
+			proxy.SetFence(old.gw, leading.Load)
+			proxy.SetDrainFence(old.gw, func() bool { return !leading.Load() })
 
 			msg := wire.PrepareRequest{SQL: "SLEEP 5000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c, ClientQueryID: wire.SomeIdx(5)})
 			answer := make(chan []byte, 1)
@@ -687,12 +693,17 @@ func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
 			} else {
 				go func() { answer <- old.post(t, msg, nil) }()
 			}
-			eventually(t, "the PREPARE at the engine", func() bool { return old.gw.InFlight() == 1 })
+			// Not InFlight: a request counts there from its arrival, before
+			// the gateway asks whether it serves. The handover once began at
+			// that point, and the DISCONNECT overtook the PREPARE, which then
+			// never reached the engine (it was held and relayed, or found its
+			// session closed). At the engine, the PREPARE is past the old
+			// leader's readiness check (served there, not relayed), and the
+			// limit follows it.
+			eventually(t, "the PREPARE at the engine", func() bool { return srv.Handling(wire.TypePrepareRequest) == 1 })
 
 			// The handover: the successor serves, and the old leader drains.
-			serving.Store(false)
-			proxy.SetFence(old.gw, func() bool { return false })
-			proxy.SetDrainFence(old.gw, func() bool { return true })
+			leading.Store(false)
 			start := time.Now()
 			mustType(t, old.post(t, wire.EncodeEmpty(wire.Header{Type: wire.TypeDisconnect, ConnectionID: c}), nil),
 				wire.TypeSuccessResponse)
@@ -713,6 +724,139 @@ func TestOwnDisconnectWaitsForTheQueryLimitDuringAHandover(t *testing.T) {
 			}
 			if n := h.sessions.Count(); n != 0 {
 				t.Fatalf("the old leader's copy of the session is still open (%d)", n)
+			}
+		})
+	}
+}
+
+// postInParts sends msg to the gateway at url in a POST with a
+// Content-Length, of which it writes only the first n bytes: the gateway
+// has the request but not all of its message. send writes the rest, and the
+// answer arrives on the channel it returns.
+func postInParts(t *testing.T, url string, msg []byte, n int) (send func() <-chan []byte) {
+	t.Helper()
+	addr := strings.TrimPrefix(url, "http://")
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "POST /quack HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n",
+		addr, wire.ContentType, len(msg))
+	b.Write(msg[:n])
+	if _, err := conn.Write(b.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	return func() <-chan []byte {
+		t.Helper()
+		if _, err := conn.Write(msg[n:]); err != nil {
+			t.Fatal(err)
+		}
+		answer := make(chan []byte, 1)
+		go func() {
+			// No answer (nil) fails where the test looks at it: this goroutine
+			// may outlive the test.
+			var body []byte
+			if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err == nil {
+				body, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+			answer <- body
+		}()
+		return answer
+	}
+}
+
+// A DISCONNECT of an own session that the old leader relays to its
+// successor (no query of the session waits for the engine) reaches the
+// engine from there at once. A request of the session that the old leader
+// admitted while it still served, and whose message arrives while the
+// DISCONNECT is on its way, is not forwarded: it waits for the DISCONNECT
+// and finds its session closed. The old leader once followed and forwarded
+// it, the engine got it before the successor's DISCONNECT and ran it on,
+// and the copy of the session here closed without waiting for the query
+// time limit: nothing cancelled the query.
+func TestRequestsWaitForADisconnectRelayedDuringAHandover(t *testing.T) {
+	for _, typ := range []wire.MessageType{wire.TypePrepareRequest, wire.TypeFetchRequest} {
+		t.Run(typ.String(), func(t *testing.T) {
+			h := newHarness(t, "limits: {queryTimeout: 1m}\n", nil)
+			c := h.connect("tok?user=alice", nil)
+			srv := h.prov.Server(h.sessionEngine(c))
+			succSessions := session.NewManager(h.cfg, h.engines, upstream.New(h.cfg.Server.Upstream), h.sealer,
+				slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+			succ := newHoldGW(t, h, holdOpts{sessions: succSessions, ready: func() (bool, string) { return true, "" }})
+			// The successor takes a relayed request only once the test lets it.
+			arrived, unblock := make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if proxy.IsRelayed(r) {
+					select {
+					case arrived <- struct{}{}:
+					default:
+					}
+					<-unblock
+				}
+				succ.gw.ServeHTTP(w, r)
+			}))
+			t.Cleanup(blocking.Close)
+			var leading atomic.Bool
+			var asked atomic.Int64 // how often the old leader asked whether it serves
+			leading.Store(true)
+			old := newHoldGW(t, h, holdOpts{sessions: h.sessions, peer: proxy.StaticPeer(blocking.Listener.Addr().String()),
+				ready: func() (bool, string) {
+					ok := leading.Load()
+					asked.Add(1)
+					return ok, "handing over to another gateway"
+				}})
+			proxy.SetFence(old.gw, leading.Load)
+			proxy.SetDrainFence(old.gw, func() bool { return !leading.Load() })
+			t.Cleanup(release) // before the servers close
+
+			msg := wire.PrepareRequest{SQL: "SLEEP 5000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c})
+			if typ == wire.TypeFetchRequest {
+				// A query that the old leader follows, with no request of it
+				// in flight.
+				mustType(t, old.post(t, wire.PrepareRequest{SQL: "STREAM 2 1000", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c}), nil),
+					wire.TypePrepareResponse)
+				msg = wire.FetchRequest{QueryUUID: uuidA, BatchIndex: 1}.Encode(wire.Header{ConnectionID: c})
+			}
+			// The request reaches the old leader while it serves; the last
+			// byte of its message is still missing.
+			before := asked.Load()
+			send := postInParts(t, old.srv.URL, msg, len(msg)-1)
+			eventually(t, "the request admitted", func() bool { return asked.Load() > before })
+
+			// The handover, and the client's DISCONNECT, which the old leader
+			// relays to the successor.
+			leading.Store(false)
+			disconnected := make(chan []byte, 1)
+			go func() {
+				disconnected <- old.post(t, wire.EncodeEmpty(wire.Header{Type: wire.TypeDisconnect, ConnectionID: c}), nil)
+			}()
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the old leader did not relay the DISCONNECT")
+			}
+			// The rest of the message arrives while the DISCONNECT is on its
+			// way, and the old leader gets time to forward the request (it once
+			// did).
+			answer := send()
+			time.Sleep(200 * time.Millisecond)
+			release()
+
+			mustType(t, wait(t, "the DISCONNECT", disconnected), wire.TypeSuccessResponse)
+			mustError(t, wait(t, "the "+typ.String(), answer), "session closed: client disconnect")
+			eventually(t, "the DISCONNECT at the engine", func() bool { return srv.CountType(wire.TypeDisconnect) > 0 })
+			if n := srv.CountType(typ); n != 0 {
+				t.Fatalf("the engine got the %s although its DISCONNECT went to the successor first", typ)
+			}
+			if got := requestCount(t, old.met, "session_closed"); got != 1 {
+				t.Errorf("requests answered with the closed session: %v, want 1", got)
+			}
+			if _, q := proxy.TrackedQueries(old.gw); q != 0 {
+				t.Errorf("the old leader still follows %d queries of the closed session", q)
 			}
 		})
 	}

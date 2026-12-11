@@ -29,8 +29,7 @@ func TestFetchSentBeforeItsQueryKeepsTheClock(t *testing.T) {
 	fetch = append(fetch, make([]byte, 400)...) // the engine ignores what follows the message
 	fetched := make(chan []byte, 1)
 	go func() { fetched <- h.postSlowly(fetch, 8, 600*time.Millisecond, false, 0) }()
-	eventually(t, "the FETCH at the gateway", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(100 * time.Millisecond) // forwarded, its body on the way
+	eventually(t, "the FETCH forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 	mustType(t, h.prepare(c, "STREAM 2 3000", uuidA), wire.TypePrepareResponse)
 	mustTimeout(t, wait(t, "the FETCH", fetched), "600ms", "limits.queryTimeout")
 	waitCancels(t, srv, uuidA)
@@ -56,8 +55,7 @@ func TestUploadSentBeforeItsStatementKeepsTheClock(t *testing.T) {
 			upload = append(upload, make([]byte, 400)...)
 			sent := make(chan []byte, 1)
 			go func() { sent <- h.postSlowly(upload, 8, 600*time.Millisecond, false, 0) }()
-			eventually(t, "the upload at the gateway", func() bool { return h.gw.InFlight() == 1 })
-			time.Sleep(100 * time.Millisecond) // forwarded, its body on the way
+			eventually(t, "the upload forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 			mustType(t, h.prepare(c, "UPLOAD 3000", uuidA), wire.TypePrepareResponse)
 			mustTimeout(t, wait(t, "the upload", sent), "600ms", "limits.queryTimeout")
 			waitCancels(t, srv, uuidA)
@@ -101,8 +99,7 @@ func TestFetchOfAReplacedQueryKeepsTheClock(t *testing.T) {
 	fetch = append(fetch, make([]byte, 400)...)
 	fetched := make(chan []byte, 1)
 	go func() { fetched <- h.postSlowly(fetch, 8, time.Second, false, 0) }()
-	eventually(t, "the FETCH at the gateway", func() bool { return h.gw.InFlight() == 1 })
-	time.Sleep(100 * time.Millisecond) // forwarded, its body on the way
+	eventually(t, "the FETCH forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 	// This query replaces the first one.
 	mustType(t, h.prepare(c, "STREAM 2 3000", uuidA), wire.TypePrepareResponse)
 	mustTimeout(t, wait(t, "the FETCH", fetched), "600ms", "limits.queryTimeout")
@@ -121,7 +118,7 @@ func TestStatementWithoutALimitClaimsNoRequest(t *testing.T) {
 			c := h.connect("tok?user=alice", nil)
 			srv := h.prov.Server(h.sessionEngine(c))
 			h.holdBack(wire.PrepareRequest{SQL: "COMMIT", QueryUUID: uuidA}.Encode(wire.Header{ConnectionID: c}))
-			eventually(t, "the COMMIT at the gateway", func() bool { return h.gw.InFlight() == 1 })
+			eventually(t, "the COMMIT forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 			req := wire.FetchRequest{QueryUUID: uuidA, BatchIndex: 1}.Encode(wire.Header{ConnectionID: c})
 			sql := "STREAM 2 3000"
 			if upload {
@@ -131,8 +128,7 @@ func TestStatementWithoutALimitClaimsNoRequest(t *testing.T) {
 			req = append(req, make([]byte, 400)...)
 			answered := make(chan []byte, 1)
 			go func() { answered <- h.postSlowly(req, 8, time.Second, false, 0) }()
-			eventually(t, "the request at the gateway", func() bool { return h.gw.InFlight() == 2 })
-			time.Sleep(100 * time.Millisecond) // forwarded, its body on the way
+			eventually(t, "the request forwarded, its body on the way", func() bool { return srv.Arriving() == 2 })
 			mustType(t, h.prepare(c, sql, uuidA), wire.TypePrepareResponse)
 			mustTimeout(t, wait(t, "the request", answered), "600ms", "limits.queryTimeout")
 			waitCancels(t, srv, uuidA)
@@ -151,13 +147,12 @@ func TestClosedSessionIsNotHeldPastTheLimit(t *testing.T) {
 	c := h.connect("tok?user=alice", nil)
 	srv := h.prov.Server(h.sessionEngine(c))
 	commit := h.holdBack(wire.PrepareRequest{SQL: "COMMIT", QueryUUID: uuidB}.Encode(wire.Header{ConnectionID: c}))
-	eventually(t, "the COMMIT at the gateway", func() bool { return h.gw.InFlight() == 1 })
+	eventually(t, "the COMMIT forwarded, its body on the way", func() bool { return srv.Arriving() == 1 })
 	upload := wire.EncodeEmpty(wire.Header{Type: wire.TypeSendDataRequest, ConnectionID: c})
 	upload = append(upload, make([]byte, 400)...)
 	sent := make(chan []byte, 1)
 	go func() { sent <- h.postSlowly(upload, 8, 500*time.Millisecond, false, 0) }()
-	eventually(t, "the upload at the gateway", func() bool { return h.gw.InFlight() == 2 })
-	time.Sleep(100 * time.Millisecond) // forwarded, its body on the way
+	eventually(t, "the upload forwarded, its body on the way", func() bool { return srv.Arriving() == 2 })
 	mustType(t, h.prepare(c, "UPLOAD 8000", uuidA), wire.TypePrepareResponse)
 	time.Sleep(900 * time.Millisecond) // past the limit of the UPLOAD statement
 	_ = commit.Close()                 // the COMMIT ends

@@ -219,7 +219,10 @@ func (g *Gateway) SetClock(now func() time.Time) { g.now = now }
 // uploads).
 func (g *Gateway) AbortQueries() { g.abort() }
 
-// InFlight returns the number of requests being proxied.
+// InFlight returns the number of requests being proxied. A request counts
+// from the start of its handler: before the gateway has read it, resolved
+// its session, followed it with the query time limit or sent it to the
+// engine.
 func (g *Gateway) InFlight() int64 { return g.inFlight.Load() }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
