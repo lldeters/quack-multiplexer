@@ -368,7 +368,8 @@ das Gateway keine Queries.
     im `initSQL` des Profils, danach `SET lock_configuration = true`. Die Engine bricht dann jede Anweisung nach dieser
     Zeit ab („Query exceeded maximum execution time“), auch eine beantwortete, und Sessions können den Wert nicht mehr
     ändern (mit DuckDB 2.0 geprüft). Über `settings` gesetzt, gilt `max_execution_time` nur für die Verbindung des
-    Init-SQL, nicht für die Sessions.
+    Init-SQL, nicht für die Sessions. Mit `catalogViews` gehört `lock_configuration` ins `postStartSQL`
+    ([deploy/kubernetes/README.md](../deploy/kubernetes/README.md#ungelöste-tabellen-als-views-catalogviews)).
 * **Abbruch:** Das Gateway sendet `CANCEL` mit der `query_uuid`. Die Engine bricht die Query ab und beantwortet die
   Requests, die auf sie warten (PREPARE, FETCH-Long-Polls), mit einem `INTERRUPT`-Fehler, Uploads mit einem Fehler.
   Das Gateway ersetzt diese Fehler durch seinen eigenen, wie jeden Fehler mit HTTP 200 als `ERROR_RESPONSE` (Typ
@@ -738,7 +739,7 @@ vergehen. Bei einem Upload trifft es den nächsten SEND_DATA.
 ## 7. Engines in Kubernetes
 
 * Pod `quack-<level>-<owner>-<rand>` mit Container `engine` (Image und Pull-Policy aus dem Profil, sonst aus dem
-  `podTemplate`, sonst `ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0` mit `IfNotPresent`, siehe `images/engine`). Der Entrypoint führt Settings und Init-SQL aus,
+  `podTemplate`, sonst `ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0` mit `IfNotPresent`, siehe `images/engine`). Der Entrypoint führt Settings und Init-SQL aus,
   startet `quack_serve` auf `0.0.0.0:9494` über Plain HTTP und führt dann das Post-Start-SQL aus. Das Token kommt
   aus der Umgebungsvariable `QUACK_TOKEN`.
 * Token: 32 Zufallsbytes pro Engine, in einem Secret `<pod>-token`, zusammen mit Init- und Post-Start-SQL
@@ -939,8 +940,8 @@ Weitere Provider:
   nachdem der Body hinausging, wiederholt das Gateway sie nicht; der Client bekommt einen Fehler und weiß nicht,
   ob die Anweisung lief.
 * Der erste Rollout von einem Gateway bis 0.2.x hat noch die alte Reihenfolge (Label weg, dann Lease frei): Der
-  alte Leader hält und leitet nicht weiter, seine Follower antworten „not the leader“. Erst ab dem zweiten
-  Rollout greift die Übergabe ohne Lücke.
+  alte Leader hält und leitet nicht weiter und antwortet „shutting down“ (seine Follower entfernt der Rollout
+  vorher). Erst ab dem zweiten Rollout greift die Übergabe ohne Lücke.
 * Der Kopf `X-Quackmux-Relay` ist gegen Fälschung ohne Session-Key geschützt, nicht gegen Wiederholung: Binnen
   60 s lässt sich ein mitgeschnittener Kopf für eine falsche Client-Adresse im Log nutzen (nur Zuordnung, keine
   Rechte). Ohne `server.tls` läuft die Weiterleitung im Klartext. Ein Client, der den Kopf selbst sendet,
@@ -978,12 +979,12 @@ Weitere Provider:
   so lange weiterlaufen, bis sie fertig ist, die nächste Query der Session sie ersetzt oder die Session endet; das
   gilt auch für die späteren Anweisungen eines PREPARE mit mehreren Anweisungen, und `inline_rows 0` lässt die
   Engine schon nach dem Planen antworten. Eine harte Grenze gibt `SET GLOBAL max_execution_time` mit
-  `lock_configuration` im `initSQL`. Holt der Client nach dem Limit ab, bekommt er den Fehler und das Gateway zählt
-  `cancelled`, auch wenn die Anweisung schon fertig war. Überlappen sich PREPAREs einer Session (nur Clients, die sie
-  parallel schicken), kann ein FETCH oder Upload bis zum Limit einer anderen Query laufen, die er bedienen kann.
-  Scheitert das CANCEL, bekommt der Client den Fehler, die Query kann aber auf der Engine weiterlaufen
-  (`result="failed"`). Das gilt auch für eine Query mit `{0,0}`, nach der schon ein weiteres PREPARE der Session kam
-  (nur Clients, die PREPAREs parallel schicken). Queries und Uploads, die vor einem
+  `lock_configuration` im `initSQL` (mit `catalogViews` im `postStartSQL`). Holt der Client nach dem Limit ab,
+  bekommt er den Fehler und das Gateway zählt `cancelled`, auch wenn die Anweisung schon fertig war. Überlappen sich
+  PREPAREs einer Session (nur Clients, die sie parallel schicken), kann ein FETCH oder Upload bis zum Limit einer
+  anderen Query laufen, die er bedienen kann. Scheitert das CANCEL, bekommt der Client den Fehler, die Query kann
+  aber auf der Engine weiterlaufen (`result="failed"`). Das gilt auch für eine Query mit `{0,0}`, nach der schon ein
+  weiteres PREPARE der Session kam (nur Clients, die PREPAREs parallel schicken). Queries und Uploads, die vor einem
   Gateway-Neustart begannen, zählen erst ab dem ersten FETCH danach. Mit `auth.mode: jwt` gelten für Sessions, die
   nach einem Neustart übernommen wurden, keine Overrides nach Gruppen. Eine Session mit 64 Queries, die die Engine
   noch ausführen kann, bekommt für weitere PREPAREs einen Fehler (nur Clients, die viele PREPAREs zugleich offen

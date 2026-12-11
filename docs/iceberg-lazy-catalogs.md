@@ -427,10 +427,10 @@ Warum G und nicht A, C oder H:
 ### 4.2 Langfristig
 
 1. **G als Produktfunktion** (5.2, umgesetzt): `catalogViews` pro Profil, Prüfungen in `validate`, Doku im
-   Abschnitt „Kataloge, die Sessions anhängen“. Offen: Compose-Szenario `n` und kind-Szenario `k13` (6.2) als
-   automatische End-to-End-Tests; bisher im Labor geprüft (Anhang). Später als Default für alle Profile prüfen;
-   G kostet nichts. Ohne Iceberg läuft Compose-Szenario `n` schon: Es prüft Makros, Funktionswahl und das Umschreiben
-   der Tabellenabfrage eines echten Clients 2.0.0 (6.2, „Stand der Tests“).
+   Abschnitt „Kataloge, die Sessions anhängen“. Ohne Iceberg läuft Compose-Szenario `n` schon: Es prüft Makros,
+   Funktionswahl und das Umschreiben der Tabellenabfrage eines echten Clients 2.0.0 (6.2, „Stand der Tests“).
+   Offen: `n` mit Iceberg und kind-Szenario `k14` (6.2) als automatische End-to-End-Tests; mit Iceberg bisher im
+   Labor geprüft (Anhang). Später als Default für alle Profile prüfen; G kostet nichts.
 2. **Drift-Wächter im Gateway** (5.4, umgesetzt): Katalogabfragen mit `query_uuid {0,0}` klassifizieren und
    unbekannte mit der Client-Version melden.
 3. **Feature-Request an duckdb-quack** einreichen (8.1). Sobald alle Clients eine Version mit dieser Funktion haben,
@@ -552,12 +552,12 @@ Anders als zuerst skizziert, braucht G kein neues Engine-Image und keine Umgebun
 | REST-Katalog nicht erreichbar | Die Katalogabfrage scheitert mit dem Fehler des Katalogs, wie ohne G |
 | Makro wirft einen Fehler | Würde jede Query ablehnen („Authorization callback failed“). Vermieden durch den Aufbau (nur `CASE`, `regexp`, Vergleich). Compose-Szenario `n` führt `catalogviews.sql` in DuckDB 2.0.0 aus: ohne Autorisierungsfunktion, mit `quackmux_authorize` und mit `quackmux_authorize_listing`, die gehärteten mit allen Fällen von `authorize-cases.tsv` (6.2, „Stand der Tests“). Der Selbsttest des Engine-Images nutzt die Datei nicht |
 
-Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros und Einstellung leben in der Engine und
-überstehen jeden Neustart des Gateways; übernommene Sessions sind nicht betroffen. Der Drift-Wächter zählt pro
-Replik; Alarme summieren über alle. Die Version eines Clients steht nur in seiner Verbindungsanfrage, nicht in der
-Connection-ID: Sessions, die ein Gateway nach einem Neustart oder einer Übergabe übernommen hat, zählt der
-Drift-Wächter unter `client_version="adopted"` (nicht unter `none`, das für Clients ohne Version steht), und ihre
-erste unbekannte Abfrage loggt er einmal für alle übernommenen Sessions zusammen.
+Gateway-Neustart und HA-Übernahme: G hat keinen Zustand im Gateway außer den Zählern des Drift-Wächters. Makros
+und Einstellung leben in der Engine und überstehen jeden Neustart des Gateways; für übernommene Sessions schreibt
+die Engine weiter um. Ihre Client-Version kennt das Gateway aber nicht, die Connection-ID enthält keine: Der
+Drift-Wächter zählt sie unter `client_version="adopted"` (nicht unter `none`, das für Clients ohne Version steht)
+und loggt die erste unbekannte Abfrage für sie alle zusammen nur einmal. Er zählt pro Replik; Alarme summieren über
+alle.
 
 ### 5.4 Drift-Wächter im Gateway (umgesetzt)
 
@@ -593,7 +593,8 @@ erste unbekannte Abfrage loggt er einmal für alle übernommenen Sessions zusamm
 
 ### 6.2 Szenarien
 
-Compose-Szenario `n` deckt T1 bis T9 ab, kind-Szenario `k13` die Fälle mit Pods und HA.
+Compose-Szenario `n` soll T1 bis T9 abdecken, kind-Szenario `k14` die Fälle mit Pods und HA; was `n` heute prüft,
+steht unter der Tabelle („Stand der Tests“).
 
 | # | Ablauf | Erwartung |
 |---|---|---|

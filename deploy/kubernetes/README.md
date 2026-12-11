@@ -25,9 +25,9 @@ Alle Konfigurationsoptionen mit ihren Defaults stehen in
 * Ein CNI, das NetworkPolicies durchsetzt (Calico, Cilium …). Sonst wirken die Policies nicht, und Pods im
   Cluster könnten Engines unter Umgehung des Gateways erreichen.
 * Images:
-  * Gateway `ghcr.io/lldeters/quackmux:0.2.0`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
+  * Gateway `ghcr.io/lldeters/quackmux:0.3.0`. Der Entrypoint des Images muss das `quackmux`-Binary sein; das
     Deployment übergibt nur die Argumente `serve -config /etc/quackmux/config.yaml`.
-  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.2.0` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
+  * Engine `ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0` (DuckDB 2.0.0; nach dem Bindestrich die quackmux-Version)
     aus [images/engine](../../images/engine), in `config.yaml` für alle Größen in `profileDefaults.image`
     eingetragen (`profiles.<name>.image` überschreibt es für eine Größe).
   * Beide Images veröffentlicht der Release-Workflow für amd64 und arm64 auf der GitHub Container Registry
@@ -814,7 +814,7 @@ spec:
 | `quackmux_connect_failures_total{reason}`, `quackmux_auth_failures_total{method}` | gescheiterte Handshakes nach Grund (`malformed`, `version`, `loop`: Verbindung einer Engine, siehe [Schleifenschutz](#engines-die-ein-gateway-anhängen-schleifenschutz), `options`, `auth`, `denied`, `limit`, `engine`, `engine_error`: Engine lehnte den Handshake ab, `not_ready`: das Gateway übergibt gerade an ein anderes oder fährt herunter und konnte den Handshake nicht an das bedienende weiterleiten, ein gehaltener Handshake bekam binnen `ha.handoverTimeout` keine bedienende Replika, oder ein weitergeleiteter Handshake erreichte ein Gateway, dessen Leader-Rolle endete, während er auf seine Engine wartete (dann zählt es das empfangende Gateway, und das weiterleitende schickt ihn an den nächsten Leader), `internal`), fehlgeschlagene Authentifizierungen |
 | `quackmux_query_timeouts_total{profile,result}` | Queries, die das Query-Zeitlimit abgebrochen hat (`limits.queryTimeout`, siehe Fehlersuche). `result="failed"`: Das Gateway konnte die Query nicht auf der Engine abbrechen, sie kann dort weiterlaufen; jeder Anstieg verdient einen Alarm. Requests, die das Gateway deshalb beantwortet, zählt `quackmux_requests_total` mit `outcome="query_timeout"`. |
 | `quackmux_engine_resets_total{profile,result}` | Zurücksetzen von Engines mit `resetOnIdle` nach ihrer letzten Session: `clean` (nichts zu lösen), `detached` (Datenbanken gelöst), `failed` (gescheitert, Engine beendet), `unknown_baseline` (Ausgangsstand unbekannt, Engine beendet); siehe [Kataloge, die Sessions anhängen](#kataloge-die-sessions-anhängen-resetonidle) |
-| `quackmux_catalog_queries_total{profile,kind,client_version}` | Katalogabfragen der Clients auf Profilen mit `catalogViews`: `kind="schemas"` und `"tables"` beim `ATTACH` und nach eigenem DDL; `"unknown"`: Abfrage einer Katalogfunktion, die `catalogViews` nicht kennt, siehe Fehlersuche. Mehr als 32 Client-Versionen zählen unter `other`, Clients ohne Version unter `none`, Sessions, die ein Gateway nach einem Neustart oder einer Übergabe übernommen hat, unter `adopted` (die Connection-ID enthält keine Version). |
+| `quackmux_catalog_queries_total{profile,kind,client_version}` | Katalogabfragen der Clients auf Profilen mit `catalogViews`: `kind="schemas"` und `"tables"` beim `ATTACH` und nach eigenem DDL; `"unknown"`: Abfrage einer Katalogfunktion, die `catalogViews` nicht kennt, siehe Fehlersuche. Mehr als 32 Client-Versionen zählen unter `other`, Clients ohne Version unter `none`. `client_version="adopted"`: Sessions, die ein Gateway nach seinem Neustart oder als neuer Leader (`overlays/ha`) übernommen hat (ihre Connection-ID enthält keine Version); die Warnung zur ersten unbekannten Abfrage erscheint für sie alle zusammen nur einmal. Gezählt wird nach der Konfiguration des Gateways, nicht der Engine ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews), „Einschalten“). |
 | `quackmux_engine_deadline_renewals_total{result}` | Verlängerungen der Gateway-Deadline von Engines ([Engines ohne Gateway](#engines-ohne-gateway-enginegatewaytimeout)): `ok`; `failed` (API-Fehler, nächste Runde versucht es wieder); `not_found` (Pod schon weg); `expired` (Deadline vorbei, nicht mehr verlängert); `disarmed` (Deadline abgeschaltet, Annotation entfernt) |
 | `quackmux_engine_deadline_min_remaining_seconds` | kürzeste Restzeit einer Engine vor ihrer Verlängerung in der letzten Runde (NaN ohne Engines mit Deadline und auf Followern). Normal ist `gatewayTimeout` minus Rundenabstand (Default 6600). Alarm, wenn der Wert unter die Hälfte des kürzesten `gatewayTimeout` fällt, mit dem Default `min(quackmux_engine_deadline_min_remaining_seconds > 0) < 3600`: Dann scheitern die Verlängerungen seit knapp der halben Frist (Default etwa 1 h), und die Engines stoppen sich, wenn das so bleibt. Auf Followern und ohne Leader ist der Wert NaN, der Ausdruck schlägt dann nicht an; ein Gateway ohne Leader melden die Alarme zu `quackmux_leader_label` (HA) bzw. `up`. Engines, die sich gestoppt haben oder gleich stoppen, zählt `increase(quackmux_engine_deadline_renewals_total{result="expired"}[1h]) > 0` (einmal pro Engine), ein zweiter Alarm. |
 | `quackmux_requests_in_flight`, `quackmux_is_leader` | laufende Requests; 1 auf der Replika, die bedient |
@@ -1012,8 +1012,9 @@ until kubectl -n quackmux get endpointslices -l kubernetes.io/service-name=quack
 **Erster Rollout von einem Gateway bis 0.2.x:** Die Übergabe dieses Rollouts führt noch der alte Leader aus, also
 nach dem alten Ablauf: Er entfernt sein Label, bevor er die Lease freigibt, und bis der neue Pod übernommen hat,
 hat der Service keinen Endpunkt (wenige Sekunden; neue Verbindungen scheitern mit „Could not connect to server“).
-Ein alter Follower beantwortet Requests, die ihn erreichen, mit `not the leader`, statt sie weiterzuleiten. Ab dem
-nächsten Rollout übergibt das Gateway wie oben beschrieben.
+Alte Follower gibt es dann nicht mehr (der Rollout entfernt sie vor dem Leader), und Requests, die den alten Leader
+noch erreichen, bekommen `quackmux: gateway is not ready: shutting down`. Ab dem nächsten Rollout übergibt das
+Gateway wie oben beschrieben.
 
 **Lease nicht per Rollout ändern:** Die Lease ergibt sich aus `ha.namespace` (sonst dem Engine-Namespace, also
 `provider.kubernetes.namespace` oder dem Namespace des Gateways) und `ha.leaseName` (sonst `quackmux-` und
@@ -1678,7 +1679,11 @@ profiles:
   0,2 ms pro Query.
 * **Einschalten:** `catalogViews: true` im Profil oder in `profileDefaults`. Das ändert das `initSQL` und damit die
   Pod-Spezifikation: Mit `engine.replaceOnSpecChange` ersetzt das Gateway laufende Engines wie bei jeder Änderung
-  des `initSQL`, sonst gilt es für neue Engines.
+  des `initSQL`, sonst gilt es für neue Engines. Die Zählung der Katalogabfragen (`quackmux_catalog_queries_total`,
+  unten) folgt dagegen der Konfiguration des Gateways, nicht der Engine: Sessions auf Engines, die vor dem
+  Einschalten gestartet sind (`"specCurrent": false` in `GET /api/v1/engines`), und auf statischen Engines zählen
+  unter `kind="tables"`, auch wenn ihre Engine nichts umschreibt. Nach dem Ausschalten zählt das Gateway nichts
+  mehr, auch auf Engines, die noch umschreiben.
 * **Provider:** `kubernetes` und `process`. Statische Engines starten nicht durch das Gateway (die Validierung
   warnt); dort gehört der Inhalt von `catalogviews.sql` an den Anfang des Init-SQL der Engine und nach dem Init-SQL
   `SET GLOBAL quack_authorization_function = 'quackmux_authorize_views'` (gehärtet: `…_views_hardened` bzw.
@@ -1714,7 +1719,8 @@ Grenzen:
   `authorize.sql`, ersetzt es die Variante mit Views ohne Fehler, und Quack-`ATTACH`s scheitern wieder an
   ungelösten Tabellen. Den Inhalt der Dateien sieht `quackmux validate` nicht; es warnt deshalb bei jedem Profil
   mit `catalogViews`, das eine der beiden Variablen setzt. Abhilfe: das SQL ins `initSQL` bzw. `postStartSQL`
-  übernehmen, oder die Dateien prüfen und die Warnung hinnehmen.
+  übernehmen (das `.read` von `authorize.sql` und die Wahl der Funktion gehören mit `catalogViews` ins `initSQL`),
+  oder die Dateien prüfen und die Warnung hinnehmen.
 * **Datenbankdatei:** Wie `authorize.sql` legt `catalogViews` seine Makros in der Default-Datenbank an, mit
   `persistence` also in der Datei; jeder Start legt sie neu an.
 
@@ -1728,7 +1734,8 @@ profiles:
     resetOnIdle: true
     initSQL: |
       -- Was das initSQL anhängt, gehört zum Ausgangsstand und bleibt. Ein
-      -- Iceberg-Katalog hier braucht TABLE_RESOLUTION 'eager' (Option A).
+      -- Iceberg-Katalog hier braucht catalogViews: true (Option G) oder,
+      -- wenn alle seine Tabellen ladbar sind, TABLE_RESOLUTION 'eager' (Option A).
       ATTACH 's3://example-bucket/lake.duckdb' AS lake (READ_ONLY);
 ```
 
@@ -2277,8 +2284,9 @@ die Engine jede Anweisung nach dieser Zeit abbrechen („Query exceeded maximum 
 Ergebnis kein Client abholt und die das Query-Zeitlimit des Gateways deshalb nicht trifft (siehe „Laufzeit“ oben).
 Mit `lock_configuration` können Sessions den Wert nicht ändern. Im gehärteten Profil gehört die Zeile ins
 `postStartSQL` vor `lock_configuration`, ohne Härtung ins `initSQL`, gefolgt von `SET lock_configuration = true`
-(im `initSQL` mit DuckDB 2.0.0 geprüft). Ohne `GLOBAL`, also auch über `settings`, gilt der Wert nur für die
-Verbindung des Init-SQL, nicht für die Sessions.
+(im `initSQL` mit DuckDB 2.0.0 geprüft); mit `catalogViews` gehört `lock_configuration` auch dann ins
+`postStartSQL` ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews)). Ohne `GLOBAL`, also
+auch über `settings`, gilt der Wert nur für die Verbindung des Init-SQL, nicht für die Sessions.
 
 Mit dem `process`-Provider gilt dasselbe Profil, nur mit dem absoluten Pfad von `images/engine/authorize.sql` im
 `.read`. Dort laufen die Engines als Benutzer des Gateways: Ohne Härtung liest und schreibt jede Session, was
@@ -2405,7 +2413,7 @@ Mit `overlays/ha` zeigt `logs deployment/quackmux` irgendeinen bereiten Pod, nic
 | Engine startet nicht, Log: `catalogViews: the init SQL sets quack_authorization_function = '…', which catalog views cannot extend` | Das `initSQL` oder `settings` setzen eine eigene Autorisierungsfunktion (`quackmux validate` warnt). `catalogViews` erweitert nur `quackmux_authorize` und `quackmux_authorize_listing` aus `authorize.sql`; die eigene Funktion um `quackmux_catalog_views(sql)` ergänzen und `catalogViews` ausschalten ([Ungelöste Tabellen als Views](#ungelöste-tabellen-als-views-catalogviews)). |
 | Iceberg-Katalog oder ein Namespace erscheint leer (`duckdb_tables()` ohne Tabellen), kein Fehler | Der Katalog lehnt das Auflisten ab (401/403); DuckDB zeigt das als leere Liste und warnt nur in einer interaktiven CLI (`GET …/v1/namespaces returned Forbidden_403`). Die Identität des Profils braucht Rechte zum Auflisten der Namespaces und der Tabellen ihrer Namespaces (Glue: `glue:GetDatabase(s)` und `glue:GetTable(s)` auf Katalog, Datenbank und Tabellen): [Beispiel: AWS Glue auf EKS](#beispiel-aws-glue-auf-eks). |
 | Gehärtete Engine: `Permission Error: Cannot access "https://…/v1/namespaces" - file system operations are disabled by configuration` | Die URL des Iceberg-REST-Katalogs fehlt in `allowed_directories` ([Beispiel: anderer REST-Katalog](#beispiel-anderer-rest-katalog)). |
-| `quackmux: could not provide an engine: engine failed: engine quack-…: engine container terminated: Error (exit code 1): the init SQL failed (DuckDB exit status 1); DuckDB's error is in the engine log` | Der Start der Engine ist gescheitert, und die Meldung nennt den Schritt: `the init SQL` (`settings`, `initSQL`, `initSQLFile` des Profils), `the post-start SQL` (`postStartSQL`), `starting the Quack server` oder `opening the database or loading the quack extension` (`database`, Image). DuckDBs eigene Fehlermeldung steht nur im Log der Engine, weil sie das SQL zitieren kann: `kubectl -n quackmux logs <engine-pod>` (der Name steht in der Meldung und im Gateway-Log `engine failed`). Der Pod bleibt `engine.failedRetention` lang stehen (Standard 10 Minuten). Häufige Gründe: eine Extension, die das Image nicht enthält (`Extension "…" not found`, [Weitere Extensions](../../images/engine/README.md#weitere-extensions)), fehlende Rechte oder Credentials (Zeilen unten), ein Tippfehler im SQL. Das nächste `ATTACH` startet eine neue Engine und scheitert genauso, bis das Profil korrigiert ist. |
+| `quackmux: could not provide an engine: engine failed: engine quack-…: engine container terminated: Error (exit code 1): the init SQL failed (DuckDB exit status 1); DuckDB's error is in the engine log` | Der Start der Engine ist gescheitert, und die Meldung nennt den Schritt: `the init SQL` (`settings` und `initSQL` des Profils, mit `catalogViews` auch die Makros vor dem `initSQL` und die Wahl der Autorisierungsfunktion danach, siehe die Zeilen zu `catalogViews` oben; dazu `QUACKMUX_INIT_SQL_FILE`), `the post-start SQL` (`postStartSQL`), `starting the Quack server` oder `opening the database or loading the quack extension` (`database`, Image). DuckDBs eigene Fehlermeldung steht nur im Log der Engine, weil sie das SQL zitieren kann: `kubectl -n quackmux logs <engine-pod>` (der Name steht in der Meldung und im Gateway-Log `engine failed`). Der Pod bleibt `engine.failedRetention` lang stehen (Standard 10 Minuten). Häufige Gründe: eine Extension, die das Image nicht enthält (`Extension "…" not found`, [Weitere Extensions](../../images/engine/README.md#weitere-extensions)), fehlende Rechte oder Credentials (Zeilen unten), ein Tippfehler im SQL. Das nächste `ATTACH` startet eine neue Engine und scheitert genauso, bis das Profil korrigiert ist. |
 | Engine startet nicht, Log: ``Invalid Configuration Error: Secret Validation Failure: during `generate` using the following: … Credential Chain: 'web_identity'`` oder `Chain value 'container' requires container credentials to be available …` | `CREATE SECRET … PROVIDER credential_chain` im `initSQL` bekommt keine Credentials. IRSA: Annotation `eks.amazonaws.com/role-arn` am ServiceAccount des Profils (`serviceAccountName`), Vertrauensrichtlinie der Rolle, `AWS_REGION` im Pod, Egress zu `sts.<region>.amazonaws.com:443`. Pod Identity: Zuordnung zum ServiceAccount, Agent unter `169.254.170.23:80` erreichbar. |
 | Engine gehärtet; Glue- oder S3-Zugriffe gehen anfangs und scheitern nach etwa einer Stunde mit 403 | Das `initSQL` nutzt `PROVIDER credential_chain`, und die Härtung (`enable_external_access = false`) verhindert, dass DuckDB die abgelaufenen Credentials erneuert (`quackmux validate` warnt). Profil nicht härten ([Stolpersteine](#stolpersteine)). |
 | `Permission Error: The credential_chain provider cannot be used when external access is disabled (enable_external_access)` | Ein `CREATE SECRET … PROVIDER credential_chain` lief nach `SET enable_external_access = false`, etwa im `postStartSQL` hinter der Härtung oder in einer Session einer gehärteten Engine. Das Secret gehört ins `initSQL`, und das Profil sollte nicht gehärtet sein, sonst scheitern Zugriffe, sobald die Credentials ablaufen ([Stolpersteine](#stolpersteine)). |
