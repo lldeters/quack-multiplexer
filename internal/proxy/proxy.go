@@ -45,6 +45,13 @@ const maxInspectedErrorBytes = 64 << 10
 // answers itself while shutting down.
 const abortCancelTimeout = 2 * time.Second
 
+// connectNotLeaderMessage answers a CONNECTION_REQUEST that needs an engine
+// this process may no longer start or wait for (engine.ErrNotLeader): it
+// hands over to another gateway or shuts down. Nothing was opened, and the
+// client may connect again.
+const connectNotLeaderMessage = "quackmux: could not provide an engine: this gateway is handing over to another gateway " +
+	"or shutting down; the connection was not opened, try again shortly"
+
 // Gateway is the http.Handler for the Quack endpoint.
 type Gateway struct {
 	cfg      *config.Config
@@ -389,6 +396,17 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request, br *bufi
 	if err != nil {
 		if r.Context().Err() != nil {
 			return "client_gone"
+		}
+		if errors.Is(err, engine.ErrNotLeader) {
+			// This process hands over to another gateway or shuts down, and
+			// may start no engine any more (engine.Manager.SetFence), or its
+			// leadership ended while the handshake waited for an engine to
+			// start. No engine saw the handshake, so it can simply be sent
+			// again: the gateway that serves next finds the engine, also
+			// one that is still starting.
+			g.log.Info("connection refused: this gateway may no longer start engines (handover or shutdown)",
+				"user", id.User, "key", dec.Key.String(), "remote", r.RemoteAddr)
+			return g.connectFailed(w, "not_leader", connectNotLeaderMessage, wire.ExceptionConnection)
 		}
 		g.log.Warn("no engine for session", "user", id.User, "key", dec.Key.String(), "err", err)
 		reason := "engine"

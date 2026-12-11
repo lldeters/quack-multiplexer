@@ -38,6 +38,7 @@ type Provider struct {
 	events    chan engine.Instance
 	seq       atomic.Int64
 	launches  atomic.Int64
+	fenced    atomic.Int64
 	claims    map[string]engine.Key
 	requests  map[string]engine.LaunchRequest
 	synced    chan struct{}
@@ -146,10 +147,16 @@ func (p *Provider) List(context.Context) ([]engine.Instance, error) {
 	return out, nil
 }
 
-// Launch implements engine.Provider.
+// Launch implements engine.Provider. Like the real providers it checks the
+// fence of the request right before the instance is created, and creates
+// nothing if it reports false.
 func (p *Provider) Launch(ctx context.Context, req engine.LaunchRequest) (engine.Instance, error) {
 	if p.FailLaunch != nil {
 		return engine.Instance{}, p.FailLaunch
+	}
+	if req.Fence != nil && !req.Fence() {
+		p.fenced.Add(1)
+		return engine.Instance{}, engine.ErrNotLeader
 	}
 	p.launches.Add(1)
 	srv := quacktest.NewServer(req.Token)
@@ -250,8 +257,12 @@ func (p *Provider) Request(id string) (engine.LaunchRequest, bool) {
 	return req, ok
 }
 
-// Launches counts Launch calls.
+// Launches counts the Launch calls that created an instance.
 func (p *Provider) Launches() int { return int(p.launches.Load()) }
+
+// FencedLaunches counts the Launch calls that the fence of the request
+// refused (engine.LaunchRequest.Fence).
+func (p *Provider) FencedLaunches() int { return int(p.fenced.Load()) }
 
 // IDs lists live engine ids.
 func (p *Provider) IDs() []string {
