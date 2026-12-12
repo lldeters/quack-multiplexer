@@ -80,8 +80,8 @@ dessen Tag (`https://github.com/lldeters/quack-multiplexer/blob/vX.Y.Z/docs/depl
   Rollout, auch dem `rollout restart` nach einer Zertifikatserneuerung, kurz eine dritte. Nodes und ResourceQuota
   müssen dafür Platz lassen, sonst bleibt der Rollout hängen (Abhilfe: `ha.rollingUpdate` in Schritt 6).
 * **Images:** Die Nodes müssen `ghcr.io` erreichen. Die Images sind öffentlich, es braucht kein Pull-Secret.
-  * Gateway: `ghcr.io/lldeters/quackmux:0.3.0`
-  * Engine: `ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0`
+  * Gateway: `ghcr.io/lldeters/quackmux:0.3.1`
+  * Engine: `ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.1`
 * **Rechte:** Wer installiert, braucht im Namespace Admin-Rechte. Das Chart liest dabei Deployments, Pods und
   Secrets per `lookup`.
 
@@ -96,7 +96,7 @@ Das Binary braucht ihr nur lokal, für Tokens und die Prüfung der Konfiguration
 dass `VERSION` und `CHART` in der Shell gesetzt sind und `quackmux` im `PATH` liegt:
 
 ```bash
-VERSION=0.3.0
+VERSION=0.3.1
 RELEASE=https://github.com/lldeters/quack-multiplexer/releases/download/v$VERSION
 CHART=$RELEASE/quackmux-$VERSION.tgz
 curl -fsSLO "$RELEASE/quackmux_${VERSION}_linux_amd64.tar.gz"
@@ -111,7 +111,7 @@ Für macOS gibt es `darwin_arm64` und `darwin_amd64`, für Windows `.zip`-Archiv
 das Image:
 
 ```bash
-docker run --rm ghcr.io/lldeters/quackmux:0.3.0 token
+docker run --rm ghcr.io/lldeters/quackmux:0.3.1 token
 ```
 
 ## 3. Namespace anlegen
@@ -321,7 +321,7 @@ imagePullSecrets:
   - name: registry
 config:
   profileDefaults:               # gilt für alle Größen
-    image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # Kopie von ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0
+    image: registry.example.com/duckdb-engine:2.0.0-1.2.3   # Kopie von ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.1
     imagePullSecrets: [{name: registry}]
 ```
 
