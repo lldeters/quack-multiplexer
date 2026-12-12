@@ -82,7 +82,7 @@ provider:
 # explained there). Values every profile inherits; a profile's own values
 # win, maps are merged, null removes a value.
 profileDefaults:
-  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.0
+  image: ghcr.io/lldeters/duckdb-engine:2.0.0-0.3.1
   imagePullPolicy: IfNotPresent
 
 profiles:

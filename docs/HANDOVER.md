@@ -1,4 +1,4 @@
-# Übergabe: quackmux weiterbauen (Stand 2026-12-11, Release 0.3.0)
+# Übergabe: quackmux weiterbauen (Stand 2026-12-12, Release 0.3.1)
 
 Diese Datei ist der Übergabeprompt für eine neue Claude-Code-Session in der Cloud. Sie ist vollständig und
 braucht keinen weiteren Kontext.
@@ -71,7 +71,7 @@ den Research-Notes, die gegen DuckDB v2.0.0 geprüften im Abschnitt „Verified 
 | Engine-Image (tini, FIFO-Entrypoint, quack/httpfs vorinstalliert), Gateway-Image | `images/engine`, `Dockerfile` | gebaut und mit DuckDB v2.0.0 geprüft |
 | Kustomize (base, overlays `dev` und `ha`), Beispielkonfigurationen | `deploy/kubernetes`, `examples` | `dev` und `ha` in kind deployt und getestet; `base` per `kubectl apply --dry-run=server` geprüft |
 | Helm-Chart (gleichwertig zu `base` und `overlays/ha`) | `deploy/helm/quackmux`, `test/helm` | in kind installiert, aktualisiert, auf HA umgestellt und deinstalliert; CI prüft Lint, Schemas und den Abgleich mit Kustomize |
-| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0, 0.1.1, 0.2.0 und 0.3.0 |
+| CI, Nightly-HA, Release (Binaries, Images auf GHCR, Chart-Paket) | `.github/workflows`, `scripts`, [docs/releasing.md](releasing.md) | in Betrieb; Releases 0.1.0, 0.1.1, 0.2.0, 0.3.0 und 0.3.1 |
 | E2E-Tests (Docker Compose, kind, kind-HA) | `test/e2e` | ausgeführt und grün (siehe oben) |
 
 ## Harte Randbedingungen
@@ -197,7 +197,7 @@ Ausgeliefert mit 0.3.0 ([Release-Notes](releases/0.3.0.md)). Ziel: Ein geordnete
   leitet sie weiter, sobald eine andere Replika bedient, mit höchstens 1 s bis zur eigenen Antwort; ein
   `DISCONNECT`, dessen Query das Zeitlimit noch abbrechen muss, bleibt lokal; solange eines weitergeleitet
   wird, warten Requests der Session, die die Replika vorher angenommen hat (`queryLimits.relayDisconnect`,
-  nach 0.3.0: vorher konnten sie in dieser Zeit noch an die Engine gehen). Das Zeitlimit bricht im Drain
+  seit 0.3.1: vorher konnten sie in dieser Zeit noch an die Engine gehen). Das Zeitlimit bricht im Drain
   Queries über ihre `query_uuid` ab (`DrainFence`). Neues Ergebnis `relay_failed` statt `held_timeout`, wenn
   die Weiterleitung aus einem anderen Grund als der Zeit scheitert; ein gehaltener Handshake, der aufgibt, zählt
   in `quackmux_connect_failures_total{reason="not_ready"}`.
@@ -407,6 +407,13 @@ Engine nicht startet oder die Variante mit Views verliert (auch über `QUACKMUX_
 `quackmux_catalog_queries_total` meldet Client-Versionen, deren Abfrage unbekannt ist.
 Analyse, Optionen und Laborergebnisse in [docs/iceberg-lazy-catalogs.md](iceberg-lazy-catalogs.md), Betrieb in
 `deploy/kubernetes/README.md`, „Ungelöste Tabellen als Views“.
+
+In 0.3.1 ([Release-Notes](releases/0.3.1.md)): eine Fehlerbehebung der Übergabe. Leitet der alte Leader ein
+`DISCONNECT` einer Session mit Query-Zeitlimit an den Nachfolger weiter, warten Requests der Session, die er vorher
+angenommen hat, bis es durch ist (`queryLimits.relayDisconnect`, oben); vorher konnten sie in dieser Zeit die
+Engine erreichen und dort an ihrem Limit vorbei weiterlaufen. Die Tests des Gateways warten auf die Fake-Engine
+(`quacktest.Server.Handling`, `HasStatement`, `Arriving`) statt auf `Gateway.InFlight`. Sonst wie 0.3.0, auch Go
+1.26.12 und die Abhängigkeiten.
 
 1. **Engine-Größen nachziehen:** Den Übergang von `default` und `large` erklären die Release-Notes von 0.2.0
    und `deploy/kubernetes/README.md`, „Übergang von `default` und `large`“. Offen aus dem Issue: die Node-Größen des Zielclusters, wer `xl` nutzen darf (`allowedGroups`) und
