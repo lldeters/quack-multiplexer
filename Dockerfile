@@ -9,7 +9,7 @@
 #
 # The engine image is built separately from images/engine.
 
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 
 ARG VERSION=dev
 ARG TARGETARCH
